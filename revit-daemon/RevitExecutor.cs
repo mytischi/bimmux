@@ -36,7 +36,9 @@ namespace Bimmux.RevitDaemon
         private int _elementsProcessed;
         private int _elementsTotal;
         private int _committedElements;
+        private int _assimilatedGroups;
         private bool _rolledBack;
+        private bool _partiallyApplied;
 
         public bool IsCancelRequested => _cancelRequested;
 
@@ -66,13 +68,37 @@ namespace Bimmux.RevitDaemon
             lock (_lock) { _elementsProcessed = count; }
         }
 
+        public void RecordEarlyCommit(int committedElements, int assimilatedGroups)
+        {
+            lock (_lock)
+            {
+                if (committedElements > _committedElements)
+                    _committedElements = committedElements;
+                if (assimilatedGroups > _assimilatedGroups)
+                    _assimilatedGroups = assimilatedGroups;
+            }
+        }
+
         public void MarkCommitted(int committedElements)
         {
             lock (_lock)
             {
                 _committedElements = committedElements;
                 _rolledBack = false;
+                _partiallyApplied = false;
                 _phase = "completed";
+            }
+        }
+
+        public void MarkPartiallyApplied(int committedElements, int assimilatedGroups)
+        {
+            lock (_lock)
+            {
+                _committedElements = Math.Max(0, committedElements);
+                _assimilatedGroups = Math.Max(0, assimilatedGroups);
+                _rolledBack = false;
+                _partiallyApplied = true;
+                _phase = "partially_applied";
             }
         }
 
@@ -82,6 +108,7 @@ namespace Bimmux.RevitDaemon
             {
                 _committedElements = 0;
                 _rolledBack = true;
+                _partiallyApplied = false;
                 _phase = "rolled_back";
             }
         }
@@ -103,8 +130,10 @@ namespace Bimmux.RevitDaemon
                     ["elements_processed"] = _elementsProcessed,
                     ["elements_total"] = _elementsTotal,
                     ["committed_elements"] = _committedElements,
+                    ["assimilated_groups"] = _assimilatedGroups,
                     ["in_flight_elements"] = Math.Max(0, _elementsProcessed - _committedElements),
-                    ["rolled_back"] = _rolledBack
+                    ["rolled_back"] = _rolledBack,
+                    ["partially_applied"] = _partiallyApplied
                 };
             }
         }
@@ -141,10 +170,12 @@ namespace Bimmux.RevitDaemon
             int committed = JsonCodec.GetInt(status, "committed_elements", 0);
             int inFlight = JsonCodec.GetInt(status, "in_flight_elements", 0);
             bool rolledBack = JsonCodec.GetBool(status, "rolled_back", false);
+            bool partiallyApplied = JsonCodec.GetBool(status, "partially_applied", false);
 
+            string partialSuffix = partiallyApplied ? ", partially_applied=True" : string.Empty;
             string msg = !started
                 ? $"Revit UI thread did not start ExternalEvent within {timeoutMs} ms (queued, not executed; committed=0, rolled_back=false)."
-                : $"Revit operation exceeded timeout of {timeoutMs} ms at phase '{phase}' (still_running_in_revit={stillRunning}, committed={committed}, in_flight={inFlight}, rolled_back={rolledBack}).";
+                : $"Revit operation exceeded timeout of {timeoutMs} ms at phase '{phase}' (still_running_in_revit={stillRunning}, committed={committed}, in_flight={inFlight}, rolled_back={rolledBack}{partialSuffix}).";
 
             string hint = !started
                 ? "Check if Revit is sitting on Home Screen (no open document), has a modal dialog open, or is inside Sketch/Edit mode, then retry."

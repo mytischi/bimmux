@@ -19,6 +19,61 @@ namespace Bimmux.RevitDaemon
     }
 
     /// <summary>
+    /// Pure-managed commit tracker recording how many elements and TransactionGroups have already been
+    /// permanently assimilated during an apply batch (e.g. before a <see cref="StairsEditScope"/>), so
+    /// failures later in the batch report <c>partially_applied</c> with the real committed count instead
+    /// of falsely claiming <c>rolled_back</c> (<c>committed=0</c>).
+    /// </summary>
+    internal sealed class BatchCommitTracker
+    {
+        private bool _currentElementCommittedOutsideGroup;
+
+        public int AssimilatedCount { get; private set; }
+        public int CommittedElementsBeforeCurrentGroup { get; private set; }
+        public int MutatedInCurrentGroup { get; private set; }
+        public bool HasCommittedBeforeCurrentGroup => AssimilatedCount > 0 || CommittedElementsBeforeCurrentGroup > 0;
+
+        public void BeginElement()
+        {
+            _currentElementCommittedOutsideGroup = false;
+        }
+
+        public void EndElementDiscarded()
+        {
+            _currentElementCommittedOutsideGroup = false;
+        }
+
+        public void RecordElementMutated()
+        {
+            if (_currentElementCommittedOutsideGroup)
+            {
+                _currentElementCommittedOutsideGroup = false;
+                return;
+            }
+            MutatedInCurrentGroup++;
+        }
+
+        public void RecordGroupAssimilated()
+        {
+            AssimilatedCount++;
+            CommittedElementsBeforeCurrentGroup += MutatedInCurrentGroup;
+            MutatedInCurrentGroup = 0;
+        }
+
+        public void RecordOutsideGroupActionCommitted()
+        {
+            CommittedElementsBeforeCurrentGroup++;
+            _currentElementCommittedOutsideGroup = true;
+        }
+
+        public void RecordComplete()
+        {
+            CommittedElementsBeforeCurrentGroup += MutatedInCurrentGroup;
+            MutatedInCurrentGroup = 0;
+        }
+    }
+
+    /// <summary>
     /// Manages a single Revit TransactionGroup with a pauseable/resumable inner Transaction
     /// so SketchEditScope can run outside an active Transaction while keeping the entire
     /// apply batch assimilated into one atomic Revit Undo operation.
@@ -30,6 +85,8 @@ namespace Bimmux.RevitDaemon
         private readonly List<Dictionary<string, object>> _warnings;
         private readonly bool _autoResolveErrors;
         private readonly Func<long, string> _resolveSyncKeyByElementId;
+        private readonly Action<int, int> _onEarlyCommit;
+        private readonly BatchCommitTracker _commitTracker = new BatchCommitTracker();
         private TransactionGroup _group;
         private Transaction _tx;
         private SubTransaction _elementTx;
@@ -37,18 +94,25 @@ namespace Bimmux.RevitDaemon
         private int _txIndex;
         private bool _completed;
 
+        public bool HasCommittedBeforeCurrentGroup => _commitTracker.HasCommittedBeforeCurrentGroup;
+        public int AssimilatedCount => _commitTracker.AssimilatedCount;
+        public int CommittedElementsBeforeCurrentGroup => _commitTracker.CommittedElementsBeforeCurrentGroup;
+        public BatchCommitTracker CommitTracker => _commitTracker;
+
         public BatchTransactionContext(
             Document doc,
             string groupName,
             List<Dictionary<string, object>> warnings,
             bool autoResolveErrors = false,
-            Func<long, string> resolveSyncKeyByElementId = null)
+            Func<long, string> resolveSyncKeyByElementId = null,
+            Action<int, int> onEarlyCommit = null)
         {
             _doc = doc;
             _groupName = groupName;
             _warnings = warnings;
             _autoResolveErrors = autoResolveErrors;
             _resolveSyncKeyByElementId = resolveSyncKeyByElementId;
+            _onEarlyCommit = onEarlyCommit;
         }
 
         public void Start()
@@ -65,10 +129,16 @@ namespace Bimmux.RevitDaemon
         public void BeginElement()
         {
             EndElement(keep: true);
+            _commitTracker.BeginElement();
             if (_tx == null || !_tx.HasStarted() || _tx.HasEnded())
                 return;
             _elementTx = new SubTransaction(_doc);
             _elementTx.Start();
+        }
+
+        public void RecordElementMutated()
+        {
+            _commitTracker.RecordElementMutated();
         }
 
         /// <summary>
@@ -77,6 +147,8 @@ namespace Bimmux.RevitDaemon
         /// </summary>
         public bool EndElement(bool keep)
         {
+            if (!keep)
+                _commitTracker.EndElementDiscarded();
             if (_elementTx == null)
                 return false;
             var stx = _elementTx;
@@ -121,7 +193,13 @@ namespace Bimmux.RevitDaemon
                 try
                 {
                     if (_group.HasStarted() && !_group.HasEnded())
+                    {
                         _group.Assimilate();
+                        _commitTracker.RecordGroupAssimilated();
+                        _onEarlyCommit?.Invoke(
+                            _commitTracker.CommittedElementsBeforeCurrentGroup,
+                            _commitTracker.AssimilatedCount);
+                    }
                 }
                 finally
                 {
@@ -132,7 +210,15 @@ namespace Bimmux.RevitDaemon
 
             try
             {
-                return action();
+                bool committedOutside = action();
+                if (committedOutside)
+                {
+                    _commitTracker.RecordOutsideGroupActionCommitted();
+                    _onEarlyCommit?.Invoke(
+                        _commitTracker.CommittedElementsBeforeCurrentGroup,
+                        _commitTracker.AssimilatedCount);
+                }
+                return committedOutside;
             }
             finally
             {
@@ -147,6 +233,7 @@ namespace Bimmux.RevitDaemon
             CommitActiveTransaction();
             if (_group != null && _group.HasStarted() && !_group.HasEnded())
                 _group.Assimilate();
+            _commitTracker.RecordComplete();
             _completed = true;
         }
 
@@ -2165,6 +2252,183 @@ namespace Bimmux.RevitDaemon
                 return fallback;
             try { return Convert.ToDouble(val); }
             catch { return fallback; }
+        }
+
+        /// <summary>
+        /// Pure-managed builder for structured <c>HOSTED_ANNOTATIONS_LOST</c> warnings emitted before
+        /// a recreate fallback deletes an existing Revit element that hosts dimensions or tags (ARC-213).
+        /// </summary>
+        internal static Dictionary<string, object> BuildHostedAnnotationsLostWarning(
+            string syncKey,
+            long elementId,
+            int dependentCount,
+            IEnumerable<string> affectedViewNames,
+            int dimensionCount = 0,
+            int tagCount = 0)
+        {
+            var sortedViews = (affectedViewNames ?? Enumerable.Empty<string>())
+                .Where(v => !string.IsNullOrWhiteSpace(v))
+                .Select(v => v.Trim())
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .OrderBy(v => v, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
+            var breakdownParts = new List<string>();
+            if (dimensionCount > 0)
+                breakdownParts.Add($"{dimensionCount} dimension(s)");
+            if (tagCount > 0)
+                breakdownParts.Add($"{tagCount} tag(s)");
+            string breakdown = breakdownParts.Count > 0
+                ? $" ({string.Join(", ", breakdownParts)})"
+                : string.Empty;
+
+            string viewSuffix = sortedViews.Count > 0
+                ? $" in view(s): {string.Join(", ", sortedViews)}"
+                : string.Empty;
+
+            string keyLabel = syncKey ?? string.Empty;
+            var warning = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["source"] = "bim_builder",
+                ["severity"] = "warning",
+                ["code"] = "HOSTED_ANNOTATIONS_LOST",
+                ["sync_key"] = keyLabel,
+                ["element_id"] = elementId,
+                ["dependent_count"] = dependentCount,
+                ["affected_views"] = sortedViews.Cast<object>().ToList(),
+                ["message"] = $"Recreating '{keyLabel}' (element_id={elementId}) will delete {dependentCount} hosted annotation(s){breakdown}{viewSuffix}."
+            };
+            if (dimensionCount > 0)
+                warning["dimension_count"] = dimensionCount;
+            if (tagCount > 0)
+                warning["tag_count"] = tagCount;
+            return warning;
+        }
+
+        internal static Dictionary<string, object> BuildHostedAnnotationsCheckFailedWarning(
+            string syncKey,
+            long elementId,
+            string errorMessage)
+        {
+            string keyLabel = syncKey ?? string.Empty;
+            return new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["source"] = "bim_builder",
+                ["severity"] = "warning",
+                ["code"] = "HOSTED_ANNOTATIONS_CHECK_FAILED",
+                ["sync_key"] = keyLabel,
+                ["element_id"] = elementId,
+                ["message"] = $"Could not inspect dependent dimensions/tags before recreating '{keyLabel}' (element_id={elementId}): {errorMessage}"
+            };
+        }
+
+        internal static void WarnIfHostedAnnotationsWillBeLost(BimBuildContext b, ElementId existingId, string syncKey)
+        {
+            if (b?.Doc == null || existingId == null || existingId == ElementId.InvalidElementId)
+                return;
+            WarnIfHostedAnnotationsWillBeLost(b.Doc, b.Warnings, b.Doc.GetElement(existingId), syncKey);
+        }
+
+        internal static void WarnIfHostedAnnotationsWillBeLost(BimBuildContext b, Element existing, string syncKey)
+        {
+            if (b == null)
+                return;
+            WarnIfHostedAnnotationsWillBeLost(b.Doc, b.Warnings, existing, syncKey);
+        }
+
+        /// <summary>
+        /// Revit <see cref="ElementMulticlassFilter"/> / <see cref="ElementClassFilter"/> supported base types for
+        /// hosted annotations. Subclasses rejected by Revit's class filter (such as <c>RoomTag</c>, <c>AreaTag</c>,
+        /// and <c>SpaceTag</c>) are deliberately excluded here; <see cref="SpatialElementTag"/> is queried instead
+        /// and narrowed in managed code.
+        /// </summary>
+        internal static readonly string[] HostedAnnotationFilterTypeNames =
+        {
+            "Autodesk.Revit.DB.Dimension",
+            "Autodesk.Revit.DB.IndependentTag",
+            "Autodesk.Revit.DB.SpatialElementTag"
+        };
+
+        private static Type[] ResolveHostedAnnotationFilterTypes()
+        {
+            var types = new List<Type>(HostedAnnotationFilterTypeNames.Length);
+            foreach (var name in HostedAnnotationFilterTypeNames)
+            {
+                switch (name)
+                {
+                    case "Autodesk.Revit.DB.Dimension": types.Add(typeof(Dimension)); break;
+                    case "Autodesk.Revit.DB.IndependentTag": types.Add(typeof(IndependentTag)); break;
+                    case "Autodesk.Revit.DB.SpatialElementTag": types.Add(typeof(SpatialElementTag)); break;
+                    default:
+                        throw new InvalidOperationException($"Unsupported hosted annotation filter type '{name}'.");
+                }
+            }
+            return types.ToArray();
+        }
+
+        /// <summary>
+        /// Checks whether deleting <paramref name="existing"/> during a recreate fallback will destroy
+        /// dependent Revit dimensions or tags (<see cref="Dimension"/>, <see cref="IndependentTag"/>,
+        /// <see cref="RoomTag"/>, <see cref="AreaTag"/> via <see cref="SpatialElementTag"/>) and emits a
+        /// structured <c>HOSTED_ANNOTATIONS_LOST</c> warning naming the sync_key, dependent count, and affected
+        /// view names.
+        /// </summary>
+        internal static void WarnIfHostedAnnotationsWillBeLost(
+            Document doc,
+            List<Dictionary<string, object>> warnings,
+            Element existing,
+            string syncKey)
+        {
+            if (doc == null || warnings == null || existing == null || !existing.IsValidObject)
+                return;
+
+            long elemId = existing.Id?.Value ?? -1L;
+            try
+            {
+                var filter = new ElementMulticlassFilter(ResolveHostedAnnotationFilterTypes());
+                var depIds = existing.GetDependentElements(filter);
+                if (depIds == null || depIds.Count == 0)
+                    return;
+
+                int dimCount = 0;
+                int tagCount = 0;
+                var viewNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var depId in depIds)
+                {
+                    var dep = doc.GetElement(depId);
+                    if (dep == null)
+                        continue;
+                    if (dep is Dimension)
+                        dimCount++;
+                    else if (dep is IndependentTag || dep is RoomTag || dep is AreaTag)
+                        tagCount++;
+                    else
+                        continue;
+
+                    var ownerViewId = dep.OwnerViewId;
+                    if (ownerViewId != null && ownerViewId != ElementId.InvalidElementId)
+                    {
+                        if (doc.GetElement(ownerViewId) is View v && !string.IsNullOrWhiteSpace(v.Name))
+                            viewNames.Add(v.Name);
+                    }
+                }
+
+                int matchedCount = dimCount + tagCount;
+                if (matchedCount == 0)
+                    return;
+
+                warnings.Add(BuildHostedAnnotationsLostWarning(
+                    syncKey,
+                    elemId,
+                    matchedCount,
+                    viewNames,
+                    dimCount,
+                    tagCount));
+            }
+            catch (Exception ex)
+            {
+                warnings.Add(BuildHostedAnnotationsCheckFailedWarning(syncKey, elemId, ex.Message));
+            }
         }
     }
 }

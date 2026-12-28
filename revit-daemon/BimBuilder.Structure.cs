@@ -138,6 +138,7 @@ namespace Bimmux.RevitDaemon
                     bool recreated = false;
                     if (existing?.Element != null)
                     {
+                        WarnIfHostedAnnotationsWillBeLost(b, existing.Element, syncKey);
                         b.Doc.Delete(existing.Element.Id);
                         recreated = true;
                     }
@@ -199,6 +200,7 @@ namespace Bimmux.RevitDaemon
                 bool recreated = false;
                 if (existing?.Element != null)
                 {
+                    WarnIfHostedAnnotationsWillBeLost(b, existing.Element, syncKey);
                     b.Doc.Delete(existing.Element.Id);
                     recreated = true;
                 }
@@ -818,6 +820,7 @@ namespace Bimmux.RevitDaemon
                     bool faceRecreated = false;
                     if (existing?.Element != null)
                     {
+                        WarnIfHostedAnnotationsWillBeLost(b, existing.Element, syncKey);
                         b.Doc.Delete(existing.Element.Id);
                         faceRecreated = true;
                     }
@@ -898,11 +901,13 @@ namespace Bimmux.RevitDaemon
                     return new BimApplyItemResult { Element = existingInst, Action = "updated_in_place" };
                 }
 
+                WarnIfHostedAnnotationsWillBeLost(b, existingInst, syncKey);
                 b.Doc.Delete(existingInst.Id);
                 recreated = true;
             }
             else if (existing?.Element != null)
             {
+                WarnIfHostedAnnotationsWillBeLost(b, existing.Element, syncKey);
                 b.Doc.Delete(existing.Element.Id);
                 recreated = true;
             }
@@ -1215,6 +1220,7 @@ namespace Bimmux.RevitDaemon
                 bool recreated = false;
                 if (existing?.Element != null)
                 {
+                    WarnIfHostedAnnotationsWillBeLost(b, existing.Element, syncKey);
                     b.Doc.Delete(existing.Element.Id);
                     recreated = true;
                 }
@@ -1467,6 +1473,7 @@ namespace Bimmux.RevitDaemon
                 bool recreated = false;
                 if (existing?.Element != null && existing.Element.IsValidObject)
                 {
+                    WarnIfHostedAnnotationsWillBeLost(b, existing.Element, syncKey);
                     b.Doc.Delete(existing.Element.Id);
                     recreated = true;
                 }

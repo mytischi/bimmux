@@ -53,6 +53,7 @@ namespace Bimmux.RevitDaemon
                 action = "created";
                 if (existing?.Element != null)
                 {
+                    WarnIfHostedAnnotationsWillBeLost(b, existing.Element, syncKey);
                     b.Doc.Delete(existing.Element.Id);
                     action = "recreated";
                 }

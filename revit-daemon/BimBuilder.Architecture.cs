@@ -382,6 +382,7 @@ namespace Bimmux.RevitDaemon
                     return new BimApplyItemResult { Element = existingGrid, Action = "updated_in_place" };
                 }
 
+                WarnIfHostedAnnotationsWillBeLost(b, existingGrid, syncKey);
                 b.Doc.Delete(existingGrid.Id);
                 recreated = true;
             }
@@ -487,7 +488,10 @@ namespace Bimmux.RevitDaemon
                     }
 
                     if (b.Doc.GetElement(oldWallId) != null)
+                    {
+                        WarnIfHostedAnnotationsWillBeLost(b, oldWallId, syncKey);
                         b.Doc.Delete(oldWallId);
+                    }
                     recreated = true;
                 }
 
@@ -558,6 +562,7 @@ namespace Bimmux.RevitDaemon
                 bool recreated = false;
                 if (existing?.Element is Wall existingWallRec)
                 {
+                    WarnIfHostedAnnotationsWillBeLost(b, existingWallRec, syncKey);
                     b.Doc.Delete(existingWallRec.Id);
                     recreated = true;
                 }
@@ -749,11 +754,15 @@ namespace Bimmux.RevitDaemon
                 }
 
                 if (b.Doc.GetElement(floorId) != null)
+                {
+                    WarnIfHostedAnnotationsWillBeLost(b, floorId, syncKey);
                     b.Doc.Delete(floorId);
+                }
                 recreated = true;
             }
             else if (existing?.Element != null)
             {
+                WarnIfHostedAnnotationsWillBeLost(b, existing.Element, syncKey);
                 b.Doc.Delete(existing.Element.Id);
                 recreated = true;
             }
@@ -805,11 +814,15 @@ namespace Bimmux.RevitDaemon
                 }
 
                 if (b.Doc.GetElement(ceilingId) != null)
+                {
+                    WarnIfHostedAnnotationsWillBeLost(b, ceilingId, syncKey);
                     b.Doc.Delete(ceilingId);
+                }
                 recreated = true;
             }
             else if (existing?.Element != null)
             {
+                WarnIfHostedAnnotationsWillBeLost(b, existing.Element, syncKey);
                 b.Doc.Delete(existing.Element.Id);
                 recreated = true;
             }
@@ -897,11 +910,15 @@ namespace Bimmux.RevitDaemon
                 }
 
                 if (b.Doc.GetElement(roofId) != null)
+                {
+                    WarnIfHostedAnnotationsWillBeLost(b, roofId, syncKey);
                     b.Doc.Delete(roofId);
+                }
                 recreated = true;
             }
             else if (existing?.Element != null)
             {
+                WarnIfHostedAnnotationsWillBeLost(b, existing.Element, syncKey);
                 b.Doc.Delete(existing.Element.Id);
                 recreated = true;
             }
@@ -1723,11 +1740,15 @@ namespace Bimmux.RevitDaemon
                 }
 
                 if (b.Doc.GetElement(topoId) != null)
+                {
+                    WarnIfHostedAnnotationsWillBeLost(b, topoId, syncKey);
                     b.Doc.Delete(topoId);
+                }
                 recreated = true;
             }
             else if (existing?.Element != null)
             {
+                WarnIfHostedAnnotationsWillBeLost(b, existing.Element, syncKey);
                 b.Doc.Delete(existing.Element.Id);
                 recreated = true;
             }
@@ -1767,6 +1788,7 @@ namespace Bimmux.RevitDaemon
             bool recreated = false;
             if (existing?.Element is Opening existingOpening)
             {
+                WarnIfHostedAnnotationsWillBeLost(b, existingOpening, JsonCodec.GetString(el, "sync_key", string.Empty));
                 b.Doc.Delete(existingOpening.Id);
                 recreated = true;
             }
@@ -1820,11 +1842,13 @@ namespace Bimmux.RevitDaemon
                     return new BimApplyItemResult { Element = existingRoom, Action = "updated_in_place" };
                 }
 
+                WarnIfHostedAnnotationsWillBeLost(b, existingRoom, syncKey);
                 b.Doc.Delete(existingRoom.Id);
                 recreated = true;
             }
             else if (existing?.Element != null)
             {
+                WarnIfHostedAnnotationsWillBeLost(b, existing.Element, syncKey);
                 b.Doc.Delete(existing.Element.Id);
                 recreated = true;
             }
@@ -2046,12 +2070,14 @@ namespace Bimmux.RevitDaemon
                 }
 
                 DeleteOwnedAreaBoundaryLines(b.Doc, syncKey);
+                WarnIfHostedAnnotationsWillBeLost(b, existingArea, syncKey);
                 b.Doc.Delete(existingArea.Id);
                 recreated = true;
             }
             else if (existing?.Element != null)
             {
                 DeleteOwnedAreaBoundaryLines(b.Doc, syncKey);
+                WarnIfHostedAnnotationsWillBeLost(b, existing.Element, syncKey);
                 b.Doc.Delete(existing.Element.Id);
                 recreated = true;
             }
@@ -3506,6 +3532,7 @@ namespace Bimmux.RevitDaemon
                 bool recreated = false;
                 if (existing?.Element != null)
                 {
+                    WarnIfHostedAnnotationsWillBeLost(b, existing.Element, syncKey);
                     b.Doc.Delete(existing.Element.Id);
                     recreated = true;
                 }
@@ -3623,7 +3650,10 @@ namespace Bimmux.RevitDaemon
                     catch { }
                 }
                 if (b.Doc.GetElement(existing.Element.Id) != null)
+                {
+                    WarnIfHostedAnnotationsWillBeLost(b, existing.Element, syncKey);
                     b.Doc.Delete(existing.Element.Id);
+                }
                 recreated = true;
             }
 
@@ -4300,6 +4330,7 @@ namespace Bimmux.RevitDaemon
                 bool recreated = false;
                 if (existing?.Element != null)
                 {
+                    WarnIfHostedAnnotationsWillBeLost(b, existing.Element, syncKey);
                     b.Doc.Delete(existing.Element.Id);
                     recreated = true;
                 }
@@ -4494,7 +4525,10 @@ namespace Bimmux.RevitDaemon
             if (existing?.Element != null)
             {
                 if (b.Doc.GetElement(existing.Element.Id) != null)
+                {
+                    WarnIfHostedAnnotationsWillBeLost(b, existing.Element, syncKey);
                     b.Doc.Delete(existing.Element.Id);
+                }
                 recreated = true;
             }
 
@@ -4642,7 +4676,10 @@ namespace Bimmux.RevitDaemon
                 if (existing?.Element != null)
                 {
                     if (b.Doc.GetElement(existing.Element.Id) != null)
+                    {
+                        WarnIfHostedAnnotationsWillBeLost(b, existing.Element, syncKey);
                         b.Doc.Delete(existing.Element.Id);
+                    }
                     recreated = true;
                 }
 
@@ -4798,14 +4835,20 @@ namespace Bimmux.RevitDaemon
                         ["message"] = $"Railing.SetPath failed ({ex.Message}); recreating railing."
                     });
                     if (b.Doc.GetElement(existingRailing.Id) != null)
+                    {
+                        WarnIfHostedAnnotationsWillBeLost(b, existingRailing, syncKey);
                         b.Doc.Delete(existingRailing.Id);
+                    }
                     recreatedPath = true;
                 }
             }
             else if (existing?.Element != null)
             {
                 if (b.Doc.GetElement(existing.Element.Id) != null)
+                {
+                    WarnIfHostedAnnotationsWillBeLost(b, existing.Element, syncKey);
                     b.Doc.Delete(existing.Element.Id);
+                }
                 recreatedPath = true;
             }
 

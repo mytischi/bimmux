@@ -39,7 +39,7 @@ Every `bimmux-*` command obeys strict UNIX filter semantics:
 - Hierarchical, readable, ASCII (`^[A-Za-z0-9._:/-]+$`, max 200 chars):
   - Good: `level/L01`, `grid/A`, `core/wall/north_L01`, `facade/west/panel_04_12`, `massing/podium`
   - Bad: random UUIDs regenerated on each script run (breaks idempotency).
-- **Pruning scope:** `bimmux apply --prune` only deletes Revit elements whose `ExtensibleStorage` `source_id` matches the incoming IR's `source.id` and whose `sync_key` is absent from the incoming IR. Manually modeled Revit elements (without `BimmuxTrackSchema`) are **never** touched or deleted.
+- **Pruning scope:** `bimmux apply --prune` only deletes Revit elements whose `ExtensibleStorage` `source_id` matches the incoming IR's `source.id` and whose `sync_key` is absent from the incoming IR. Manually modeled Revit elements (without `BimmuxTrackSchema`) and native Revit elements adopted into `bimmux` (`BimmuxOwnershipSchema` `origin_owner = "adopted_native"`) are **never** deleted by `--prune` (skipped adopted native elements are reported with a `PRUNE_SKIPPED_ADOPTED_NATIVE` warning; elements adopted before ownership tracking was added have no owner record and can still be pruned).
 
 ### Canonical `content_hash`
 - Algorithm: `SHA-256` lowercase hex (64 chars) over canonical UTF-8 JSON (sorted object keys, no insignificant whitespace, floats rounded to `1e-4` in document units, `0.0` normalized from `-0.0`).
