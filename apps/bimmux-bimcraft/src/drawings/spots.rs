@@ -139,6 +139,17 @@ pub fn extract_spot(
     sidecar: Option<&DrawingSidecar>,
     diagnostics: &mut Vec<Value>,
 ) -> Result<Option<Value>, CliError> {
+    if frame == ViewFrameKind::Sheet {
+        diagnostics.push(json!({
+            "filter": "bimmux-bimcraft",
+            "level": "warn",
+            "code": "BIMCRAFT_DRAWING_UNSUPPORTED",
+            "message": format!("Skipped BIMCraft spot (id={id_str}): spots are not supported on sheets."),
+            "metrics": { "bimcraft_id": id_str, "category": "spot" }
+        }));
+        return Ok(None);
+    }
+
     let raw_guid = el.get("guid").and_then(Value::as_str);
     let label_ctx = format!("spot id={id_str}");
     let (sync_key, revit_uid) = resolve_export_identity("spot", raw_guid, &label_ctx, sidecar)?;
@@ -237,6 +248,7 @@ pub fn extract_spot(
                     }
                 }
             }
+            ViewFrameKind::Sheet => {}
         },
         "slope" => {
             if let Some(hg) = host_guid {
@@ -322,6 +334,17 @@ pub fn apply_spot(
             "code": "BIMCRAFT_DRAWING_UNSUPPORTED",
             "message": format!("Skipped spot '{sync_key}': unsupported spot_kind '{spot_kind}'."),
             "metrics": { "sync_key": sync_key, "kind": "spot", "spot_kind": spot_kind }
+        }));
+        return Ok(None);
+    }
+
+    if target_view.frame == ViewFrameKind::Sheet {
+        diagnostics.push(json!({
+            "filter": "bimmux-bimcraft",
+            "level": "warn",
+            "code": "BIMCRAFT_DRAWING_UNSUPPORTED",
+            "message": format!("Skipped spot '{sync_key}': BIMCraft spots are not supported on sheets."),
+            "metrics": { "sync_key": sync_key, "kind": "spot" }
         }));
         return Ok(None);
     }
