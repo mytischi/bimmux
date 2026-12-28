@@ -809,6 +809,35 @@ def _collect_drafting_bbox_mm(
     def add_c2(c: Any) -> None:
         if not isinstance(c, dict):
             return
+        ct = str(c.get("type", "")).lower()
+        if ct == "circle":
+            centre = c.get("centre")
+            radius = c.get("radius")
+            if isinstance(centre, list) and len(centre) == 2 and isinstance(radius, (int, float)):
+                try:
+                    cx, cy, r = float(centre[0]), float(centre[1]), abs(float(radius))
+                    add_p2([cx - r, cy - r])
+                    add_p2([cx + r, cy + r])
+                    return
+                except (TypeError, ValueError):
+                    pass
+        elif ct == "ellipse":
+            centre = c.get("centre")
+            radii = c.get("radii")
+            if (
+                isinstance(centre, list)
+                and len(centre) == 2
+                and isinstance(radii, list)
+                and len(radii) == 2
+            ):
+                try:
+                    cx, cy = float(centre[0]), float(centre[1])
+                    rm = max(abs(float(radii[0])), abs(float(radii[1])))
+                    add_p2([cx - rm, cy - rm])
+                    add_p2([cx + rm, cy + rm])
+                    return
+                except (TypeError, ValueError):
+                    pass
         for k in ("start", "mid", "end", "centre"):
             add_p2(c.get(k))
         for cp in c.get("control_points") or []:

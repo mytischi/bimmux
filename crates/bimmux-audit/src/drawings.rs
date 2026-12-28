@@ -238,7 +238,7 @@ fn estimate_text_style_map(doc: &Value) -> HashMap<String, (f64, f64)> {
     map
 }
 
-fn estimate_region_type_foreground(doc: &Value) -> HashMap<String, bool> {
+fn estimate_region_type_has_pattern(doc: &Value) -> HashMap<String, bool> {
     let mut map = HashMap::new();
     let Some(types) = doc.get("annotation_types").and_then(Value::as_array) else {
         return map;
@@ -252,7 +252,13 @@ fn estimate_region_type_foreground(doc: &Value) -> HashMap<String, bool> {
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .unwrap_or("");
-                map.insert(name.to_string(), !fg.is_empty());
+                let bg = t
+                    .get("background")
+                    .or_else(|| t.get("background_pattern"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                map.insert(name.to_string(), !fg.is_empty() || !bg.is_empty());
             }
         }
     }
@@ -510,7 +516,7 @@ pub fn audit_drawings(doc: &Value) -> Vec<Value> {
         .unwrap_or(&[]);
 
     let text_styles = estimate_text_style_map(doc);
-    let region_type_has_fg = estimate_region_type_foreground(doc);
+    let region_type_has_pattern = estimate_region_type_has_pattern(doc);
 
     let mut views_by_key: HashMap<&str, (usize, &Value)> = HashMap::new();
     for (v_idx, v) in views.iter().enumerate() {
@@ -892,8 +898,8 @@ pub fn audit_drawings(doc: &Value) -> Vec<Value> {
 
         if kind == "filled_region" {
             let type_name = item.get("type_name").and_then(Value::as_str).unwrap_or("");
-            if let Some(&has_fg) = region_type_has_fg.get(type_name) {
-                if !has_fg {
+            if let Some(&has_pattern) = region_type_has_pattern.get(type_name) {
+                if !has_pattern {
                     defects.push(
                         DefectSpec {
                             sync_key: sk,
@@ -923,20 +929,21 @@ pub fn audit_drawings(doc: &Value) -> Vec<Value> {
         }
 
         if matches!(kind, "text_note" | "tag" | "spot") {
-            let view_scale = views_by_key
+            let is_sheet = views_by_key
                 .get(view_key)
-                .map(|(_, v)| {
-                    if v.get("kind").and_then(Value::as_str) == Some("sheet") {
-                        1.0
-                    } else {
-                        as_f64_finite(v.get("scale"))
-                            .filter(|&s| s > 0.0)
-                            .unwrap_or(DEFAULT_VIEW_SCALE)
-                    }
-                })
-                .unwrap_or(DEFAULT_VIEW_SCALE);
+                .is_some_and(|(_, v)| v.get("kind").and_then(Value::as_str) == Some("sheet"));
+            let view_scale = if is_sheet {
+                1.0
+            } else {
+                views_by_key
+                    .get(view_key)
+                    .and_then(|(_, v)| as_f64_finite(v.get("scale")).filter(|&s| s > 0.0))
+                    .unwrap_or(DEFAULT_VIEW_SCALE)
+            };
+            // Per IR v0.4 contract, sheet-owned 2D coordinates are always paper mm regardless of `doc.units`.
+            let item_to_mm = if is_sheet { 1.0 } else { to_mm };
             if let Some(rect_model_mm) =
-                estimate_annotation_bbox_model_mm(item, view_scale, to_mm, &text_styles)
+                estimate_annotation_bbox_model_mm(item, view_scale, item_to_mm, &text_styles)
             {
                 ann_boxes_by_view
                     .entry(view_key)
@@ -1344,5 +1351,83 @@ mod tests {
             .expect("expected DRAWING_SHEET_TITLE_LONG");
         assert_eq!(title["status"], "warn");
         assert_eq!(title["sync_key"], "sheet/a101");
+
+        // Background-only filled_region type must NOT emit DRAWING_EMPTY_HATCH_PATTERN.
+        doc["annotation_types"][2]["background"] = json!("Cross 45");
+        let rep_bg = audit_scene(&mut doc, None, "standard").expect("audit_scene should succeed");
+        let bg_hatch: Vec<&Value> = rep_bg["defects"]
+            .as_array()
+            .expect("defects array")
+            .iter()
+            .filter(|d| d["code"] == "DRAWING_EMPTY_HATCH_PATTERN")
+            .collect();
+        assert!(
+            bg_hatch.is_empty(),
+            "background-only filled_region must not emit DRAWING_EMPTY_HATCH_PATTERN: {:?}",
+            bg_hatch
+        );
+    }
+
+    #[test]
+    fn sheet_annotation_overlap_detected_under_meter_units() {
+        // Under units="m", sheet-owned annotations remain in paper mm (IR v0.4 contract),
+        // so two text_notes 2 mm apart on a sheet must still trigger DRAWING_ANNOTATION_OVERLAP.
+        let mut doc = json!({
+            "schema_version": "0.4",
+            "units": "m",
+            "annotation_types": [
+                {
+                    "kind": "text",
+                    "name": "Note 3mm",
+                    "font": "Arial",
+                    "size_mm": 3.0,
+                    "width_factor": 1.0
+                }
+            ],
+            "elements": [],
+            "drawings": {
+                "complete": true,
+                "views": [
+                    {
+                        "kind": "sheet",
+                        "sync_key": "sheet/a101",
+                        "number": "A-101",
+                        "name": "General Notes",
+                        "width_mm": 841.0,
+                        "height_mm": 594.0
+                    }
+                ],
+                "items": [
+                    {
+                        "kind": "text_note",
+                        "sync_key": "note/sheet_a",
+                        "view_key": "sheet/a101",
+                        "at": [100.0, 500.0],
+                        "text": "GENERAL NOTES",
+                        "type_name": "Note 3mm"
+                    },
+                    {
+                        "kind": "text_note",
+                        "sync_key": "note/sheet_b",
+                        "view_key": "sheet/a101",
+                        "at": [102.0, 499.0],
+                        "text": "COLLIDING NOTE",
+                        "type_name": "Note 3mm"
+                    }
+                ]
+            }
+        });
+        let rep = audit_scene(&mut doc, None, "standard").expect("audit_scene should succeed");
+        let hit = rep["defects"]
+            .as_array()
+            .expect("defects array")
+            .iter()
+            .find(|d| d["code"] == "DRAWING_ANNOTATION_OVERLAP")
+            .expect("expected DRAWING_ANNOTATION_OVERLAP for colliding sheet notes under units='m'");
+        assert_eq!(hit["status"], "warn");
+        assert_eq!(hit["metrics"]["view_key"], "sheet/a101");
+        assert_eq!(hit["metrics"]["sync_key_a"], "note/sheet_a");
+        assert_eq!(hit["metrics"]["sync_key_b"], "note/sheet_b");
+        assert!(hit["metrics"]["overlap_paper_mm2"].as_f64().unwrap_or(0.0) > 0.5);
     }
 }

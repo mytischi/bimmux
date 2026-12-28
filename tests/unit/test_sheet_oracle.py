@@ -283,6 +283,50 @@ def test_resolution_precondition_enforced(tmp_path: Path) -> None:
     assert res["px_per_mm_x"] == 2.0
 
 
+def test_drafting_bbox_expands_circle_and_ellipse() -> None:
+    ir_doc = {
+        "schema_version": "0.4",
+        "units": "mm",
+        "elements": [],
+        "drawings": {
+            "complete": True,
+            "views": [
+                {"kind": "drafting", "sync_key": "view/draft_circle", "name": "Draft", "scale": 10},
+                {
+                    "kind": "sheet",
+                    "sync_key": "sheet/a1",
+                    "number": "A-1",
+                    "name": "Details",
+                    "width_mm": 400.0,
+                    "height_mm": 300.0,
+                },
+            ],
+            "items": [
+                {
+                    "kind": "detail_line",
+                    "sync_key": "dl/circle",
+                    "view_key": "view/draft_circle",
+                    "style": "Thin Lines",
+                    "curves": [{"type": "circle", "centre": [100.0, 100.0], "radius": 250.0}],
+                },
+                {
+                    "kind": "viewport",
+                    "sync_key": "vp/draft_circle",
+                    "sheet_key": "sheet/a1",
+                    "view_key": "view/draft_circle",
+                    "center_mm": [200.0, 150.0],
+                    "scale": 10,
+                },
+            ],
+        },
+    }
+    extracted = oracle.extract_sheet_viewports_from_ir(ir_doc)
+    assert len(extracted["viewports"]) == 1
+    vp = extracted["viewports"][0]
+    # Diameter 500 mm / scale 10 = 50 mm paper box centered at [200, 150] -> [175, 125, 225, 175].
+    assert (vp.x0_mm, vp.y0_mm, vp.x1_mm, vp.y1_mm) == (175.0, 125.0, 225.0, 175.0)
+
+
 def test_live_drawings_visual_qa_cli_end_to_end(tmp_path: Path) -> None:
     revit = _make_sheet_png(tmp_path / "revit_cli.png", include_titleblock=True)
     bimcraft = _make_sheet_png(tmp_path / "bimcraft_cli.png", include_titleblock=True)
