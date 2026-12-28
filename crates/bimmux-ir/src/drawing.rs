@@ -126,6 +126,13 @@ impl DrawingView {
             _ => None,
         }
     }
+
+    pub fn host_view_key(&self) -> Option<&str> {
+        match self {
+            Self::Elevation(v) => v.host_view_key.as_deref(),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1393,7 +1400,7 @@ pub fn validate_and_enrich_drawings(
             })?;
             validate_sync_key_entry(&path, view.sync_key(), seen_keys)?;
             view_kinds.insert(view.sync_key().to_string(), view.kind_str());
-            if let Some(pk) = view.parent_view_key() {
+            if let Some(pk) = view.parent_view_key().or_else(|| view.host_view_key()) {
                 parent_links.insert(view.sync_key().to_string(), pk.to_string());
             }
             parsed_views.push((idx, view));

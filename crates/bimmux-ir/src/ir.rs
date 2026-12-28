@@ -2164,5 +2164,24 @@ mod tests {
         let mut solid_pat = sample_v04_doc();
         solid_pat["annotation_types"][1]["name"] = json!("Solid");
         assert_eq!(validate_and_enrich_ir(&mut solid_pat).unwrap_err().code, "INVALID_DRAWING");
+
+        // 12. Elevation host_view_key self-reference / cycle
+        let mut self_elev = json!({
+            "schema_version": "0.4",
+            "units": "mm",
+            "elements": [],
+            "drawings": {
+                "complete": false,
+                "views": [{
+                    "sync_key": "view/elev/self",
+                    "kind": "elevation",
+                    "name": "North",
+                    "line": { "start": [0.0, 0.0], "end": [5000.0, 0.0] },
+                    "host_view_key": "view/elev/self"
+                }],
+                "items": []
+            }
+        });
+        assert_eq!(validate_and_enrich_ir(&mut self_elev).unwrap_err().code, "INVALID_DRAWING");
     }
 }

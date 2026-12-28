@@ -2866,7 +2866,9 @@
           "type": "string",
           "enum": [
             "line",
-            "arc"
+            "arc",
+            "circle",
+            "dot"
           ]
         },
         "start": {
@@ -2901,6 +2903,26 @@
           "minItems": 2,
           "maxItems": 3
         },
+        "at": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          },
+          "minItems": 2,
+          "maxItems": 3
+        },
+        "x": {
+          "type": "number"
+        },
+        "y": {
+          "type": "number"
+        },
+        "cx": {
+          "type": "number"
+        },
+        "cy": {
+          "type": "number"
+        },
         "radius": {
           "type": "number",
           "exclusiveMinimum": 0
@@ -2910,6 +2932,12 @@
         },
         "end_deg": {
           "type": "number"
+        },
+        "visible": {
+          "type": [
+            "string",
+            "boolean"
+          ]
         },
         "subcategory": {
           "type": "string"
@@ -3245,7 +3273,9 @@
           "type": "string",
           "enum": [
             "line",
-            "arc"
+            "arc",
+            "circle",
+            "dot"
           ]
         },
         "x0": {
@@ -3272,6 +3302,18 @@
             "number"
           ]
         },
+        "x": {
+          "type": [
+            "string",
+            "number"
+          ]
+        },
+        "y": {
+          "type": [
+            "string",
+            "number"
+          ]
+        },
         "cx": {
           "type": [
             "string",
@@ -3291,10 +3333,22 @@
           ]
         },
         "start_deg": {
-          "type": "number"
+          "type": [
+            "string",
+            "number"
+          ]
         },
         "end_deg": {
-          "type": "number"
+          "type": [
+            "string",
+            "number"
+          ]
+        },
+        "visible": {
+          "type": [
+            "string",
+            "boolean"
+          ]
         },
         "subcategory": {
           "type": "string"

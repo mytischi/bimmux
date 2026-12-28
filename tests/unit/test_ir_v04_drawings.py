@@ -301,3 +301,59 @@ def test_scene_py_v04_emits_version_only_with_drawings_and_never_downgrades_defi
     bad_v03["schema_version"] = "0.3"
     with pytest.raises(ValueError, match="DRAWING_REQUIRES_V04"):
         Scene.from_dict(bad_v03)
+
+
+def test_v04_schema_is_strict_superset_of_v03_including_parametric_symbols_2d(
+    validate_ir: Callable[[dict[str, Any]], None],
+) -> None:
+    schema_v03 = json.loads((REPO_ROOT / "schema" / "scene-ir.v0.3.json").read_text(encoding="utf-8"))
+    for key, expected_def in schema_v03["$defs"].items():
+        assert key in SCHEMA_V04["$defs"], f"scene-ir.v0.4.json missing v0.3 $defs.{key}"
+        assert SCHEMA_V04["$defs"][key] == expected_def, (
+            f"scene-ir.v0.4.json $defs.{key} diverged from scene-ir.v0.3.json"
+        )
+    for prop, expected_prop in schema_v03["properties"].items():
+        if prop == "schema_version":
+            continue
+        assert prop in SCHEMA_V04["properties"], f"scene-ir.v0.4.json missing v0.3 property '{prop}'"
+        assert SCHEMA_V04["properties"][prop] == expected_prop, (
+            f"scene-ir.v0.4.json property '{prop}' diverged from scene-ir.v0.3.json"
+        )
+
+    doc = _sample_v04_doc()
+    doc["family_definitions"] = [
+        {
+            "key": "fam/door_swing",
+            "name": "DoorSwing",
+            "category": "OST_Doors",
+            "symbols_2d": [
+                {"type": "circle", "cx": 0, "cy": 0, "radius": 450, "visible": "ShowArc"},
+                {"type": "dot", "at": [450, 0], "visible": True},
+            ],
+            "parametric": {
+                "forms": [],
+                "symbols_2d": [
+                    {
+                        "type": "arc",
+                        "cx": "0",
+                        "cy": "0",
+                        "radius": "Width",
+                        "start_deg": "0",
+                        "end_deg": "SwingAngle",
+                        "visible": "ShowArc",
+                    },
+                    {"type": "circle", "cx": "Width / 2", "cy": "0", "radius": "50", "visible": "ShowHandle"},
+                    {"type": "dot", "x": "Width", "y": "0", "visible": "ShowPivot"},
+                ],
+            },
+        }
+    ]
+    validate_ir(doc)
+
+    # Same document without drawings/annotation_types validates against both v0.3 and v0.4 schemas.
+    v03_doc = copy.deepcopy(doc)
+    v03_doc["schema_version"] = "0.3"
+    del v03_doc["drawings"]
+    del v03_doc["annotation_types"]
+    validate_ir(v03_doc)
+    assert list(VALIDATOR_V04.iter_errors(v03_doc)) == []

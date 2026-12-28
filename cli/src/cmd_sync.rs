@@ -729,6 +729,13 @@ pub fn run_apply(
     }
 
     let failed = res["summary"]["failed"].as_u64().unwrap_or(0);
+    let drawings_failed = res
+        .get("drawings")
+        .and_then(Value::as_object)
+        .and_then(|d| d.get("summary").and_then(Value::as_object).or(Some(d)))
+        .and_then(|s| s.get("failed"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
     let fallback_used = res["results"]
         .as_array()
         .map(|arr| {
@@ -737,7 +744,7 @@ pub fn run_apply(
         })
         .unwrap_or(false);
 
-    if failed > 0 || (strict && fallback_used) {
+    if failed > 0 || drawings_failed > 0 || (strict && fallback_used) {
         return Ok(EXIT_PARTIAL);
     }
     Ok(EXIT_OK)
