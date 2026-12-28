@@ -1905,13 +1905,13 @@ namespace Bimmux.RevitDaemon
             bool TryReadPt(string key, out double[] pt)
             {
                 pt = null;
-                if (!curveObj.TryGetValue(key, out var raw) || !(raw is IList<object> list) || list.Count < 2)
+                if (!curveObj.TryGetValue(key, out var raw) || !(raw is IList<object> list) || list.Count != 3)
                     return false;
                 try
                 {
                     double x = Convert.ToDouble(list[0]);
                     double y = Convert.ToDouble(list[1]);
-                    double z = list.Count >= 3 ? Convert.ToDouble(list[2]) : 0.0;
+                    double z = Convert.ToDouble(list[2]);
                     if (double.IsNaN(x) || double.IsInfinity(x) || double.IsNaN(y) || double.IsInfinity(y) || double.IsNaN(z) || double.IsInfinity(z))
                         return false;
                     pt = new[] { x, y, z };

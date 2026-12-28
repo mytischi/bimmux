@@ -1420,33 +1420,67 @@ namespace Bimmux.RevitDaemon
                     .OfCategory(BuiltInCategory.OST_RoomSeparationLines)
                     .WhereElementIsNotElementType())
                 {
-                    if (!(sepEl is CurveElement ce)) continue;
-                    var curve = ce.GeometryCurve;
-                    if (curve == null) continue;
-                    var track = ElementTracker.TryRead(ce);
-                    if (trackedOnly && track == null) continue;
-
-                    var lvl = (ce.LevelId != null && ce.LevelId != ElementId.InvalidElementId)
-                        ? targetDoc.GetElement(ce.LevelId) as Level
-                        : null;
-                    string levelName = lvl?.Name;
-                    if (string.IsNullOrEmpty(levelName))
+                    try
                     {
-                        double zFt = ce.SketchPlane != null
-                            ? ce.SketchPlane.GetPlane().Origin.Z
-                            : curve.GetEndPoint(0).Z;
-                        levelName = BimBuilder.ResolveNearestLevelNameByElevationFt(levelsByElev, zFt);
+                        if (!(sepEl is CurveElement ce)) continue;
+                        var curve = ce.GeometryCurve;
+                        if (curve == null) continue;
+                        var track = ElementTracker.TryRead(ce);
+                        if (trackedOnly && track == null) continue;
+
+                        var lvl = (ce.LevelId != null && ce.LevelId != ElementId.InvalidElementId)
+                            ? targetDoc.GetElement(ce.LevelId) as Level
+                            : null;
+                        string levelName = lvl?.Name;
+                        if (string.IsNullOrEmpty(levelName))
+                        {
+                            double zFt = double.NaN;
+                            if (ce.SketchPlane != null)
+                            {
+                                try { zFt = ce.SketchPlane.GetPlane().Origin.Z; } catch { }
+                            }
+                            if (double.IsNaN(zFt))
+                            {
+                                if (curve.IsBound)
+                                    zFt = curve.GetEndPoint(0).Z;
+                                else if (curve is Arc unboundArc)
+                                    zFt = unboundArc.Center.Z;
+                            }
+                            levelName = BimBuilder.ResolveNearestLevelNameByElevationFt(levelsByElev, zFt);
+                        }
+
+                        var irCurves = ExtractPulledRoomSeparatorCurves(curve, ctx, linkXf);
+                        if (irCurves.Count == 0) continue;
+
+                        string baseSyncKey = null;
+                        for (int segIdx = 0; segIdx < irCurves.Count; segIdx++)
+                        {
+                            var fields = new Dictionary<string, object>(StringComparer.Ordinal)
+                            {
+                                ["level"] = levelName ?? string.Empty,
+                                ["curve"] = irCurves[segIdx]
+                            };
+                            var wrapped = Wrap(ce, "room_separator", segIdx == 0 ? track : null, fields);
+                            if (segIdx == 0)
+                            {
+                                baseSyncKey = JsonCodec.GetString(wrapped, "sync_key", string.Empty);
+                            }
+                            else
+                            {
+                                wrapped["sync_key"] = BuildRoomSeparatorSegmentSyncKey(baseSyncKey, segIdx, irCurves.Count);
+                                elementSyncKeys[ce.Id.Value] = baseSyncKey;
+                                if (wrapped.TryGetValue("revit", out var revObj) && revObj is Dictionary<string, object> revDict)
+                                {
+                                    revDict.Remove("unique_id");
+                                }
+                            }
+                            outElements.Add(wrapped);
+                        }
                     }
-
-                    var irCurve = GeometryConverter.FromRevitCurve(curve, ctx, linkXf);
-                    if (irCurve == null) continue;
-
-                    var fields = new Dictionary<string, object>(StringComparer.Ordinal)
+                    catch (Exception ex)
                     {
-                        ["level"] = levelName ?? string.Empty,
-                        ["curve"] = irCurve
-                    };
-                    outElements.Add(Wrap(ce, "room_separator", track, fields));
+                        RecordPullElementSkippedWarning(outDiagnostics, sepEl, "room_separator", ex);
+                    }
                 }
             }
 
@@ -2670,6 +2704,199 @@ namespace Bimmux.RevitDaemon
             {
                 fields["top_offset"] = topOffsetDocUnits.Value;
             }
+        }
+
+        internal static string BuildRoomSeparatorSegmentSyncKey(string baseSyncKey, int segmentIndex, int segmentCount)
+        {
+            string key = baseSyncKey ?? string.Empty;
+            if (segmentCount <= 1 || segmentIndex <= 0)
+                return key;
+            return $"{key}/seg/{segmentIndex}";
+        }
+
+        /// <summary>
+        /// Splits a closed/full-circle arc into two valid 180-degree <c>arc</c> curves with distinct
+        /// start/end endpoints so every emitted <c>room_separator</c> conforms to IR v0.3 schema and round-trips.
+        /// </summary>
+        internal static List<Dictionary<string, object>> SplitClosedArcIntoTwoRoomSeparatorArcs(
+            double[] center,
+            double radius,
+            double[] xAxis,
+            double[] yAxis)
+        {
+            var result = new List<Dictionary<string, object>>();
+            if (center == null || center.Length < 3 || xAxis == null || xAxis.Length < 3 || yAxis == null || yAxis.Length < 3)
+                return result;
+            if (double.IsNaN(radius) || double.IsInfinity(radius) || radius <= 1e-6)
+                return result;
+
+            double xLen = Math.Sqrt(xAxis[0] * xAxis[0] + xAxis[1] * xAxis[1] + xAxis[2] * xAxis[2]);
+            double yLen = Math.Sqrt(yAxis[0] * yAxis[0] + yAxis[1] * yAxis[1] + yAxis[2] * yAxis[2]);
+            if (xLen <= 1e-9 || yLen <= 1e-9)
+                return result;
+
+            double ux = xAxis[0] / xLen, uy = xAxis[1] / xLen, uz = xAxis[2] / xLen;
+            double vx = yAxis[0] / yLen, vy = yAxis[1] / yLen, vz = yAxis[2] / yLen;
+
+            List<object> Pt(double sU, double sV) => new List<object>
+            {
+                Math.Round(center[0] + radius * (sU * ux + sV * vx), 4),
+                Math.Round(center[1] + radius * (sU * uy + sV * vy), 4),
+                Math.Round(center[2] + radius * (sU * uz + sV * vz), 4)
+            };
+
+            var p0 = Pt(1.0, 0.0);
+            var p90 = Pt(0.0, 1.0);
+            var p180 = Pt(-1.0, 0.0);
+            var p270 = Pt(0.0, -1.0);
+
+            result.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["type"] = "arc",
+                ["start"] = p0,
+                ["mid"] = p90,
+                ["end"] = p180
+            });
+            result.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["type"] = "arc",
+                ["start"] = new List<object>(p180),
+                ["mid"] = p270,
+                ["end"] = new List<object>(p0)
+            });
+            return result;
+        }
+
+        /// <summary>
+        /// Converts a tessellated 3D polyline (e.g. from a Revit <c>NurbSpline</c> or <c>Ellipse</c> room separator)
+        /// into valid IR <c>line</c> curves with non-zero horizontal length.
+        /// </summary>
+        internal static List<Dictionary<string, object>> TessellatePolylineToRoomSeparatorLines(
+            IReadOnlyList<double[]> points,
+            double minHorizontalLen = 1e-3)
+        {
+            var result = new List<Dictionary<string, object>>();
+            if (points == null || points.Count < 2)
+                return result;
+
+            double[] prev = null;
+            for (int i = 0; i < points.Count; i++)
+            {
+                var cur = points[i];
+                if (cur == null || cur.Length < 3) continue;
+                if (double.IsNaN(cur[0]) || double.IsInfinity(cur[0]) ||
+                    double.IsNaN(cur[1]) || double.IsInfinity(cur[1]) ||
+                    double.IsNaN(cur[2]) || double.IsInfinity(cur[2]))
+                    continue;
+
+                if (prev == null)
+                {
+                    prev = cur;
+                    continue;
+                }
+
+                double dx = cur[0] - prev[0];
+                double dy = cur[1] - prev[1];
+                if (Math.Sqrt(dx * dx + dy * dy) < minHorizontalLen)
+                    continue;
+
+                result.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["type"] = "line",
+                    ["start"] = new List<object> { prev[0], prev[1], prev[2] },
+                    ["end"] = new List<object> { cur[0], cur[1], cur[2] }
+                });
+                prev = cur;
+            }
+            return result;
+        }
+
+        private static List<Dictionary<string, object>> ExtractPulledRoomSeparatorCurves(
+            Curve rawCurve,
+            CoordContext ctx,
+            Transform linkXf)
+        {
+            var result = new List<Dictionary<string, object>>();
+            if (rawCurve == null)
+                return result;
+
+            Curve curve = (linkXf != null && !linkXf.IsIdentity)
+                ? rawCurve.CreateTransformed(linkXf)
+                : rawCurve;
+
+            if (curve is Line line && line.IsBound)
+            {
+                var p0 = line.GetEndPoint(0);
+                var p1 = line.GetEndPoint(1);
+                if (Math.Sqrt((p1.X - p0.X) * (p1.X - p0.X) + (p1.Y - p0.Y) * (p1.Y - p0.Y)) > 1e-6)
+                {
+                    result.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["type"] = "line",
+                        ["start"] = ctx.FromRevitXyz(p0),
+                        ["end"] = ctx.FromRevitXyz(p1)
+                    });
+                }
+                return result;
+            }
+
+            if (curve is Arc arc)
+            {
+                bool isClosedOrUnbound = !arc.IsBound
+                    || arc.GetEndPoint(0).DistanceTo(arc.GetEndPoint(1)) <= 1e-4;
+                if (isClosedOrUnbound)
+                {
+                    var cList = ctx.FromRevitXyz(arc.Center);
+                    var xList = ctx.FromRevitVector(arc.XDirection);
+                    var yList = ctx.FromRevitVector(arc.YDirection);
+                    var center = new[] { Convert.ToDouble(cList[0]), Convert.ToDouble(cList[1]), Convert.ToDouble(cList[2]) };
+                    var xAxis = new[] { Convert.ToDouble(xList[0]), Convert.ToDouble(xList[1]), Convert.ToDouble(xList[2]) };
+                    var yAxis = new[] { Convert.ToDouble(yList[0]), Convert.ToDouble(yList[1]), Convert.ToDouble(yList[2]) };
+                    return SplitClosedArcIntoTwoRoomSeparatorArcs(center, ctx.FromFeet(arc.Radius), xAxis, yAxis);
+                }
+
+                var s = arc.GetEndPoint(0);
+                var m = arc.Evaluate(0.5, true);
+                var e = arc.GetEndPoint(1);
+                if (Math.Sqrt((e.X - s.X) * (e.X - s.X) + (e.Y - s.Y) * (e.Y - s.Y)) > 1e-6)
+                {
+                    result.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["type"] = "arc",
+                        ["start"] = ctx.FromRevitXyz(s),
+                        ["mid"] = ctx.FromRevitXyz(m),
+                        ["end"] = ctx.FromRevitXyz(e)
+                    });
+                }
+                return result;
+            }
+
+            // NurbSpline, Ellipse, HermiteSpline, or any other Revit curve: tessellate into schema-valid line chords.
+            IList<XYZ> sampled = null;
+            if (curve.IsBound)
+            {
+                sampled = curve.Tessellate();
+            }
+            else if (curve.IsCyclic)
+            {
+                const int steps = 32;
+                double period = curve.Period;
+                var pts = new List<XYZ>(steps + 1);
+                for (int i = 0; i <= steps; i++)
+                    pts.Add(curve.Evaluate(period * i / steps, false));
+                sampled = pts;
+            }
+
+            if (sampled == null || sampled.Count < 2)
+                return result;
+
+            var docPts = new List<double[]>(sampled.Count);
+            foreach (var pt in sampled)
+            {
+                var pList = ctx.FromRevitXyz(pt);
+                docPts.Add(new[] { Convert.ToDouble(pList[0]), Convert.ToDouble(pList[1]), Convert.ToDouble(pList[2]) });
+            }
+            return TessellatePolylineToRoomSeparatorLines(docPts);
         }
     }
 }

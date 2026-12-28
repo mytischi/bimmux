@@ -1367,7 +1367,7 @@ fn build_all_ir_element_geoms(ir: &Value) -> Vec<IrElementGeom> {
 
         if matches!(
             kind.as_str(),
-            "level" | "grid" | "room" | "area" | "opening" | "property_line"
+            "level" | "grid" | "room" | "area" | "opening" | "property_line" | "room_separator"
         ) {
             out.push(IrElementGeom {
                 sync_key,
@@ -1896,5 +1896,44 @@ mod tests {
             "reason={:?}",
             report.reason
         );
+    }
+
+    #[test]
+    fn arc213_room_separator_is_non_solid_and_verify_passes_without_glb_mesh() {
+        let ir = json!({
+            "schema_version": "0.3",
+            "units": "mm",
+            "system_types": [
+                { "kind": "wall", "name": "Ext 200", "thickness_mm": 200.0 }
+            ],
+            "elements": [
+                { "sync_key": "level/L1", "kind": "level", "name": "Level 1", "elevation": 0.0 },
+                {
+                    "sync_key": "wall/w1",
+                    "kind": "wall",
+                    "level": "Level 1",
+                    "type_name": "Ext 200",
+                    "height": 3000.0,
+                    "curve": { "type": "line", "start": [0.0, 0.0, 0.0], "end": [4000.0, 0.0, 0.0] },
+                    "extensions": { "bimcraft_guid": "wall-guid-1" }
+                },
+                {
+                    "sync_key": "bimcraft/room_separator/rs1",
+                    "kind": "room_separator",
+                    "level": "Level 1",
+                    "curve": { "type": "line", "start": [2000.0, 0.0, 0.0], "end": [2000.0, 4000.0, 0.0] },
+                    "extensions": { "bimcraft_guid": "rs-guid-1" }
+                }
+            ]
+        });
+
+        let wall_mesh = axis_box([0.0, -100.0, 0.0], [4000.0, 100.0, 3000.0]);
+        let glb = build_test_glb(&[("wall-guid-1", "wall", 10, &wall_mesh)]);
+
+        let report = verify_ir_against_glb_bytes(&ir, &glb, "room_sep.glb", &VerifyOptions::default());
+        assert!(report.performed);
+        assert!(report.passed, "room_separator must not fail --verify: {:?}", report);
+        assert_eq!(report.summary.missing_in_glb, 0);
+        assert_eq!(report.summary.matched_ok, 1);
     }
 }

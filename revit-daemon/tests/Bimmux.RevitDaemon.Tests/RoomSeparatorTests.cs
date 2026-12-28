@@ -140,8 +140,8 @@ namespace Bimmux.RevitDaemon.Tests
                 ["curve"] = new Dictionary<string, object>(StringComparer.Ordinal)
                 {
                     ["type"] = "arc",
-                    ["start"] = Pt(0.0, 0.0),
-                    ["end"] = Pt(3000.0, 0.0)
+                    ["start"] = Pt(0.0, 0.0, 0.0),
+                    ["end"] = Pt(3000.0, 0.0, 0.0)
                 }
             };
             Assert.False(BimBuilder.TryPlanRoomSeparatorCurve(missingMidArc, out _, out _, out _, out _, out err));
@@ -152,24 +152,90 @@ namespace Bimmux.RevitDaemon.Tests
                 ["curve"] = new Dictionary<string, object>(StringComparer.Ordinal)
                 {
                     ["type"] = "line",
-                    ["start"] = Pt(100.0, 200.0),
-                    ["end"] = Pt(100.0, 200.0)
+                    ["start"] = Pt(100.0, 200.0, 0.0),
+                    ["end"] = Pt(100.0, 200.0, 0.0)
                 }
             };
             Assert.False(BimBuilder.TryPlanRoomSeparatorCurve(zeroLen, out _, out _, out _, out _, out err));
             Assert.Contains("zero", err, StringComparison.OrdinalIgnoreCase);
+
+            var twoElemPts = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["curve"] = new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["type"] = "line",
+                    ["start"] = new List<object> { 0.0, 0.0 },
+                    ["end"] = new List<object> { 1000.0, 0.0 }
+                }
+            };
+            Assert.False(BimBuilder.TryPlanRoomSeparatorCurve(twoElemPts, out _, out _, out _, out _, out err));
+            Assert.Contains("start", err, StringComparison.OrdinalIgnoreCase);
 
             var nurbs = new Dictionary<string, object>(StringComparer.Ordinal)
             {
                 ["curve"] = new Dictionary<string, object>(StringComparer.Ordinal)
                 {
                     ["type"] = "nurbs",
-                    ["start"] = Pt(0.0, 0.0),
-                    ["end"] = Pt(1000.0, 0.0)
+                    ["start"] = Pt(0.0, 0.0, 0.0),
+                    ["end"] = Pt(1000.0, 0.0, 0.0)
                 }
             };
             Assert.False(BimBuilder.TryPlanRoomSeparatorCurve(nurbs, out _, out _, out _, out _, out err));
             Assert.Contains("unsupported", err, StringComparison.OrdinalIgnoreCase);
+        }
+
+        [Fact]
+        public void SplitClosedArcIntoTwoRoomSeparatorArcs_ProducesTwoValid180DegreeArcs()
+        {
+            var arcs = SyncEngine.SplitClosedArcIntoTwoRoomSeparatorArcs(
+                center: new[] { 1000.0, 2000.0, 0.0 },
+                radius: 500.0,
+                xAxis: new[] { 1.0, 0.0, 0.0 },
+                yAxis: new[] { 0.0, 1.0, 0.0 });
+
+            Assert.Equal(2, arcs.Count);
+            foreach (var curve in arcs)
+            {
+                var el = new Dictionary<string, object>(StringComparer.Ordinal) { ["curve"] = curve };
+                Assert.True(BimBuilder.TryPlanRoomSeparatorCurve(el, out var cType, out var s, out var m, out var e, out var err), err);
+                Assert.Equal("arc", cType);
+                Assert.NotNull(m);
+                double chord = Math.Sqrt((e[0] - s[0]) * (e[0] - s[0]) + (e[1] - s[1]) * (e[1] - s[1]));
+                Assert.Equal(1000.0, chord, 3);
+            }
+
+            // Degenerate zero radius returns empty
+            Assert.Empty(SyncEngine.SplitClosedArcIntoTwoRoomSeparatorArcs(
+                new[] { 0.0, 0.0, 0.0 }, 0.0, new[] { 1.0, 0.0, 0.0 }, new[] { 0.0, 1.0, 0.0 }));
+        }
+
+        [Fact]
+        public void TessellatePolylineToRoomSeparatorLines_EmitsValidLineChordsAndSkipsTinySegments()
+        {
+            var pts = new List<double[]>
+            {
+                new[] { 0.0, 0.0, 0.0 },
+                new[] { 0.0001, 0.0, 0.0 }, // duplicate/tiny -> skipped
+                new[] { 1000.0, 250.0, 0.0 },
+                new[] { 2000.0, 0.0, 0.0 }
+            };
+            var lines = SyncEngine.TessellatePolylineToRoomSeparatorLines(pts);
+            Assert.Equal(2, lines.Count);
+            foreach (var curve in lines)
+            {
+                var el = new Dictionary<string, object>(StringComparer.Ordinal) { ["curve"] = curve };
+                Assert.True(BimBuilder.TryPlanRoomSeparatorCurve(el, out var cType, out _, out _, out _, out var err), err);
+                Assert.Equal("line", cType);
+            }
+        }
+
+        [Fact]
+        public void BuildRoomSeparatorSegmentSyncKey_PreservesBaseOnSingleAndFirstAndSuffixesTail()
+        {
+            Assert.Equal("sep/1", SyncEngine.BuildRoomSeparatorSegmentSyncKey("sep/1", 0, 1));
+            Assert.Equal("sep/1", SyncEngine.BuildRoomSeparatorSegmentSyncKey("sep/1", 0, 3));
+            Assert.Equal("sep/1/seg/1", SyncEngine.BuildRoomSeparatorSegmentSyncKey("sep/1", 1, 3));
+            Assert.Equal("sep/1/seg/2", SyncEngine.BuildRoomSeparatorSegmentSyncKey("sep/1", 2, 3));
         }
 
         [Fact]

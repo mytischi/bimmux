@@ -5,10 +5,11 @@
 //! Because `RoomSeparator` has no `params` map, round-trip identity is preserved via
 //! `extensions.bimcraft_guid` and deterministic GUID fallback in `resolve_or_alloc_bimc_slot`.
 
+use crate::bimcraft::deterministic_guid;
 use crate::guids::GuidIndex;
 use crate::json_mut::object_mut;
 use serde_json::{json, Map, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::f64::consts::TAU;
 
 const MIN_SEG_LEN_MM: f64 = 1e-4;
@@ -219,6 +220,7 @@ where
     let mut primary_id = String::new();
     let mut written = 0usize;
     let mut updated = 0usize;
+    let mut written_guids: HashSet<String> = HashSet::new();
 
     for (idx, (start, end)) in segs.into_iter().enumerate() {
         let seg_sk = if idx == 0 {
@@ -249,10 +251,31 @@ where
         if idx == 0 {
             primary_id = id_str.clone();
         }
+        written_guids.insert(guid);
         object_mut(project, "elements").insert(id_str, Value::Object(rec));
         written += 1;
         if is_upd {
             updated += 1;
+        }
+    }
+
+    // Prune orphaned tail chords left over when an arc room_separator shrinks or becomes a line on --base update.
+    if !sync_key.is_empty() && written < MAX_ARC_CHORDS {
+        let stale_tail_guids: HashSet<String> = (written..MAX_ARC_CHORDS)
+            .map(|tail_idx| {
+                deterministic_guid("roomseparator", &format!("{}/seg/{}", sync_key, tail_idx))
+            })
+            .filter(|g| !written_guids.contains(g))
+            .collect();
+        if let Some(elems) = project.get_mut("elements").and_then(Value::as_object_mut) {
+            elems.retain(|_, v| {
+                let is_stale_tail = v.get("category").and_then(Value::as_str)
+                    == Some("roomseparator")
+                    && v.get("guid")
+                        .and_then(Value::as_str)
+                        .is_some_and(|g| stale_tail_guids.contains(g));
+                !is_stale_tail
+            });
         }
     }
 

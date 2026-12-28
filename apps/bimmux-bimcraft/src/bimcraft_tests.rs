@@ -5447,6 +5447,89 @@ fn arc213_room_separator_round_trip_and_base_update_preserves_guid() {
         .collect();
     assert_eq!(p2_rs.len(), 1, "second --base write of Revit room_separator must update in place");
     assert_eq!(p2_rs[0].1["end"], json!([5000.0, 1000.0]));
+
+    // 5. Tessellated arc room_separator updated on --base to a shorter arc and then to a line prunes stale tail chords.
+    let arc_full_ir = json!({
+        "schema_version": "0.3",
+        "units": "mm",
+        "elements": [
+            { "sync_key": "level/L1", "kind": "level", "name": "Level 1", "elevation": 0.0 },
+            {
+                "sync_key": "revit/room_separator/arc_1",
+                "kind": "room_separator",
+                "level": "Level 1",
+                "curve": {
+                    "type": "arc",
+                    "start": [0.0, 0.0, 0.0],
+                    "mid": [1000.0, 1000.0, 0.0],
+                    "end": [2000.0, 0.0, 0.0]
+                }
+            }
+        ]
+    });
+    let arc_pass1 = convert_ir_to_bimc_project_with_diagnostics(&arc_full_ir, None, None).unwrap();
+    let count_rs = |proj: &Value| -> usize {
+        proj["elements"]
+            .as_object()
+            .unwrap()
+            .values()
+            .filter(|v| v["category"] == "roomseparator")
+            .count()
+    };
+    assert_eq!(count_rs(&arc_pass1.project), 12, "180-deg semicircle tessellates to 12 chords");
+
+    // Shorten arc to ~45 deg (3 chords) -> 9 stale tail chords must be pruned.
+    let arc_short_ir = json!({
+        "schema_version": "0.3",
+        "units": "mm",
+        "elements": [
+            { "sync_key": "level/L1", "kind": "level", "name": "Level 1", "elevation": 0.0 },
+            {
+                "sync_key": "revit/room_separator/arc_1",
+                "kind": "room_separator",
+                "level": "Level 1",
+                "curve": {
+                    "type": "arc",
+                    "start": [1000.0, 0.0, 0.0],
+                    "mid": [923.88, 382.68, 0.0],
+                    "end": [707.11, 707.11, 0.0]
+                }
+            }
+        ]
+    });
+    let arc_pass2 = convert_ir_to_bimc_project_with_diagnostics(
+        &arc_short_ir,
+        Some(arc_pass1.project.clone()),
+        None,
+    )
+    .unwrap();
+    assert_eq!(count_rs(&arc_pass2.project), 3, "shortening arc must prune stale tail chords");
+
+    // Convert arc to straight line (1 segment) -> remaining 2 tail chords must be pruned.
+    let line_ir = json!({
+        "schema_version": "0.3",
+        "units": "mm",
+        "elements": [
+            { "sync_key": "level/L1", "kind": "level", "name": "Level 1", "elevation": 0.0 },
+            {
+                "sync_key": "revit/room_separator/arc_1",
+                "kind": "room_separator",
+                "level": "Level 1",
+                "curve": {
+                    "type": "line",
+                    "start": [0.0, 0.0, 0.0],
+                    "end": [2000.0, 0.0, 0.0]
+                }
+            }
+        ]
+    });
+    let arc_pass3 = convert_ir_to_bimc_project_with_diagnostics(
+        &line_ir,
+        Some(arc_pass2.project.clone()),
+        None,
+    )
+    .unwrap();
+    assert_eq!(count_rs(&arc_pass3.project), 1, "converting arc to line must prune all tail chords");
 }
 
 #[test]
