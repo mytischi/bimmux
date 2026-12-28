@@ -4403,3 +4403,108 @@ fn s7_s8_elevation_and_detail_viewports_backfill_view_number_and_title_text_with
         .collect();
     assert_eq!(warns.len(), 2, "elevation & detail viewports must emit warn diagnostic explaining BIMCraft limitation");
 }
+
+#[test]
+fn pr50_review_rotated_site_transforms_hinge_side_vector_and_bbox_mm_axis() {
+    for rotation_deg in [90.0_f64, 180.0_f64] {
+        let ir = json!({
+            "schema_version": "0.4",
+            "units": "mm",
+            "coord_system": {
+                "origin": "project_base",
+                "offset": [0.0, 0.0, 0.0],
+                "rotation_deg": rotation_deg
+            },
+            "source": { "id": "revit:rotated-hinge-bbox" },
+            "extensions": {
+                "bimcraft_coordinates": { "base": [5000.0, 8000.0, 0.0], "survey": [0.0, 0.0, 0.0] }
+            },
+            "elements": [
+                { "sync_key": "lvl/1", "kind": "level", "name": "Level 1", "elevation": 0.0 },
+                {
+                    "sync_key": "wall/south",
+                    "kind": "wall",
+                    "level": "Level 1",
+                    "type_name": "Ext 200",
+                    "height": 3000.0,
+                    "curve": { "type": "line", "start": [0.0, 0.0, 0.0], "end": [9000.0, 0.0, 0.0] }
+                },
+                {
+                    "sync_key": "door/hinge-vec-start",
+                    "kind": "family_instance",
+                    "category": "OST_Doors",
+                    "family_name": "Single-Flush",
+                    "type_name": "0915 x 2134mm",
+                    "host_sync_key": "wall/south",
+                    "level": "Level 1",
+                    "location": [2000.0, 0.0, 0.0],
+                    "facing": [0.0, 1.0, 0.0],
+                    "hand": [1.0, 0.0, 0.0],
+                    "extensions": { "hinge_side": [-1.0, 0.0, 0.0] }
+                },
+                {
+                    "sync_key": "door/hinge-vec-end",
+                    "kind": "family_instance",
+                    "category": "OST_Doors",
+                    "family_name": "Single-Flush",
+                    "type_name": "0915 x 2134mm",
+                    "host_sync_key": "wall/south",
+                    "level": "Level 1",
+                    "location": [4500.0, 0.0, 0.0],
+                    "facing": [0.0, 1.0, 0.0],
+                    "hand": [-1.0, 0.0, 0.0],
+                    "extensions": { "hinge_side": [1.0, 0.0, 0.0] }
+                },
+                {
+                    "sync_key": "win/bbox-rotated",
+                    "kind": "family_instance",
+                    "category": "OST_Windows",
+                    "family_name": "Fixed Window",
+                    "type_name": "Special Glazing",
+                    "host_sync_key": "wall/south",
+                    "level": "Level 1",
+                    "location": [7000.0, 0.0, 900.0],
+                    "sill_height": 900.0,
+                    "bbox_mm": [[6575.0, -100.0, 900.0], [7425.0, 100.0, 2100.0]]
+                }
+            ]
+        });
+
+        let res = convert_ir_to_bimc_project_with_diagnostics(&ir, None, None).unwrap();
+        let elems = res.project["elements"].as_object().unwrap();
+
+        let d_start = elems
+            .values()
+            .find(|e| e["category"] == "door" && (e["offset"].as_f64().unwrap() - 2000.0).abs() < 1.0)
+            .expect("door at 2000 written");
+        assert_eq!(
+            d_start["flip_hand"], false,
+            "rot={rotation_deg}: vector extensions.hinge_side=[-1,0,0] must rotate with wall -> flip_hand=false"
+        );
+
+        let d_end = elems
+            .values()
+            .find(|e| e["category"] == "door" && (e["offset"].as_f64().unwrap() - 4500.0).abs() < 1.0)
+            .expect("door at 4500 written");
+        assert_eq!(
+            d_end["flip_hand"], true,
+            "rot={rotation_deg}: vector extensions.hinge_side=[1,0,0] must rotate with wall -> flip_hand=true"
+        );
+
+        let win_ty = &res.project["types"]["window"]["Special Glazing"];
+        assert!(
+            (win_ty["width"].as_f64().unwrap() - 850.0).abs() < 1e-6,
+            "rot={rotation_deg}: bbox_mm width must pick dx=850 along unrotated wall, not wall thickness dy=200; got {}",
+            win_ty["width"]
+        );
+        assert!(
+            (win_ty["height"].as_f64().unwrap() - 1200.0).abs() < 1e-6,
+            "rot={rotation_deg}: bbox_mm height must be dz=1200; got {}",
+            win_ty["height"]
+        );
+        assert!(
+            !res.diagnostics.iter().any(|d| d["code"] == "BIMCRAFT_OPENING_DIMS_FALLBACK"),
+            "rot={rotation_deg}: bbox_mm should resolve without fallback warning"
+        );
+    }
+}

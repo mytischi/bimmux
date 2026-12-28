@@ -213,6 +213,17 @@ impl CoordXform {
         ]
     }
 
+    /// Inverse of `rotate_dir2`: maps a BIMCraft-frame direction vector back into the unrotated IR frame.
+    pub fn unrotate_dir2(&self, v: [f64; 2]) -> [f64; 2] {
+        if self.rotation_deg.abs() <= 1e-9 {
+            return v;
+        }
+        [
+            v[0] * self.cos_r + v[1] * self.sin_r,
+            -v[0] * self.sin_r + v[1] * self.cos_r,
+        ]
+    }
+
     pub fn untransform_view_angle(&self, angle_deg: f64, frame: ViewFrameKind) -> f64 {
         match frame {
             ViewFrameKind::Plan => angle_deg + self.rotation_deg,
@@ -428,6 +439,12 @@ pub fn untransform_ir_elements_for_write(
                 }
                 if let Some(h) = obj.get_mut("hand") {
                     xform_dir_val(h);
+                }
+                if let Some(hs) = obj
+                    .get_mut("extensions")
+                    .and_then(|x| x.get_mut("hinge_side"))
+                {
+                    xform_dir_val(hs);
                 }
                 if let Some(hf) = obj.get_mut("host_face").and_then(Value::as_object_mut) {
                     if let Some(p) = hf.get_mut("point") {

@@ -8885,6 +8885,10 @@ impl ParsedLengthUnit {
 /// Parse a leading number + optional unit (including imperial feet-inches like `3'-0"` or `36"`).
 /// Returns `(raw_value_in_unit_or_mm, unit, consumed_bytes)`.
 fn parse_dim_token(s: &str) -> Option<(f64, ParsedLengthUnit, usize)> {
+    parse_dim_token_inner(s, false)
+}
+
+fn parse_dim_token_inner(s: &str, allow_zero: bool) -> Option<(f64, ParsedLengthUnit, usize)> {
     let bytes = s.as_bytes();
     let mut i = 0;
     let mut saw_digit = false;
@@ -8910,7 +8914,7 @@ fn parse_dim_token(s: &str) -> Option<(f64, ParsedLengthUnit, usize)> {
     }
     let num_str = s[..i].replace(',', ".");
     let val: f64 = num_str.parse().ok()?;
-    if !val.is_finite() || val <= 0.0 {
+    if !val.is_finite() || (allow_zero && val < 0.0) || (!allow_zero && val <= 0.0) {
         return None;
     }
 
@@ -8920,29 +8924,31 @@ fn parse_dim_token(s: &str) -> Option<(f64, ParsedLengthUnit, usize)> {
     let after_ws = &rest_after_num[ws_len..];
 
     // Check imperial feet + optional `-inches"` (e.g. `3'-0"`, `3' 6"`, `3'`)
-    if let Some(after_ft) = after_ws
-        .strip_prefix('\'')
-        .or_else(|| after_ws.strip_prefix('′'))
-    {
-        let mut consumed = i + ws_len + (after_ws.len() - after_ft.len());
-        let trimmed = after_ft.trim_start();
-        let skipped = after_ft.len() - trimmed.len();
-        let maybe_in = trimmed.strip_prefix('-').map(|t| (t.trim_start(), true));
-        let (in_src, extra_skip) = if let Some((t, _)) = maybe_in {
-            (t, after_ft.len() - t.len())
-        } else {
-            (trimmed, skipped)
-        };
-        if let Some((in_val, in_unit, in_len)) = parse_dim_token(in_src) {
-            if matches!(in_unit, ParsedLengthUnit::Inch | ParsedLengthUnit::None)
-                && (in_unit == ParsedLengthUnit::Inch || maybe_in.is_some())
-            {
-                let total_mm = val * 304.8 + in_val * 25.4;
-                consumed = i + ws_len + (after_ws.len() - after_ft.len()) + extra_skip + in_len;
-                return Some((total_mm, ParsedLengthUnit::Mm, consumed));
+    if !allow_zero {
+        if let Some(after_ft) = after_ws
+            .strip_prefix('\'')
+            .or_else(|| after_ws.strip_prefix('′'))
+        {
+            let mut consumed = i + ws_len + (after_ws.len() - after_ft.len());
+            let trimmed = after_ft.trim_start();
+            let skipped = after_ft.len() - trimmed.len();
+            let maybe_in = trimmed.strip_prefix('-').map(|t| (t.trim_start(), true));
+            let (in_src, extra_skip) = if let Some((t, _)) = maybe_in {
+                (t, after_ft.len() - t.len())
+            } else {
+                (trimmed, skipped)
+            };
+            if let Some((in_val, in_unit, in_len)) = parse_dim_token_inner(in_src, true) {
+                if matches!(in_unit, ParsedLengthUnit::Inch | ParsedLengthUnit::None)
+                    && (in_unit == ParsedLengthUnit::Inch || maybe_in.is_some())
+                {
+                    let total_mm = val * 304.8 + in_val * 25.4;
+                    consumed = i + ws_len + (after_ws.len() - after_ft.len()) + extra_skip + in_len;
+                    return Some((total_mm, ParsedLengthUnit::Mm, consumed));
+                }
             }
+            return Some((val, ParsedLengthUnit::Foot, consumed));
         }
-        return Some((val, ParsedLengthUnit::Foot, consumed));
     }
 
     // Double-quote / prime inch symbol
@@ -9273,53 +9279,62 @@ fn extract_opening_dims_from_base(
     let mut height: Option<f64> = None;
     let mut sill: Option<f64> = None;
 
-    // 1. Existing --base opening record's currently bound family/type or project opening type
-    if let Some(rec) = existing_rec {
-        let resolve = |raw: &str| -> String {
-            base_guid_to_name
-                .get(raw)
-                .cloned()
-                .unwrap_or_else(|| raw.to_string())
-        };
-        let rec_fam = rec
-            .get("family")
-            .and_then(Value::as_str)
-            .map(resolve)
-            .filter(|s| !s.is_empty());
-        let rec_ty = rec
-            .get("type")
-            .and_then(Value::as_str)
-            .map(resolve)
-            .filter(|s| !s.is_empty());
-
-        if let (Some(rf), Some(rt)) = (rec_fam.as_deref(), rec_ty.as_deref()) {
-            let short_ty = rt
-                .strip_prefix(&format!("{rf}: "))
-                .unwrap_or(rt);
-            let (bw, bh, bs) = lookup_bimc_family_opening_dims(project, rf, short_ty);
-            width = width.or(bw);
-            height = height.or(bh);
-            sill = sill.or(bs);
-        } else if let Some(rt) = rec_ty.as_deref() {
-            let (bw, bh, bs) = lookup_bimc_project_opening_type_dims(project, cat_s, rt);
+    // 1. Incoming target family/type or project opening type already present in `--base`
+    //    MUST be consulted first so changing an existing opening's `type_name` never copies
+    //    the old type's dimensions into the new type.
+    if !type_name.is_empty() {
+        let (bw, bh, bs) = lookup_bimc_family_opening_dims(project, fam_name, type_name);
+        width = width.or(bw);
+        height = height.or(bh);
+        sill = sill.or(bs);
+        if width.is_none() || height.is_none() {
+            let (bw, bh, bs) = lookup_bimc_project_opening_type_dims(project, cat_s, type_name);
             width = width.or(bw);
             height = height.or(bh);
             sill = sill.or(bs);
         }
     }
 
-    // 2. Target family/type or project opening type already present in --base
-    if width.is_none() || height.is_none() {
-        let (bw, bh, bs) = lookup_bimc_family_opening_dims(project, fam_name, type_name);
-        width = width.or(bw);
-        height = height.or(bh);
-        sill = sill.or(bs);
-    }
-    if width.is_none() || height.is_none() {
-        let (bw, bh, bs) = lookup_bimc_project_opening_type_dims(project, cat_s, type_name);
-        width = width.or(bw);
-        height = height.or(bh);
-        sill = sill.or(bs);
+    // 2. Existing `--base` opening record's currently bound family/type or project opening type,
+    //    ONLY when its type matches the incoming target `type_name` (or incoming `type_name` is empty).
+    if (width.is_none() || height.is_none()) && existing_rec.is_some() {
+        if let Some(rec) = existing_rec {
+            let resolve = |raw: &str| -> String {
+                base_guid_to_name
+                    .get(raw)
+                    .cloned()
+                    .unwrap_or_else(|| raw.to_string())
+            };
+            let rec_fam = rec
+                .get("family")
+                .and_then(Value::as_str)
+                .map(resolve)
+                .filter(|s| !s.is_empty());
+            let rec_ty = rec
+                .get("type")
+                .and_then(Value::as_str)
+                .map(resolve)
+                .filter(|s| !s.is_empty());
+
+            if let (Some(rf), Some(rt)) = (rec_fam.as_deref(), rec_ty.as_deref()) {
+                let short_ty = rt.strip_prefix(&format!("{rf}: ")).unwrap_or(rt);
+                let type_matches = type_name.is_empty() || short_ty == type_name;
+                let fam_matches = fam_name.is_empty() || rf == fam_name;
+                if type_matches && fam_matches {
+                    let (bw, bh, bs) = lookup_bimc_family_opening_dims(project, rf, short_ty);
+                    width = width.or(bw);
+                    height = height.or(bh);
+                    sill = sill.or(bs);
+                }
+            } else if let Some(rt) = rec_ty.as_deref() {
+                if type_name.is_empty() || rt == type_name {
+                    let (bw, bh, bs) = lookup_bimc_project_opening_type_dims(project, cat_s, rt);
+                    width = width.or(bw);
+                    height = height.or(bh);
+                    sill = sill.or(bs);
+                }
+            }
+        }
     }
 
     (width, height, sill)
@@ -12184,6 +12199,7 @@ pub fn convert_ir_to_bimc_project_with_options(
                                     .and_then(Value::as_str)
                                     .filter(|s| !s.is_empty())
                                     .unwrap_or(type_name);
+                                let [ir_ux, ir_uy] = coord_xform.unrotate_dir2([ux, uy]);
                                 let dims = extract_opening_dims_from_ir_def(
                                     fdef,
                                     bimc_fam,
@@ -12194,8 +12210,8 @@ pub fn convert_ir_to_bimc_project_with_options(
                                     &project,
                                     &base_guid_to_name,
                                     is_upd.then_some(&rec),
-                                    ux,
-                                    uy,
+                                    ir_ux,
+                                    ir_uy,
                                     sk,
                                     &mut diagnostics,
                                 );
@@ -12264,6 +12280,7 @@ pub fn convert_ir_to_bimc_project_with_options(
                                     || (base_has_project_type && !base_has_family)
                                     || (!base_has_family && !has_custom_forms);
 
+                                let [ir_ux, ir_uy] = coord_xform.unrotate_dir2([ux, uy]);
                                 let dims = extract_opening_dims_from_ir_def(
                                     fdef,
                                     fam_name,
@@ -12274,8 +12291,8 @@ pub fn convert_ir_to_bimc_project_with_options(
                                     &project,
                                     &base_guid_to_name,
                                     is_upd.then_some(&rec),
-                                    ux,
-                                    uy,
+                                    ir_ux,
+                                    ir_uy,
                                     sk,
                                     &mut diagnostics,
                                 );
