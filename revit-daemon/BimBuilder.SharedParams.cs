@@ -959,6 +959,7 @@ namespace Bimmux.RevitDaemon
                 case "roof": return "OST_Roofs";
                 case "ceiling": return "OST_Ceilings";
                 case "toposolid": return "OST_Toposolid";
+                case "property_line": return "OST_Site";
                 case "column":
                     return JsonCodec.GetBool(el, "structural", true) ? "OST_StructuralColumns" : "OST_Columns";
                 case "beam": return "OST_StructuralFraming";

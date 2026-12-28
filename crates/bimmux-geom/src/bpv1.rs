@@ -209,6 +209,7 @@ pub(crate) fn kind_style(kind: &str) -> ([u8; 3], f32, &'static str) {
         "roof" => ([180, 128, 235], 1.0, "arch"),
         "ceiling" => ([203, 213, 225], 0.92, "arch"),
         "toposolid" => ([140, 168, 134], 1.0, "site"),
+        "property_line" => ([214, 69, 65], 0.85, "site"),
         "column" => ([148, 163, 184], 1.0, "struct"),
         "beam" => ([120, 144, 176], 1.0, "struct"),
         "stair" => ([182, 188, 196], 1.0, "arch"),
@@ -814,6 +815,11 @@ pub(crate) fn build_element_meshes(
                 if let Some(m) = mesh_opt {
                     parts.push((m, ROLE_SOLID, solid_rgba));
                 }
+            }
+        }
+        "property_line" => {
+            if let Some(m) = crate::property_line::build_property_line_mesh(el, scale) {
+                parts.push((m, ROLE_SOLID, solid_rgba));
             }
         }
         "column" => {

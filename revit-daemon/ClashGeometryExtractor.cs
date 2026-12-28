@@ -612,7 +612,8 @@ namespace Bimmux.RevitDaemon
 
             foreach (Element elem in collector)
             {
-                if (elem == null || elem.Category == null) continue;
+                // A site boundary is a line on the ground, not a body: it crosses paving and walls by design.
+                if (elem == null || elem.Category == null || BimBuilder.IsPropertyLine(elem)) continue;
                 long eid = IdToLong(elem.Id);
 
                 string syncKey = string.Empty;
@@ -885,6 +886,7 @@ namespace Bimmux.RevitDaemon
             if (elem is Ceiling) return "ceiling";
             if (elem is Stairs) return "stair";
             if (elem is Railing) return "railing";
+            if (BimBuilder.IsPropertyLine(elem)) return "property_line";
             if (elem is DirectShape) return bicName == "OST_Ramps" ? "ramp" : (bicName == "OST_Stairs" ? "stair" : "direct_shape");
             switch (bicName)
             {

@@ -2000,7 +2000,7 @@ def extract_mesh(
     )
 
 
-BIMMUX_VERSION = "0.8.7"
+BIMMUX_VERSION = "0.8.8"
 
 
 def _resolve_bimmux_version() -> str:
@@ -3167,6 +3167,34 @@ class Scene:
             el["sub_divisions"] = sub_divisions
         if type_name:
             el["type_name"] = type_name
+        self._attach_common(el, **common)
+        return self
+
+    def add_property_line(
+        self,
+        sync_key: str,
+        boundary: Sequence[Sequence[float]],
+        height: float | None = None,
+        name: str | None = None,
+        level: str | None = None,
+        **common: Any,
+    ) -> Scene:
+        """Site boundary: a vertical strip of zero thickness, 1000 mm high by default.
+
+        ``boundary`` is the lower edge as ``[x, y, z]`` points. Give every point the height of the
+        terrain and add points where the terrain bends.
+        """
+        el: dict[str, Any] = {
+            "sync_key": sync_key,
+            "kind": "property_line",
+            "boundary": [_pt3(p) for p in boundary],
+        }
+        if height is not None:
+            el["height"] = _num(height)
+        if name:
+            el["name"] = name
+        if level:
+            el["level"] = level
         self._attach_common(el, **common)
         return self
 

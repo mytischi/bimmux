@@ -425,6 +425,33 @@
         }
       ]
     },
+    "property_line_element": {
+      "allOf": [
+        { "$ref": "#/$defs/element_common" },
+        {
+          "required": ["boundary"],
+          "properties": {
+            "kind": { "const": "property_line" },
+            "name": { "type": "string" },
+            "boundary": {
+              "oneOf": [
+                { "type": "array", "minItems": 3, "items": { "$ref": "#/$defs/point3" } },
+                { "type": "array", "minItems": 2, "items": { "oneOf": [{ "$ref": "#/$defs/line_curve" }, { "$ref": "#/$defs/arc_curve" }] } }
+              ],
+              "description": "Site boundary: a vertical strip of zero thickness. The points, or a closed loop of lines and arcs, give its lower edge on the terrain."
+            },
+            "height": {
+              "type": "number",
+              "exclusiveMinimum": 0,
+              "description": "Strip height in document units; 1000 mm when omitted."
+            },
+            "level": { "type": "string" },
+            "area_m2": { "type": "number" },
+            "material": { "type": "string" }
+          }
+        }
+      ]
+    },
     "component_family_element": {
       "allOf": [
         { "$ref": "#/$defs/element_common" },
@@ -605,6 +632,7 @@
         { "$ref": "#/$defs/component_family_element" },
         { "$ref": "#/$defs/direct_shape_element" },
         { "$ref": "#/$defs/toposolid_element" },
+        { "$ref": "#/$defs/property_line_element" },
         { "$ref": "#/$defs/spatial_element" }
       ]
     }

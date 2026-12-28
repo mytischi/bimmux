@@ -84,6 +84,25 @@ every stair and shaft before you draw the slab.
 - If a storefront stands in front of a backing wall, that wall needs its own plain opening.
 - Turn off room bounding on the storefront when the backing wall already bounds the room.
 
+### Site model
+
+- **Ground surfaces share vertices.** Split the plot into areas from one common set of lines and take every height from one
+  function. Otherwise neighbouring surfaces get gaps, overlaps and small steps.
+- **The site boundary follows the terrain.** Use `property_line`: one closed strip of constant height and zero thickness.
+  A strip drawn straight between the corners of the plot leaves the ground: 180 mm on a nearly flat plot.
+  From BIMCraft, `bimmux` lays it on the toposolids of the same model. In other sources, give each point its height
+  and add points where the ground bends.
+- **Building footprints must not overlap in plan:** above ground, overhangs and the underground part. An area that is counted twice
+  changes the building area.
+- **Revit's own property line has no 3D geometry** and does not get into IFC.
+
+### Regulated models (permits, expert review)
+
+- Read the text of the requirement, the table of classes and the table of clash checks. Then open the regulator's sample file and
+  measure it. If the sample contradicts the text, follow the text, write down the contradiction and tell the user.
+- Before you fix an overlap, check whether the requirement compares these two groups of elements at all.
+- A passed IDS check is not proof of geometry: IDS reads classes and properties, not positions.
+
 ### Working in BIMCraft
 
 - Curtain walls are placed by a face line, not by the centre. Calculate the line from the face you need.
@@ -109,6 +128,9 @@ A clean picture in the authoring tool says nothing about the IR.
 | Authoring model to IR | `bimmux bimcraft read --verify` for number, boxes and volumes; materials by hand; read `diagnostics` and the skipped list | Skipped element types, profile replaced by a box, default height |
 | IR to viewer | `bimmux render` of the same IR | Openings or voids not cut |
 | IR to Revit | `bimmux verify model.ir.json`: bounding box, volume and material by `sync_key`; read the skipped list | Shifted elements, empty families, merged materials |
+| Any tool to IFC | Open the **IFC itself**: classes, positions, property sets | A class replaced by a proxy, elements shifted by the level height, a missing property set |
+
+Read the reasons in the skipped list. "No differences" says nothing about a skipped element.
 
 Pass criterion used in practice: position within 1 mm, volume within 0.5 %.
 
