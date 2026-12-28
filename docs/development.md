@@ -4,7 +4,7 @@
 
 ```text
   [BIMCraft .bimc]    ──┐   ┌─► [bimmux audit / clash]  ──┐   ┌─► [bimmux Core CLI (Rust)]
-  [Rhino / Blender]   ──┼─► │   [bimmux render / mcp]   ├─► │     pull / plan / apply / export
+  [Rhino / Blender]   ──┼─► │   [bimmux render / mcp]   ├─► │     pull / plan / apply / verify / export
   [SketchUp / IFC/Py] ──┘   └─► [extras/* (opt-in)]     ┘   └─► [C# Revit Daemon (2024–2026)]
                         Scene/BIM IR v0.3 (JSON / NDJSON + out-of-band blobs)
                                       └─► [bimmux-cockpit (Tauri 2 + WebGPU 3D UI)]
@@ -12,7 +12,8 @@
 
 - **Unix philosophy:** Small single-purpose tools reading and writing a neutral **Scene/BIM IR v0.3** via `stdin`/`stdout` or files, keeping heavy geometry out-of-band on disk. Unknown subcommands dispatch to external `bimmux-<tool>` plugins.
 - **Process isolation:** 3D tools and Revit run in separate processes. A thin C# Revit add-in auto-starts with Revit and serves local Named Pipe JSON-RPC.
-- **Idempotent sync (`pull` / `plan` / `apply`):** Stable `sync_key ↔ UniqueId` tracking with split `geom_hash` / `meta_hash` in Revit `ExtensibleStorage`, `SketchEditScope` in-place slab updates, `UniqueId` adoption for existing Revit elements, and read-only `bimmux guard lock` protection.
+- **Idempotent sync (`pull` / `plan` / `apply` / `verify`):** Stable `sync_key ↔ UniqueId` tracking with split `geom_hash` / `meta_hash` in Revit `ExtensibleStorage`, `SketchEditScope` in-place slab updates, `UniqueId` adoption for existing Revit elements, batched applies (`--batch-seconds`), partial transfers (`--only`), shared parameter binding (`--shared-params`, `project_info`), and read-only `bimmux guard lock` protection.
+- **Own Revit types & geometry fidelity:** Builds dedicated Revit types (`BimBuilder.OwnTypes.cs`, `BimBuilder.RailingTypes.cs`) for columns, stairs, toposolids, ramps (sloped `FloorType` and `ExtensibleStorage` DirectShape round-trip), and railings (posts, balusters, glass panels). `bimmux-clash` and `bimmux verify` evaluate triangulated `toposolid` meshes and typed railing geometry.
 - **Native parametric families (BIMCraft ↔ Revit):** Compiles `.bimc` definitions into native Revit `.rfa` files (Tier 1 library binding, Tier 2 formula-driven sketches with Void cuts, conditional visibility, flexing 2D Plan Swing & Flex Gate, plus nested/shared DAG, `<Family Type...>`, face-hosted, 4-point adaptive, MEP connectors, Provenance Guard, and lossless round-trip).
 - **Single interactive 3D UI (`bimmux-cockpit`) + headless agent render (`bimmux render`):** Interactive 3D inspection (WebGPU `@ifc-lite/renderer/core` over binary `BPV1` with local Three.js WebGL2 fallback, 3D-diff, section box, parametric lenses, clash/audit workspace) lives exclusively in `bimmux-cockpit` (opened directly from CLI via `bimmux cockpit [file|-]`). For headless agents and CI, synchronous `bimmux render <input|-> -o shot.png` captures PNG views directly with zero Python and zero Revit.
 
@@ -25,12 +26,12 @@ bimmux/
 ├── install.ps1                     # One-line binary release installer
 ├── uninstall.ps1                   # Clean uninstaller
 ├── install-all.ps1                 # Developer source-build installer
-├── docs/                           # Building workflow for agents & CAD modeling guideline
+├── docs/                           # Commands, development, building workflow, CAD guideline & release notes
 ├── skill/SKILL.md                  # Agent skill reference
 ├── schema/                         # Scene/BIM IR v0.1..v0.3, geometry-defaults, export-preset
 ├── Cargo.toml                      # Root Cargo workspace (single Cargo.lock)
 ├── crates/                         # Shared pure-Rust crates (ir, rpc, workspace, geom, clash, viewer, audit)
-├── cli/                            # Sync Rust Core CLI (`bimmux.exe`: sync, clash, audit, render, cockpit, mcp + plugin dispatch)
+├── cli/                            # Sync Rust Core CLI (`bimmux.exe`: sync, clash, audit, verify, render, cockpit, mcp + plugin dispatch)
 ├── apps/                           # External native Rust plugins (`bimmux-bimcraft`, `bimmux-import` w/ pure-Rust IFC)
 ├── cockpit/                        # Local-first Tauri 2 + React + axum multi-project Cockpit (links crates/* in-process)
 ├── revit-daemon/                   # Multi-target C# Revit add-in (Revit 2024 net48, 2025, 2026 net8.0-windows)

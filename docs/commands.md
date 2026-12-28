@@ -5,7 +5,7 @@ The full list of options is in `bimmux --help` and `bimmux <command> --help`.
 ## Installation
 
 What gets installed (no administrator rights needed):
-- **`bimmux.exe`** (Rust Core CLI: Revit sync, `bimmux clash`, `bimmux audit`, `bimmux render`, `bimmux cockpit`, `bimmux pack-scene`, `bimmux metrics`, `bimmux map`, `bimmux export`, `bimmux mcp`, `bimmux update` + git-style `bimmux-<tool>` plugin dispatch) → `%LOCALAPPDATA%\bimmux\bin` (added to User `PATH`).
+- **`bimmux.exe`** (Rust Core CLI: Revit sync, `bimmux clash`, `bimmux audit`, `bimmux verify`, `bimmux render`, `bimmux cockpit`, `bimmux pack-scene`, `bimmux metrics`, `bimmux map`, `bimmux export`, `bimmux mcp`, `bimmux update` + git-style `bimmux-<tool>` plugin dispatch) → `%LOCALAPPDATA%\bimmux\bin` (added to User `PATH`).
 - **Native Rust plugins:** **`bimmux-bimcraft.exe`** (`.bimc` ↔ IR v0.3) and **`bimmux-import.exe`** (OBJ/STL/GLB/glTF + pure-Rust IFC2x3/IFC4/IFC4X3 via `ifc-lite`).
 - **`bimmux-cockpit.exe`** (local-first Tauri 2 + React + axum multi-project 3D Cockpit with WebGPU/WebGL2 viewport, 3D-diff, section box, clash/audit workspace, and `--headless --lan` server).
 - **`Bimmux.RevitDaemon.dll`** + `.addin` manifest for detected **Revit 2024** (`net48`), **Revit 2025**, and **Revit 2026** (`net8.0-windows`).
@@ -31,7 +31,7 @@ Offline ZIP bundles are published on [GitHub Releases](https://github.com/mytisc
 
 ## Common Workflows
 
-### 1. Discovery, Guards & Idempotent Sync
+### 1. Discovery, Guards, Idempotent Sync & Verification
 ```powershell
 bimmux doctor
 bimmux targets
@@ -41,6 +41,8 @@ bimmux --target 2026 --doc MyModel pull --catalog --out catalog.json
 bimmux --target 2026 --doc MyModel plan model.ir.json --fallback-types
 bimmux --target 2026 --doc MyModel apply model.ir.json --fallback-types --prune
 bimmux --target 2026 --doc MyModel apply model.ir.json --shared-params shared_params.txt
+bimmux --target 2026 --doc MyModel apply model.ir.json --only "wall_*" --batch-seconds 30
+bimmux --target 2026 --doc MyModel verify model.ir.json --json
 ```
 `plan`, `apply`, and `watch` accept `--shared-params <file.txt>` (or `shared_params` in `.bimmux/project.yaml`) to bind missing parameters from a Revit shared parameter file. On curtain walls, `curtain.mullion_parameters`, `curtain.panel_parameters`, and `curtain.panel_parameters_by_type` (per panel or basic wall type name, overlaying `panel_parameters`) write instance parameters to every mullion and every panel (skipping doors/windows and own IR inserts), and `--shared-params` binds them to curtain wall mullions and panels as well.
 
@@ -51,6 +53,8 @@ Checks such as `bimmux clash --filter` attach `annotations[]` to elements:
 Parameter values: a bare number uses the document `units` for lengths, m2 for areas, m3 for volumes, and degrees for angles. To be explicit, write `{"value": 50, "unit": "mm"}`. A plain number written as text (`"12.5"`) is accepted. IR files pulled by version 0.8.7 or older hold angle parameters as bare radians, so pull them again before applying.
 
 `pull` always writes `project_info`. Remove it before you apply a pulled IR to another document: it overwrites the project name, number, client, and address there.
+
+Own Revit types & verification: without `--fallback-types`, a named type must exist in the document (otherwise `apply` fails with `MISSING_TYPE`; own types from earlier runs count). With `--fallback-types`, `bimmux` builds an own Revit type instead of borrowing an unrelated shape for columns with known sizes, stairs, toposolids (`thickness_mm` or `system_types[kind=toposolid]` with layers), and straight ramps (`thickness`; ramps with landings stay a shape). Railings build an own Revit type (rails, posts, balusters, and glass panels) when the IR defines `system_types[kind=railing]` or an inline `railing_type`. `bimmux verify` compares the live Revit model against the source IR, including triangulated `toposolid` meshes and typed railing geometry.
 
 ### 2. BIMCraft ↔ Revit Parametric Families, Studio Mapping & Live Watch
 ```powershell
@@ -64,6 +68,10 @@ bimmux map check house.bimc --target 2026 --strict
 # Convert .bimc -> Scene/BIM IR v0.3 (auto-applies .bimmux/family-map.yaml cascade) and apply to Revit
 bimmux bimcraft read house.bimc -o house.ir.json
 bimmux --target 2026 --doc MyModel apply house.ir.json --fallback-types
+
+# Optional: verify conversion geometry against BIMCraft's GLB (requires bimcraft-cli or --verify-glb;
+# without a reference GLB the IR file is still written, but the command exits with code 2)
+bimmux bimcraft read house.bimc -o house.ir.json --verify
 
 # Live watch: save in BIMCraft -> auto-sync Revit + update live IR for Cockpit
 bimmux watch house.bimc --apply --target 2026 --emit-ir live.ir.json --fallback-types
@@ -131,12 +139,15 @@ Missing or unreadable files, or a property sets file with no `PropertySet:` line
 
 Revit writes elements of the class `IfcExternalSpatialElement` (site boundaries) to the IFC4 Reference View as `IfcBuildingElementProxy` and skips their property sets. `bimmux export` puts the class and the sets back; all other elements keep exactly the sets of your file.
 
-### 6. Multi-3D Adapters & Logs
+### 6. Multi-3D Adapters, Optional IDS 1.0 Check & Logs
 ```powershell
 python adapters/py/examples/parametric_pavilion.py | bimmux --target 2026 apply - --fallback-types
 bimmux-blender read concept.blend --level "Level 1" | bimmux --target 2026 apply - --fallback-types
 bimmux-sketchup read concept.skp --map mapping.yaml | bimmux --target 2026 apply - --fallback-types
 bimmux-import read site_model.ifc | bimmux --target 2026 apply - --fallback-types
+
+# Optional IDS 1.0 check (extras/agr; legacy --rules/--enrich/--stage were removed)
+python extras/agr/bimmux_agr.py model.ir.json --ids requirements.ids --report agr_report.json --fail-on fail
 
 bimmux logs --errors --since 1h --json
 bimmux logs --daemon --tail 30
