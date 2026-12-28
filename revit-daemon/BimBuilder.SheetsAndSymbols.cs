@@ -196,9 +196,10 @@ namespace Bimmux.RevitDaemon
             {
                 string detailNumStr = Convert.ToInt64(dnObj, CultureInfo.InvariantCulture).ToString(CultureInfo.InvariantCulture);
                 var dnParam = vp.get_Parameter(BuiltInParameter.VIEWPORT_DETAIL_NUMBER);
-                if (dnParam != null && !dnParam.IsReadOnly && !string.Equals(dnParam.AsString()?.Trim(), detailNumStr, StringComparison.OrdinalIgnoreCase))
+                string currentNum = dnParam?.AsString()?.Trim();
+                if (dnParam != null && !dnParam.IsReadOnly && !string.Equals(currentNum, detailNumStr, StringComparison.OrdinalIgnoreCase))
                 {
-                    var usedNumbers = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { detailNumStr };
+                    var otherNumbers = new List<string>();
                     Viewport collidingVp = null;
                     var sheetVpIds = sheet.GetAllViewports();
                     if (sheetVpIds != null)
@@ -212,7 +213,7 @@ namespace Bimmux.RevitDaemon
                             string otherNum = otherVp.get_Parameter(BuiltInParameter.VIEWPORT_DETAIL_NUMBER)?.AsString()?.Trim();
                             if (!string.IsNullOrEmpty(otherNum))
                             {
-                                usedNumbers.Add(otherNum);
+                                otherNumbers.Add(otherNum);
                                 if (collidingVp == null && string.Equals(otherNum, detailNumStr, StringComparison.OrdinalIgnoreCase))
                                     collidingVp = otherVp;
                             }
@@ -226,11 +227,27 @@ namespace Bimmux.RevitDaemon
                         var collidingParam = collidingVp.get_Parameter(BuiltInParameter.VIEWPORT_DETAIL_NUMBER);
                         if (collidingIsTracked && collidingParam != null && !collidingParam.IsReadOnly)
                         {
-                            string nextFree = ViewCoordProjector.PickNextUnusedDetailNumber(usedNumbers);
+                            // Exclude vp's own currentNum, target detailNumStr, and all other viewport numbers on the sheet
+                            string nextFree = ViewCoordProjector.PickTempReassignmentDetailNumber(currentNum, detailNumStr, otherNumbers);
                             try
                             {
-                                collidingParam.Set(nextFree);
-                                doc.Regenerate();
+                                bool reassigned = collidingParam.Set(nextFree);
+                                if (!reassigned)
+                                {
+                                    canAssignDetailNum = false;
+                                    b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                                    {
+                                        ["source"] = "drawings",
+                                        ["severity"] = "warning",
+                                        ["code"] = "DRAWING_VIEWPORT_DETAIL_NUMBER_CONFLICT",
+                                        ["sync_key"] = syncKey,
+                                        ["message"] = $"Revit rejected reassigning colliding tracked viewport (id={collidingVp.Id.Value}) from detail_number='{detailNumStr}' to '{nextFree}'; kept '{currentNum}' to prevent transaction rollback."
+                                    });
+                                }
+                                else
+                                {
+                                    doc.Regenerate();
+                                }
                             }
                             catch (Autodesk.Revit.Exceptions.ApplicationException ex)
                             {
@@ -255,7 +272,7 @@ namespace Bimmux.RevitDaemon
                                 ["severity"] = "warning",
                                 ["code"] = "DRAWING_VIEWPORT_DETAIL_NUMBER_CONFLICT",
                                 ["sync_key"] = syncKey,
-                                ["message"] = $"Sheet '{sheet.SheetNumber}' already has an untracked viewport (id={collidingVp.Id.Value}) with detail_number='{detailNumStr}'; kept '{dnParam.AsString()}' to prevent transaction rollback."
+                                ["message"] = $"Sheet '{sheet.SheetNumber}' already has an untracked viewport (id={collidingVp.Id.Value}) with detail_number='{detailNumStr}'; kept '{currentNum}' to prevent transaction rollback."
                             });
                         }
                     }

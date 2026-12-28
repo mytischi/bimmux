@@ -801,6 +801,34 @@ namespace Bimmux.RevitDaemon
         }
 
         /// <summary>
+        /// Picks a temporary unused detail number for reassigning a colliding tracked viewport on a sheet,
+        /// guaranteeing exclusion of <paramref name="currentViewportNumber"/> (the viewport about to take
+        /// <paramref name="targetDetailNumber"/>), <paramref name="targetDetailNumber"/> itself, and all
+        /// <paramref name="otherViewportNumbers"/> on the sheet. Prevents swap collisions (e.g. A="1", B="2" -> B="1", A="2")
+        /// and new-viewport collisions (new viewport auto-assigned "1" taking existing "2").
+        /// </summary>
+        public static string PickTempReassignmentDetailNumber(
+            string currentViewportNumber,
+            string targetDetailNumber,
+            IEnumerable<string> otherViewportNumbers)
+        {
+            var used = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (!string.IsNullOrWhiteSpace(currentViewportNumber))
+                used.Add(currentViewportNumber.Trim());
+            if (!string.IsNullOrWhiteSpace(targetDetailNumber))
+                used.Add(targetDetailNumber.Trim());
+            if (otherViewportNumbers != null)
+            {
+                foreach (var n in otherViewportNumbers)
+                {
+                    if (!string.IsNullOrWhiteSpace(n))
+                        used.Add(n.Trim());
+                }
+            }
+            return PickNextUnusedDetailNumber(used);
+        }
+
+        /// <summary>
         /// Normalizes a pulled Revit <c>VIEWER_DETAIL_NUMBER</c> value, converting unplaced Revit dash
         /// placeholders (<c>"-"</c>, <c>"---"</c>, blank) to <c>null</c>.
         /// </summary>

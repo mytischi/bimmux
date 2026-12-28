@@ -663,6 +663,30 @@ namespace Bimmux.RevitDaemon.Tests
             Assert.Equal("4", ViewCoordProjector.PickNextUnusedDetailNumber(new[] { " 1 ", "2", "3" }));
         }
 
+        [Fact]
+        public void PickTempReassignmentDetailNumber_ExcludesCurrentViewportNumberOnSwapAndNewViewport()
+        {
+            // Swap case: vpA currently holds "1", vpB currently holds "2"; updating vpB -> "1"
+            // must NOT move vpA to "2" while vpB still holds "2" — must pick "3"!
+            Assert.Equal("3", ViewCoordProjector.PickTempReassignmentDetailNumber(
+                currentViewportNumber: "2",
+                targetDetailNumber: "1",
+                otherViewportNumbers: new[] { "1" }));
+
+            // New viewport case: vpOld holds "2", newly created vpNew was auto-assigned "1" and requests "2";
+            // must NOT move vpOld to "1" while vpNew still holds "1" — must pick "3"!
+            Assert.Equal("3", ViewCoordProjector.PickTempReassignmentDetailNumber(
+                currentViewportNumber: "1",
+                targetDetailNumber: "2",
+                otherViewportNumbers: new[] { "2" }));
+
+            // With an extra viewport holding "3", skips to "4"
+            Assert.Equal("4", ViewCoordProjector.PickTempReassignmentDetailNumber(
+                currentViewportNumber: " 2 ",
+                targetDetailNumber: "1",
+                otherViewportNumbers: new[] { "1", "3" }));
+        }
+
         [Theory]
         [InlineData(null, null)]
         [InlineData("", null)]
