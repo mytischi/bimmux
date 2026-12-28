@@ -1766,9 +1766,21 @@ namespace Bimmux.RevitDaemon
             }
 
             if (hasW && !paramMap.ContainsKey("Width"))
-                paramMap["Width"] = Math.Round(widthMm.Value, 2);
+            {
+                paramMap["Width"] = new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["value"] = Math.Round(widthMm.Value, 2),
+                    ["unit"] = "mm"
+                };
+            }
             if (hasH && !paramMap.ContainsKey("Height"))
-                paramMap["Height"] = Math.Round(heightMm.Value, 2);
+            {
+                paramMap["Height"] = new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["value"] = Math.Round(heightMm.Value, 2),
+                    ["unit"] = "mm"
+                };
+            }
 
             if (hasW && hasH)
             {

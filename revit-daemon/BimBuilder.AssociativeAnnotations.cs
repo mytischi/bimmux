@@ -866,35 +866,38 @@ namespace Bimmux.RevitDaemon
             }
 
             // Post-apply TagText drift verification (P3) + persist expected_text/field metadata for R6 QA
-            doc.Regenerate();
             string expectedTagText = JsonCodec.GetString(itemObj, "measured_text");
             string tagFieldName = JsonCodec.GetString(itemObj, "field");
-            string actualTagText = null;
-            string actualTagFamily = null;
+            if (!string.IsNullOrWhiteSpace(expectedTagText))
+            {
+                doc.Regenerate();
+                string actualTagText = null;
+                string actualTagFamily = null;
 
-            if (finalTag is IndependentTag finalIndTag)
-            {
-                try { actualTagText = finalIndTag.TagText; }
-                catch (Autodesk.Revit.Exceptions.InvalidOperationException) { actualTagText = null; }
-                actualTagFamily = (doc.GetElement(finalIndTag.GetTypeId()) as FamilySymbol)?.FamilyName;
-            }
-            else if (finalTag is RoomTag finalRoomTag)
-            {
-                try { actualTagText = finalRoomTag.TagText; }
-                catch (Autodesk.Revit.Exceptions.InvalidOperationException) { actualTagText = null; }
-                actualTagFamily = finalRoomTag.RoomTagType?.FamilyName;
-            }
-            else if (finalTag is AreaTag finalAreaTag)
-            {
-                try { actualTagText = finalAreaTag.TagText; }
-                catch (Autodesk.Revit.Exceptions.InvalidOperationException) { actualTagText = null; }
-                actualTagFamily = finalAreaTag.AreaTagType?.FamilyName;
-            }
+                if (finalTag is IndependentTag finalIndTag)
+                {
+                    try { actualTagText = finalIndTag.TagText; }
+                    catch (Autodesk.Revit.Exceptions.InvalidOperationException) { actualTagText = null; }
+                    actualTagFamily = (doc.GetElement(finalIndTag.GetTypeId()) as FamilySymbol)?.FamilyName;
+                }
+                else if (finalTag is RoomTag finalRoomTag)
+                {
+                    try { actualTagText = finalRoomTag.TagText; }
+                    catch (Autodesk.Revit.Exceptions.InvalidOperationException) { actualTagText = null; }
+                    actualTagFamily = finalRoomTag.RoomTagType?.FamilyName;
+                }
+                else if (finalTag is AreaTag finalAreaTag)
+                {
+                    try { actualTagText = finalAreaTag.TagText; }
+                    catch (Autodesk.Revit.Exceptions.InvalidOperationException) { actualTagText = null; }
+                    actualTagFamily = finalAreaTag.AreaTagType?.FamilyName;
+                }
 
-            var tagDriftWarn = AssociativeAnnotationHelpers.BuildTagTextDriftWarning(
-                syncKey, expectedTagText, actualTagText, tagFieldName, actualTagFamily);
-            if (tagDriftWarn != null)
-                b.Warnings.Add(tagDriftWarn);
+                var tagDriftWarn = AssociativeAnnotationHelpers.BuildTagTextDriftWarning(
+                    syncKey, expectedTagText, actualTagText, tagFieldName, actualTagFamily);
+                if (tagDriftWarn != null)
+                    b.Warnings.Add(tagDriftWarn);
+            }
 
             string tagFrameJson = string.Empty;
             if (!string.IsNullOrWhiteSpace(expectedTagText) || !string.IsNullOrWhiteSpace(tagFieldName))

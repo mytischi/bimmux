@@ -72,7 +72,7 @@ namespace Bimmux.RevitDaemon.Tests
         // ------------------------------------------------------------------
 
         [Fact]
-        public void ApplyPulledOpeningDimensions_PopulatesParamsAndExtensionWithoutOverwritingExisting()
+        public void ApplyPulledOpeningDimensions_PopulatesUnitTaggedParamsAndExtensionWithoutOverwritingExisting()
         {
             var doorObj = new Dictionary<string, object>(StringComparer.Ordinal)
             {
@@ -86,8 +86,12 @@ namespace Bimmux.RevitDaemon.Tests
             SyncEngine.ApplyPulledOpeningDimensions(doorObj, 900.0, 2100.0);
 
             var p = Assert.IsType<Dictionary<string, object>>(doorObj["parameters"]);
-            Assert.Equal(900.0, Convert.ToDouble(p["Width"]), 2);
-            Assert.Equal(2100.0, Convert.ToDouble(p["Height"]), 2);
+            var widthObj = Assert.IsType<Dictionary<string, object>>(p["Width"]);
+            Assert.Equal(900.0, Convert.ToDouble(widthObj["value"]), 2);
+            Assert.Equal("mm", widthObj["unit"]);
+            var heightObj = Assert.IsType<Dictionary<string, object>>(p["Height"]);
+            Assert.Equal(2100.0, Convert.ToDouble(heightObj["value"]), 2);
+            Assert.Equal("mm", heightObj["unit"]);
 
             var ext = Assert.IsType<Dictionary<string, object>>(doorObj["extensions"]);
             Assert.True(ext.ContainsKey("ifc"));
@@ -96,15 +100,36 @@ namespace Bimmux.RevitDaemon.Tests
             Assert.Equal(900.0, Convert.ToDouble(dims[0]), 2);
             Assert.Equal(2100.0, Convert.ToDouble(dims[1]), 2);
 
+            // Round-trip through ParameterValueConverter under non-mm document units (e.g. units: "m")
+            // must convert 900 mm / 2100 mm to exact feet (NOT 900 m / 2100 m!)
+            double meterDocUnitsToFeet = ViewCoordProjector.GetToFeetFactor("m");
+            ParameterValueConverter.UnwrapValueAndUnit(p["Width"], out object unwrappedW, out string unitW);
+            Assert.Equal("mm", unitW);
+            Assert.True(ParameterValueConverter.TryConvertDoubleToRevitInternal(
+                unwrappedW, unitW, DoubleParameterKind.Length, meterDocUnitsToFeet, out double wFt, out _));
+            Assert.Equal(900.0 / 304.8, wFt, 6);
+
+            ParameterValueConverter.UnwrapValueAndUnit(p["Height"], out object unwrappedH, out string unitH);
+            Assert.Equal("mm", unitH);
+            Assert.True(ParameterValueConverter.TryConvertDoubleToRevitInternal(
+                unwrappedH, unitH, DoubleParameterKind.Length, meterDocUnitsToFeet, out double hFt, out _));
+            Assert.Equal(2100.0 / 304.8, hFt, 6);
+
             // Existing Width parameter must not be overwritten
             var winObj = new Dictionary<string, object>(StringComparer.Ordinal)
             {
-                ["parameters"] = new Dictionary<string, object>(StringComparer.Ordinal) { ["Width"] = 1450.0 }
+                ["parameters"] = new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["Width"] = new Dictionary<string, object>(StringComparer.Ordinal) { ["value"] = 1450.0, ["unit"] = "mm" }
+                }
             };
             SyncEngine.ApplyPulledOpeningDimensions(winObj, 1500.0, 1600.0);
             var wp = (Dictionary<string, object>)winObj["parameters"];
-            Assert.Equal(1450.0, Convert.ToDouble(wp["Width"]), 2);
-            Assert.Equal(1600.0, Convert.ToDouble(wp["Height"]), 2);
+            var existingW = Assert.IsType<Dictionary<string, object>>(wp["Width"]);
+            Assert.Equal(1450.0, Convert.ToDouble(existingW["value"]), 2);
+            var addedH = Assert.IsType<Dictionary<string, object>>(wp["Height"]);
+            Assert.Equal(1600.0, Convert.ToDouble(addedH["value"]), 2);
+            Assert.Equal("mm", addedH["unit"]);
         }
 
         // ------------------------------------------------------------------
@@ -522,6 +547,79 @@ namespace Bimmux.RevitDaemon.Tests
             Assert.Contains(findings, f => (string)f["code"] == "DRAWING_QA_LABEL_OUT_OF_SHEET" && (string)f["sync_key"] == "vp/2");
             // vp/1's label [20..160, 105..115] overlaps vp/2's box [150..350, 20..110] by 10x5 = 50 mm²
             Assert.Contains(findings, f => (string)f["code"] == "DRAWING_QA_LABEL_OVERLAP" && (string)f["sync_key"] == "vp/1" && (string)f["other_sync_key"] == "vp/2");
+        }
+
+        [Fact]
+        public void DrawingQa_TryBuildSheetRectFromOutline_RejectsEmptyAndInvertedTitlelessOutlines()
+        {
+            // Revit empty Outline sentinel: IsEmpty = true and inverted ±1e30 bounds
+            Assert.False(DrawingQaEngine.TryBuildSheetRectFromOutline(
+                isEmpty: true,
+                minXFt: 1e30, minYFt: 1e30,
+                maxXFt: -1e30, maxYFt: -1e30,
+                originXFt: 0.0, originYFt: 0.0,
+                minSpanMm: 0.1,
+                out _));
+
+            // Inverted bounds even if IsEmpty were false
+            Assert.False(DrawingQaEngine.TryBuildSheetRectFromOutline(
+                isEmpty: false,
+                minXFt: 1e30, minYFt: 1e30,
+                maxXFt: -1e30, maxYFt: -1e30,
+                originXFt: 0.0, originYFt: 0.0,
+                minSpanMm: 0.1,
+                out _));
+
+            // Zero-width / degenerate outline
+            Assert.False(DrawingQaEngine.TryBuildSheetRectFromOutline(
+                isEmpty: false,
+                minXFt: 0.5, minYFt: 0.5,
+                maxXFt: 0.5, maxYFt: 1.0,
+                originXFt: 0.0, originYFt: 0.0,
+                minSpanMm: 0.1,
+                out _));
+
+            // Non-finite outline
+            Assert.False(DrawingQaEngine.TryBuildSheetRectFromOutline(
+                isEmpty: false,
+                minXFt: double.NaN, minYFt: 0.0,
+                maxXFt: 1.0, maxYFt: 1.0,
+                originXFt: 0.0, originYFt: 0.0,
+                minSpanMm: 0.1,
+                out _));
+
+            // Valid outline converts to exact sheet mm
+            Assert.True(DrawingQaEngine.TryBuildSheetRectFromOutline(
+                isEmpty: false,
+                minXFt: 20.0 / 304.8, minYFt: 30.0 / 304.8,
+                maxXFt: 120.0 / 304.8, maxYFt: 40.0 / 304.8,
+                originXFt: 0.0, originYFt: 0.0,
+                minSpanMm: 0.1,
+                out var validRect));
+            Assert.Equal(20.0, validRect.MinX, 4);
+            Assert.Equal(30.0, validRect.MinY, 4);
+            Assert.Equal(120.0, validRect.MaxX, 4);
+            Assert.Equal(40.0, validRect.MaxY, 4);
+
+            // Titleless viewport (LabelMm = null) produces 0 R2 findings
+            var sheet = new QaSheetInfo
+            {
+                SyncKey = "sheet/A102",
+                SheetNumber = "A102",
+                WidthMm = 420.0,
+                HeightMm = 297.0
+            };
+            sheet.Viewports.Add(new QaViewportInfo
+            {
+                SyncKey = "vp/no_title",
+                ViewSyncKey = "view/key_plan",
+                ViewName = "Key Plan",
+                BoxMm = new Rect2D(20, 20, 150, 120),
+                LabelMm = null,
+                CropBoxActive = true,
+                IsPlanView = true
+            });
+            Assert.Empty(DrawingQaEngine.CheckSheetViewportLabels(sheet));
         }
 
         [Fact]

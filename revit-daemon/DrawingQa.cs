@@ -152,6 +152,46 @@ namespace Bimmux.RevitDaemon
         public const double DefaultCropEdgeTolMm = 1.0;
 
         /// <summary>
+        /// Converts a Revit <c>Outline</c> (in paper feet) to a sheet-space <see cref="Rect2D"/> (in mm),
+        /// rejecting empty (<paramref name="isEmpty"/>), non-finite, inverted (<c>max &lt;= min</c>, e.g.
+        /// Revit's ±1e30 sentinel for titleless viewports), or below-threshold spans.
+        /// </summary>
+        public static bool TryBuildSheetRectFromOutline(
+            bool isEmpty,
+            double minXFt,
+            double minYFt,
+            double maxXFt,
+            double maxYFt,
+            double originXFt,
+            double originYFt,
+            double minSpanMm,
+            out Rect2D rect)
+        {
+            rect = default;
+            if (isEmpty)
+                return false;
+            if (double.IsNaN(minXFt) || double.IsInfinity(minXFt) ||
+                double.IsNaN(minYFt) || double.IsInfinity(minYFt) ||
+                double.IsNaN(maxXFt) || double.IsInfinity(maxXFt) ||
+                double.IsNaN(maxYFt) || double.IsInfinity(maxYFt))
+            {
+                return false;
+            }
+            if (maxXFt <= minXFt || maxYFt <= minYFt)
+                return false;
+
+            var minMm = ViewCoordProjector.PaperFeetToSheetMm(minXFt, minYFt, originXFt, originYFt);
+            var maxMm = ViewCoordProjector.PaperFeetToSheetMm(maxXFt, maxYFt, originXFt, originYFt);
+            double widthMm = maxMm.UMm - minMm.UMm;
+            double heightMm = maxMm.VMm - minMm.VMm;
+            if (widthMm <= minSpanMm || heightMm <= minSpanMm)
+                return false;
+
+            rect = new Rect2D(minMm.UMm, minMm.VMm, maxMm.UMm, maxMm.VMm);
+            return true;
+        }
+
+        /// <summary>
         /// R1: Validates every viewport on <paramref name="sheet"/> stays inside sheet bounds
         /// <c>[0, 0]..[WidthMm, HeightMm]</c> and no pair of viewports overlaps by more than
         /// <paramref name="overlapToleranceMm2"/> (default 1.0 mm²).
@@ -815,24 +855,30 @@ namespace Bimmux.RevitDaemon
 
                 Outline boxOut = null;
                 try { boxOut = vp.GetBoxOutline(); } catch { }
-                if (boxOut == null)
+                if (boxOut == null || !DrawingQaEngine.TryBuildSheetRectFromOutline(
+                    boxOut.IsEmpty,
+                    boxOut.MinimumPoint.X, boxOut.MinimumPoint.Y,
+                    boxOut.MaximumPoint.X, boxOut.MaximumPoint.Y,
+                    originXFt, originYFt,
+                    minSpanMm: 0.0,
+                    out var boxRect))
+                {
                     continue;
-
-                var boxMin = ViewCoordProjector.PaperFeetToSheetMm(boxOut.MinimumPoint.X, boxOut.MinimumPoint.Y, originXFt, originYFt);
-                var boxMax = ViewCoordProjector.PaperFeetToSheetMm(boxOut.MaximumPoint.X, boxOut.MaximumPoint.Y, originXFt, originYFt);
-                var boxRect = new Rect2D(boxMin.UMm, boxMin.VMm, boxMax.UMm, boxMax.VMm);
+                }
 
                 Rect2D? labelRect = null;
                 try
                 {
                     var labelOut = vp.GetLabelOutline();
-                    if (labelOut != null)
+                    if (labelOut != null && DrawingQaEngine.TryBuildSheetRectFromOutline(
+                        labelOut.IsEmpty,
+                        labelOut.MinimumPoint.X, labelOut.MinimumPoint.Y,
+                        labelOut.MaximumPoint.X, labelOut.MaximumPoint.Y,
+                        originXFt, originYFt,
+                        minSpanMm: 0.1,
+                        out var candidate))
                     {
-                        var lMin = ViewCoordProjector.PaperFeetToSheetMm(labelOut.MinimumPoint.X, labelOut.MinimumPoint.Y, originXFt, originYFt);
-                        var lMax = ViewCoordProjector.PaperFeetToSheetMm(labelOut.MaximumPoint.X, labelOut.MaximumPoint.Y, originXFt, originYFt);
-                        var candidate = new Rect2D(lMin.UMm, lMin.VMm, lMax.UMm, lMax.VMm);
-                        if (candidate.Width > 0.1 && candidate.Height > 0.1)
-                            labelRect = candidate;
+                        labelRect = candidate;
                     }
                 }
                 catch { }
