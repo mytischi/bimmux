@@ -197,7 +197,8 @@ namespace Bimmux.RevitDaemon
                             referencedTargetKeys: null,
                             recreatedSyncKeys: null,
                             liveReferenceCount: liveRefCount,
-                            expectedReferenceCount: expectedRefCount))
+                            expectedReferenceCount: expectedRefCount) ||
+                            BimBuilder.NeedsDimensionTextOverrideUpdate(liveDim, it))
                         {
                             action = "update";
                         }
@@ -789,6 +790,14 @@ namespace Bimmux.RevitDaemon
 
             if (PlanActionForTracked(rec.ContentHash, itemObj, hashes, applyAnnotations: false) != "noop")
                 return false;
+
+            // extensions.segment_texts is excluded from canonical content_hash, so detect changes against
+            // live Revit dimension/segment text overrides on otherwise-noop dimension updates.
+            if (kind == "dimension" && rec.Element is Dimension liveDim &&
+                BimBuilder.NeedsDimensionTextOverrideUpdate(liveDim, itemObj))
+            {
+                return false;
+            }
 
             elementId = rec.ElementId;
             uniqueId = rec.UniqueId ?? string.Empty;
@@ -1845,21 +1854,20 @@ namespace Bimmux.RevitDaemon
                 getCurveOrigin: () => dimLine.Origin);
             var (laU, laV) = frame.UnprojectPoint(originPt, ctx);
 
-            string prefix = string.Empty;
-            string suffix = string.Empty;
-            string above = string.Empty;
-            string below = string.Empty;
-            string replace = string.Empty;
+            var topLevelOverrides = new DimensionTextOverrides(
+                string.Empty, string.Empty, string.Empty, string.Empty, string.Empty);
+            List<Dictionary<string, object>> segmentTextsOut = null;
             bool equality = false;
             var measuredOut = new List<object>();
 
             if (dim.NumberOfSegments == 0)
             {
-                prefix = dim.Prefix ?? string.Empty;
-                suffix = dim.Suffix ?? string.Empty;
-                above = dim.Above ?? string.Empty;
-                below = dim.Below ?? string.Empty;
-                replace = dim.ValueOverride ?? string.Empty;
+                topLevelOverrides = new DimensionTextOverrides(
+                    dim.Prefix,
+                    dim.Suffix,
+                    dim.Above,
+                    dim.Below,
+                    dim.ValueOverride);
                 if (dim.Value.HasValue)
                     measuredOut.Add(Math.Round(dim.Value.Value / ctx.ToFeetFactor, 4));
             }
@@ -1876,28 +1884,27 @@ namespace Bimmux.RevitDaemon
                         equality = false;
                     }
                 }
-                bool readFirst = false;
+                var segOverrides = new List<DimensionTextOverrides>(dim.NumberOfSegments);
                 foreach (DimensionSegment seg in dim.Segments)
                 {
-                    if (!readFirst)
-                    {
-                        prefix = seg.Prefix ?? string.Empty;
-                        suffix = seg.Suffix ?? string.Empty;
-                        above = seg.Above ?? string.Empty;
-                        below = seg.Below ?? string.Empty;
-                        replace = seg.ValueOverride ?? string.Empty;
-                        readFirst = true;
-                    }
+                    segOverrides.Add(new DimensionTextOverrides(
+                        seg.Prefix,
+                        seg.Suffix,
+                        seg.Above,
+                        seg.Below,
+                        seg.ValueOverride));
                     if (seg.Value.HasValue)
                         measuredOut.Add(Math.Round(seg.Value.Value / ctx.ToFeetFactor, 4));
                 }
+                (topLevelOverrides, segmentTextsOut) =
+                    AssociativeAnnotationHelpers.FormatPulledDimensionTextOverrides(segOverrides);
             }
 
             string dimKey = !string.IsNullOrEmpty(eTrack?.SyncKey)
                 ? eTrack.SyncKey
                 : $"revit/dimension/{dim.UniqueId}";
 
-            return new Dictionary<string, object>(StringComparer.Ordinal)
+            var dimOut = new Dictionary<string, object>(StringComparer.Ordinal)
             {
                 ["sync_key"] = dimKey,
                 ["kind"] = "dimension",
@@ -1907,11 +1914,11 @@ namespace Bimmux.RevitDaemon
                 ["refs"] = refsOut,
                 ["line_at"] = new List<object> { Math.Round(laU, 4), Math.Round(laV, 4) },
                 ["type_name"] = string.IsNullOrWhiteSpace(dim.DimensionType?.Name) ? null : dim.DimensionType.Name,
-                ["prefix"] = prefix,
-                ["suffix"] = suffix,
-                ["above"] = above,
-                ["below"] = below,
-                ["replace"] = replace,
+                ["prefix"] = topLevelOverrides.Prefix,
+                ["suffix"] = topLevelOverrides.Suffix,
+                ["above"] = topLevelOverrides.Above,
+                ["below"] = topLevelOverrides.Below,
+                ["replace"] = topLevelOverrides.ValueOverride,
                 ["equality"] = equality,
                 ["measured"] = measuredOut,
                 ["revit"] = new Dictionary<string, object>(StringComparer.Ordinal)
@@ -1920,6 +1927,16 @@ namespace Bimmux.RevitDaemon
                     ["element_id"] = dim.Id.Value
                 }
             };
+
+            if (segmentTextsOut != null && segmentTextsOut.Count > 0)
+            {
+                dimOut["extensions"] = new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["segment_texts"] = new List<object>(segmentTextsOut)
+                };
+            }
+
+            return dimOut;
         }
 
         internal static string ResolveEmittedAnnotationRef(string candidateName, ISet<string> emittedNames)

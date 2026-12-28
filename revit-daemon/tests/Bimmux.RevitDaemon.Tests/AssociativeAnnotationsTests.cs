@@ -323,6 +323,169 @@ namespace Bimmux.RevitDaemon.Tests
             Assert.Equal(new[] { 0, 1, 2 }, segIndicesMulti);
         }
 
+        [Fact]
+        public void ParseAndDispatchDimensionSegmentTexts_OverlaysDefaultsClearsStaleAndIgnoresOutOfRange()
+        {
+            var itemObj = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["prefix"] = "CA ",
+                ["below"] = "TYP",
+                ["extensions"] = new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["segment_texts"] = new List<object>
+                    {
+                        new Dictionary<string, object>(StringComparer.Ordinal)
+                        {
+                            ["segment"] = 0L,
+                            ["prefix"] = "MIN "
+                        },
+                        new Dictionary<string, object>(StringComparer.Ordinal)
+                        {
+                            ["segment"] = 1L,
+                            ["replace"] = "EQ-SPAN",
+                            ["below"] = ""
+                        },
+                        new Dictionary<string, object>(StringComparer.Ordinal)
+                        {
+                            ["segment"] = 7L,
+                            ["prefix"] = "OUT-OF-RANGE"
+                        },
+                        new Dictionary<string, object>(StringComparer.Ordinal)
+                        {
+                            ["segment"] = -1L,
+                            ["prefix"] = "NEGATIVE"
+                        }
+                    }
+                }
+            };
+
+            var (defaults, segPatches) = AssociativeAnnotationHelpers.ParseDimensionTextOverrides(itemObj);
+            Assert.Equal("CA ", defaults.Prefix);
+            Assert.Equal("TYP", defaults.Below);
+            Assert.Equal(string.Empty, defaults.ValueOverride);
+            Assert.True(segPatches.ContainsKey(0));
+            Assert.True(segPatches.ContainsKey(1));
+            Assert.True(segPatches.ContainsKey(7));
+            Assert.False(segPatches.ContainsKey(-1));
+
+            // Simulate a 3-segment dimension that previously had stale overrides on all segments
+            var liveSegments = new[]
+            {
+                new DimensionTextOverrides("OLD0", "S0", "A0", "B0", "R0"),
+                new DimensionTextOverrides("OLD1", "S1", "A1", "B1", "R1"),
+                new DimensionTextOverrides("OLD2", "S2", "A2", "B2", "R2")
+            };
+
+            Assert.True(AssociativeAnnotationHelpers.DimensionTextOverridesDiffer(
+                3, defaults, segPatches, liveSingleOverrides: null, liveSegmentOverrides: liveSegments));
+
+            int parentCalls = 0;
+            AssociativeAnnotationHelpers.DispatchDimensionTextOverrides(
+                numberOfSegments: 3,
+                defaults,
+                segPatches,
+                writeSingleDimension: _ => parentCalls++,
+                writeSegment: (idx, effective) => liveSegments[idx] = effective);
+
+            Assert.Equal(0, parentCalls);
+
+            // Segment 0: overlaid prefix="MIN ", inherited below="TYP", stale suffix/above/replace cleared to ""
+            Assert.Equal(new DimensionTextOverrides("MIN ", "", "", "TYP", ""), liveSegments[0]);
+            // Segment 1: inherited prefix="CA ", overlaid replace="EQ-SPAN", explicitly cleared below="", stale suffix/above cleared
+            Assert.Equal(new DimensionTextOverrides("CA ", "", "", "", "EQ-SPAN"), liveSegments[1]);
+            // Segment 2: pure top-level defaults, stale suffix/above/replace cleared to ""
+            Assert.Equal(new DimensionTextOverrides("CA ", "", "", "TYP", ""), liveSegments[2]);
+
+            // Now live state matches resolved IR -> no-op diff returns false
+            Assert.False(AssociativeAnnotationHelpers.DimensionTextOverridesDiffer(
+                3, defaults, segPatches, liveSingleOverrides: null, liveSegmentOverrides: liveSegments));
+
+            // Clearing segment_texts and top-level defaults detects drift and writes "" to clear all segments
+            var clearedItem = new Dictionary<string, object>(StringComparer.Ordinal);
+            var (clearedDefaults, clearedPatches) = AssociativeAnnotationHelpers.ParseDimensionTextOverrides(clearedItem);
+            Assert.True(AssociativeAnnotationHelpers.DimensionTextOverridesDiffer(
+                3, clearedDefaults, clearedPatches, liveSingleOverrides: null, liveSegmentOverrides: liveSegments));
+
+            AssociativeAnnotationHelpers.DispatchDimensionTextOverrides(
+                3, clearedDefaults, clearedPatches,
+                writeSingleDimension: _ => parentCalls++,
+                writeSegment: (idx, effective) => liveSegments[idx] = effective);
+
+            Assert.Equal(0, parentCalls);
+            foreach (var seg in liveSegments)
+                Assert.True(seg.IsEmpty);
+            Assert.False(AssociativeAnnotationHelpers.DimensionTextOverridesDiffer(
+                3, clearedDefaults, clearedPatches, liveSingleOverrides: null, liveSegmentOverrides: liveSegments));
+        }
+
+        [Fact]
+        public void FormatPulledDimensionTextOverrides_HandlesUniformPerSegmentAndRoundTrip()
+        {
+            // 1. All segments empty -> empty top-level, no extensions.segment_texts
+            var (emptyTop, emptySegs) = AssociativeAnnotationHelpers.FormatPulledDimensionTextOverrides(new[]
+            {
+                new DimensionTextOverrides("", "", "", "", ""),
+                new DimensionTextOverrides("", "", "", "", "")
+            });
+            Assert.True(emptyTop.IsEmpty);
+            Assert.Null(emptySegs);
+
+            // 2. All segments share identical non-empty values -> top-level fields populated, no segment_texts
+            var uniform = new DimensionTextOverrides("CA ", " TYP", "ABOVE", "BELOW", "");
+            var (uniTop, uniSegs) = AssociativeAnnotationHelpers.FormatPulledDimensionTextOverrides(new[]
+            {
+                uniform,
+                uniform,
+                uniform
+            });
+            Assert.Equal(uniform, uniTop);
+            Assert.Null(uniSegs);
+
+            // 3. Differing per-segment overrides -> empty top-level, extensions.segment_texts with only non-empty fields/segments
+            var perSegInput = new[]
+            {
+                new DimensionTextOverrides("MIN ", "", "", "", ""),
+                new DimensionTextOverrides("", "", "", "", ""),
+                new DimensionTextOverrides("", "", "", "TYP", "EQ-SPAN")
+            };
+            var (diffTop, diffSegs) = AssociativeAnnotationHelpers.FormatPulledDimensionTextOverrides(perSegInput);
+            Assert.True(diffTop.IsEmpty);
+            Assert.NotNull(diffSegs);
+            Assert.Equal(2, diffSegs.Count);
+
+            Assert.Equal(0, diffSegs[0]["segment"]);
+            Assert.Equal("MIN ", diffSegs[0]["prefix"]);
+            Assert.Equal(2, diffSegs[0].Count); // only segment + prefix
+
+            Assert.Equal(2, diffSegs[1]["segment"]);
+            Assert.Equal("TYP", diffSegs[1]["below"]);
+            Assert.Equal("EQ-SPAN", diffSegs[1]["replace"]);
+            Assert.Equal(3, diffSegs[1].Count); // only segment + below + replace
+
+            // 4. Lossless round-trip: serialize pulled IR -> deserialize -> apply dispatch reproduces exact per-segment overrides
+            var pulledDim = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["prefix"] = diffTop.Prefix,
+                ["suffix"] = diffTop.Suffix,
+                ["above"] = diffTop.Above,
+                ["below"] = diffTop.Below,
+                ["replace"] = diffTop.ValueOverride,
+                ["extensions"] = new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["segment_texts"] = new List<object>(diffSegs)
+                }
+            };
+            var reparsedObj = JsonCodec.DeserializeObject(JsonCodec.Serialize(pulledDim));
+            var (rtDefaults, rtPatches) = AssociativeAnnotationHelpers.ParseDimensionTextOverrides(reparsedObj);
+            var roundTripped = new DimensionTextOverrides[3];
+            AssociativeAnnotationHelpers.DispatchDimensionTextOverrides(
+                3, rtDefaults, rtPatches,
+                writeSingleDimension: _ => throw new InvalidOperationException("Must not write parent on multi-segment dim"),
+                writeSegment: (idx, effective) => roundTripped[idx] = effective);
+
+            Assert.Equal(perSegInput, roundTripped);
+        }
+
         // ------------------------------------------------------------------
         // 5. Spot coordinate view validation, spot leader geometry & dim kind gate
         // ------------------------------------------------------------------

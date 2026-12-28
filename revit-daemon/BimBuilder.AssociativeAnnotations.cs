@@ -8,9 +8,9 @@ using Autodesk.Revit.DB.Architecture;
 namespace Bimmux.RevitDaemon
 {
     /// <summary>
-    /// Pure-managed text override payload for a linear/aligned dimension.
+    /// Pure-managed text override payload for a linear/aligned dimension or segment.
     /// </summary>
-    internal readonly struct DimensionTextOverrides
+    internal readonly struct DimensionTextOverrides : IEquatable<DimensionTextOverrides>
     {
         public string Prefix { get; }
         public string Suffix { get; }
@@ -30,6 +30,83 @@ namespace Bimmux.RevitDaemon
             Above = above ?? string.Empty;
             Below = below ?? string.Empty;
             ValueOverride = valueOverride ?? string.Empty;
+        }
+
+        public bool IsEmpty =>
+            string.IsNullOrEmpty(Prefix) &&
+            string.IsNullOrEmpty(Suffix) &&
+            string.IsNullOrEmpty(Above) &&
+            string.IsNullOrEmpty(Below) &&
+            string.IsNullOrEmpty(ValueOverride);
+
+        public bool Equals(DimensionTextOverrides other)
+        {
+            return string.Equals(Prefix ?? string.Empty, other.Prefix ?? string.Empty, StringComparison.Ordinal) &&
+                   string.Equals(Suffix ?? string.Empty, other.Suffix ?? string.Empty, StringComparison.Ordinal) &&
+                   string.Equals(Above ?? string.Empty, other.Above ?? string.Empty, StringComparison.Ordinal) &&
+                   string.Equals(Below ?? string.Empty, other.Below ?? string.Empty, StringComparison.Ordinal) &&
+                   string.Equals(ValueOverride ?? string.Empty, other.ValueOverride ?? string.Empty, StringComparison.Ordinal);
+        }
+
+        public override bool Equals(object obj)
+        {
+            return obj is DimensionTextOverrides other && Equals(other);
+        }
+
+        public override int GetHashCode()
+        {
+            unchecked
+            {
+                int hash = 17;
+                hash = hash * 31 + StringComparer.Ordinal.GetHashCode(Prefix ?? string.Empty);
+                hash = hash * 31 + StringComparer.Ordinal.GetHashCode(Suffix ?? string.Empty);
+                hash = hash * 31 + StringComparer.Ordinal.GetHashCode(Above ?? string.Empty);
+                hash = hash * 31 + StringComparer.Ordinal.GetHashCode(Below ?? string.Empty);
+                hash = hash * 31 + StringComparer.Ordinal.GetHashCode(ValueOverride ?? string.Empty);
+                return hash;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Per-segment text override overlay parsed from IR <c>extensions.segment_texts[]</c>.
+    /// A <c>null</c> field means the key was absent in that segment entry (inherit top-level default);
+    /// a non-null field (including <c>""</c>) overrides the top-level default for that segment.
+    /// </summary>
+    internal readonly struct DimensionSegmentTextPatch
+    {
+        public int Segment { get; }
+        public string Prefix { get; }
+        public string Suffix { get; }
+        public string Above { get; }
+        public string Below { get; }
+        public string ValueOverride { get; }
+
+        public DimensionSegmentTextPatch(
+            int segment,
+            string prefix,
+            string suffix,
+            string above,
+            string below,
+            string valueOverride)
+        {
+            Segment = segment;
+            Prefix = prefix;
+            Suffix = suffix;
+            Above = above;
+            Below = below;
+            ValueOverride = valueOverride;
+        }
+
+        public DimensionSegmentTextPatch MergeWith(DimensionSegmentTextPatch overlay)
+        {
+            return new DimensionSegmentTextPatch(
+                Segment,
+                overlay.Prefix ?? Prefix,
+                overlay.Suffix ?? Suffix,
+                overlay.Above ?? Above,
+                overlay.Below ?? Below,
+                overlay.ValueOverride ?? ValueOverride);
         }
     }
 
@@ -135,6 +212,120 @@ namespace Bimmux.RevitDaemon
         }
 
         /// <summary>
+        /// Parses top-level dimension text overrides (<c>prefix</c>, <c>suffix</c>, <c>above</c>, <c>below</c>,
+        /// <c>replace</c>) and optional per-segment overlays from <c>extensions.segment_texts[]</c>.
+        /// </summary>
+        public static (DimensionTextOverrides Defaults, Dictionary<int, DimensionSegmentTextPatch> SegmentOverrides) ParseDimensionTextOverrides(
+            Dictionary<string, object> itemObj)
+        {
+            var defaults = new DimensionTextOverrides(
+                prefix: JsonCodec.GetString(itemObj, "prefix", string.Empty),
+                suffix: JsonCodec.GetString(itemObj, "suffix", string.Empty),
+                above: JsonCodec.GetString(itemObj, "above", string.Empty),
+                below: JsonCodec.GetString(itemObj, "below", string.Empty),
+                valueOverride: JsonCodec.GetString(itemObj, "replace", string.Empty));
+
+            var segmentOverrides = new Dictionary<int, DimensionSegmentTextPatch>();
+            var extObj = JsonCodec.FindObject(itemObj, "extensions");
+            if (extObj == null || !extObj.TryGetValue("segment_texts", out var rawSegTexts) || !(rawSegTexts is IList<object> segList))
+                return (defaults, segmentOverrides);
+
+            foreach (var entry in segList)
+            {
+                if (!(entry is Dictionary<string, object> segDict))
+                    continue;
+                if (!TryReadNonNegativeSegmentIndex(segDict, out int segIdx))
+                    continue;
+
+                var patch = new DimensionSegmentTextPatch(
+                    segment: segIdx,
+                    prefix: ReadOptionalOverrideString(segDict, "prefix"),
+                    suffix: ReadOptionalOverrideString(segDict, "suffix"),
+                    above: ReadOptionalOverrideString(segDict, "above"),
+                    below: ReadOptionalOverrideString(segDict, "below"),
+                    valueOverride: ReadOptionalOverrideString(segDict, "replace"));
+
+                if (segmentOverrides.TryGetValue(segIdx, out var existing))
+                    segmentOverrides[segIdx] = existing.MergeWith(patch);
+                else
+                    segmentOverrides[segIdx] = patch;
+            }
+
+            return (defaults, segmentOverrides);
+        }
+
+        private static bool TryReadNonNegativeSegmentIndex(Dictionary<string, object> dict, out int segmentIndex)
+        {
+            segmentIndex = -1;
+            if (dict == null || !dict.TryGetValue("segment", out var raw) || raw == null || raw is bool)
+                return false;
+
+            if (raw is int i)
+            {
+                if (i < 0) return false;
+                segmentIndex = i;
+                return true;
+            }
+            if (raw is long l)
+            {
+                if (l < 0 || l > int.MaxValue) return false;
+                segmentIndex = (int)l;
+                return true;
+            }
+            if (raw is double d)
+            {
+                if (double.IsNaN(d) || double.IsInfinity(d) || d < 0 || d > int.MaxValue || Math.Abs(d - Math.Truncate(d)) > 1e-9)
+                    return false;
+                segmentIndex = (int)Math.Truncate(d);
+                return true;
+            }
+            if (raw is float f)
+            {
+                if (float.IsNaN(f) || float.IsInfinity(f) || f < 0 || f > int.MaxValue || Math.Abs(f - Math.Truncate(f)) > 1e-6)
+                    return false;
+                segmentIndex = (int)Math.Truncate(f);
+                return true;
+            }
+            if (raw is decimal dec)
+            {
+                if (dec < 0 || dec > int.MaxValue || dec != Math.Truncate(dec))
+                    return false;
+                segmentIndex = (int)dec;
+                return true;
+            }
+
+            return false;
+        }
+
+        private static string ReadOptionalOverrideString(Dictionary<string, object> dict, string key)
+        {
+            if (dict == null || !dict.TryGetValue(key, out var raw) || raw == null)
+                return null;
+            return raw is string s ? s : Convert.ToString(raw, CultureInfo.InvariantCulture);
+        }
+
+        /// <summary>
+        /// Resolves the effective <see cref="DimensionTextOverrides"/> for segment <paramref name="segmentIndex"/>
+        /// by starting from <paramref name="defaultOverrides"/> and overlaying any keys present in
+        /// <paramref name="segmentOverrides"/> for that segment index.
+        /// </summary>
+        public static DimensionTextOverrides ResolveDimensionSegmentOverrides(
+            DimensionTextOverrides defaultOverrides,
+            IReadOnlyDictionary<int, DimensionSegmentTextPatch> segmentOverrides,
+            int segmentIndex)
+        {
+            if (segmentOverrides == null || !segmentOverrides.TryGetValue(segmentIndex, out var patch))
+                return defaultOverrides;
+
+            return new DimensionTextOverrides(
+                prefix: patch.Prefix ?? defaultOverrides.Prefix,
+                suffix: patch.Suffix ?? defaultOverrides.Suffix,
+                above: patch.Above ?? defaultOverrides.Above,
+                below: patch.Below ?? defaultOverrides.Below,
+                valueOverride: patch.ValueOverride ?? defaultOverrides.ValueOverride);
+        }
+
+        /// <summary>
         /// Pure-managed dispatcher invoking either <paramref name="writeSingleDimension"/> (when
         /// <paramref name="numberOfSegments"/> == 0) or <paramref name="writeSegment"/> for each segment
         /// index <c>0..numberOfSegments-1</c> (when <paramref name="numberOfSegments"/> &gt;= 2).
@@ -145,15 +336,126 @@ namespace Bimmux.RevitDaemon
             Action<DimensionTextOverrides> writeSingleDimension,
             Action<int, DimensionTextOverrides> writeSegment)
         {
+            DispatchDimensionTextOverrides(
+                numberOfSegments,
+                overrides,
+                segmentOverrides: null,
+                writeSingleDimension: writeSingleDimension,
+                writeSegment: writeSegment);
+        }
+
+        /// <summary>
+        /// Pure-managed dispatcher resolving per-segment text overrides from <paramref name="defaultOverrides"/>
+        /// overlaid with optional <paramref name="segmentOverrides"/> (<c>extensions.segment_texts</c>).
+        /// Out-of-range segment indices are safely ignored; missing/empty fields resolve to <c>""</c> so stale
+        /// Revit overrides are cleared on update. Never invokes <paramref name="writeSingleDimension"/> when
+        /// <paramref name="numberOfSegments"/> &gt;= 2.
+        /// </summary>
+        public static void DispatchDimensionTextOverrides(
+            int numberOfSegments,
+            DimensionTextOverrides defaultOverrides,
+            IReadOnlyDictionary<int, DimensionSegmentTextPatch> segmentOverrides,
+            Action<DimensionTextOverrides> writeSingleDimension,
+            Action<int, DimensionTextOverrides> writeSegment)
+        {
             if (ShouldWriteTextOverridesPerSegment(numberOfSegments))
             {
                 for (int i = 0; i < numberOfSegments; i++)
-                    writeSegment?.Invoke(i, overrides);
+                {
+                    var effective = ResolveDimensionSegmentOverrides(defaultOverrides, segmentOverrides, i);
+                    writeSegment?.Invoke(i, effective);
+                }
             }
             else
             {
-                writeSingleDimension?.Invoke(overrides);
+                var effective = ResolveDimensionSegmentOverrides(defaultOverrides, segmentOverrides, 0);
+                writeSingleDimension?.Invoke(effective);
             }
+        }
+
+        /// <summary>
+        /// Returns <c>true</c> when the live Revit dimension's text overrides differ from the resolved IR
+        /// defaults + <c>extensions.segment_texts</c> (used because <c>extensions</c> is excluded from canonical
+        /// <c>content_hash</c>).
+        /// </summary>
+        public static bool DimensionTextOverridesDiffer(
+            int numberOfSegments,
+            DimensionTextOverrides defaultOverrides,
+            IReadOnlyDictionary<int, DimensionSegmentTextPatch> segmentOverrides,
+            DimensionTextOverrides? liveSingleOverrides,
+            IReadOnlyList<DimensionTextOverrides> liveSegmentOverrides)
+        {
+            if (ShouldWriteTextOverridesPerSegment(numberOfSegments))
+            {
+                if (liveSegmentOverrides == null || liveSegmentOverrides.Count != numberOfSegments)
+                    return true;
+                for (int i = 0; i < numberOfSegments; i++)
+                {
+                    var expected = ResolveDimensionSegmentOverrides(defaultOverrides, segmentOverrides, i);
+                    if (!expected.Equals(liveSegmentOverrides[i]))
+                        return true;
+                }
+                return false;
+            }
+
+            if (!liveSingleOverrides.HasValue)
+                return false;
+            var expectedSingle = ResolveDimensionSegmentOverrides(defaultOverrides, segmentOverrides, 0);
+            return !expectedSingle.Equals(liveSingleOverrides.Value);
+        }
+
+        /// <summary>
+        /// Formats pulled multi-segment Revit <see cref="DimensionTextOverrides"/> into IR top-level fields
+        /// and optional <c>extensions.segment_texts</c> entries:
+        /// <list type="bullet">
+        /// <item><description>When all segments share identical values, returns those values in <c>TopLevel</c>
+        /// and <c>null</c> for <c>SegmentTexts</c>.</description></item>
+        /// <item><description>When segments differ, keeps <c>TopLevel</c> as all <c>""</c> and returns a
+        /// <c>SegmentTexts</c> list with one entry per non-empty segment containing <c>segment</c> plus only
+        /// its non-empty override fields (lossless round-trip with <c>bimmux-bimcraft</c>).</description></item>
+        /// </list>
+        /// </summary>
+        public static (DimensionTextOverrides TopLevel, List<Dictionary<string, object>> SegmentTexts) FormatPulledDimensionTextOverrides(
+            IReadOnlyList<DimensionTextOverrides> segmentOverrides)
+        {
+            var empty = new DimensionTextOverrides(string.Empty, string.Empty, string.Empty, string.Empty, string.Empty);
+            if (segmentOverrides == null || segmentOverrides.Count == 0)
+                return (empty, null);
+
+            var first = segmentOverrides[0];
+            bool allIdentical = true;
+            for (int i = 1; i < segmentOverrides.Count; i++)
+            {
+                if (!first.Equals(segmentOverrides[i]))
+                {
+                    allIdentical = false;
+                    break;
+                }
+            }
+
+            if (allIdentical)
+                return (first, null);
+
+            var segmentTexts = new List<Dictionary<string, object>>();
+            for (int i = 0; i < segmentOverrides.Count; i++)
+            {
+                var ov = segmentOverrides[i];
+                if (ov.IsEmpty)
+                    continue;
+
+                var entry = new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["segment"] = i
+                };
+                if (!string.IsNullOrEmpty(ov.Prefix)) entry["prefix"] = ov.Prefix;
+                if (!string.IsNullOrEmpty(ov.Suffix)) entry["suffix"] = ov.Suffix;
+                if (!string.IsNullOrEmpty(ov.Above)) entry["above"] = ov.Above;
+                if (!string.IsNullOrEmpty(ov.Below)) entry["below"] = ov.Below;
+                if (!string.IsNullOrEmpty(ov.ValueOverride)) entry["replace"] = ov.ValueOverride;
+                segmentTexts.Add(entry);
+            }
+
+            return (empty, segmentTexts.Count > 0 ? segmentTexts : null);
         }
 
         /// <summary>
@@ -980,12 +1282,7 @@ namespace Bimmux.RevitDaemon
             }
 
             string orient = JsonCodec.GetString(itemObj, "orient")?.Trim();
-            var overrides = new DimensionTextOverrides(
-                prefix: JsonCodec.GetString(itemObj, "prefix", string.Empty),
-                suffix: JsonCodec.GetString(itemObj, "suffix", string.Empty),
-                above: JsonCodec.GetString(itemObj, "above", string.Empty),
-                below: JsonCodec.GetString(itemObj, "below", string.Empty),
-                valueOverride: JsonCodec.GetString(itemObj, "replace", string.Empty));
+            var (overrides, segmentOverrides) = AssociativeAnnotationHelpers.ParseDimensionTextOverrides(itemObj);
 
             string reqTypeName = JsonCodec.GetString(itemObj, "type_name")?.Trim();
             DimensionType dimType = ResolveLinearDimensionType(b, reqTypeName, syncKey);
@@ -1038,7 +1335,7 @@ namespace Bimmux.RevitDaemon
                         ElementTransformUtils.MoveElement(doc, dim.Id, delta);
                 }
 
-                ApplyDimensionTextOverrides(dim, overrides);
+                ApplyDimensionTextOverrides(dim, overrides, segmentOverrides);
                 action = "updated_in_place";
             }
             else
@@ -1156,7 +1453,7 @@ namespace Bimmux.RevitDaemon
                 }
 
                 // Never set dim.IsLocked or dim.AreSegmentsEqual (explicit non-goal — avoids fighting model solver)
-                ApplyDimensionTextOverrides(dim, overrides);
+                ApplyDimensionTextOverrides(dim, overrides, segmentOverrides);
                 action = hadExisting ? "recreated" : "created";
             }
 
@@ -1199,7 +1496,37 @@ namespace Bimmux.RevitDaemon
             return null;
         }
 
-        private static void ApplyDimensionTextOverrides(Dimension dim, DimensionTextOverrides ov)
+        internal static bool NeedsDimensionTextOverrideUpdate(Dimension dim, Dictionary<string, object> itemObj)
+        {
+            if (dim == null || !dim.IsValidObject || itemObj == null)
+                return false;
+
+            var (defaults, segmentOverrides) = AssociativeAnnotationHelpers.ParseDimensionTextOverrides(itemObj);
+            int numSegments = dim.NumberOfSegments;
+            if (AssociativeAnnotationHelpers.ShouldWriteTextOverridesPerSegment(numSegments))
+            {
+                var segments = dim.Segments;
+                var liveSegments = new List<DimensionTextOverrides>(numSegments);
+                for (int i = 0; i < numSegments; i++)
+                {
+                    DimensionSegment seg = (segments != null && i < segments.Size) ? segments.get_Item(i) : null;
+                    liveSegments.Add(seg != null
+                        ? new DimensionTextOverrides(seg.Prefix, seg.Suffix, seg.Above, seg.Below, seg.ValueOverride)
+                        : default);
+                }
+                return AssociativeAnnotationHelpers.DimensionTextOverridesDiffer(
+                    numSegments, defaults, segmentOverrides, liveSingleOverrides: null, liveSegmentOverrides: liveSegments);
+            }
+
+            var liveSingle = new DimensionTextOverrides(dim.Prefix, dim.Suffix, dim.Above, dim.Below, dim.ValueOverride);
+            return AssociativeAnnotationHelpers.DimensionTextOverridesDiffer(
+                numSegments, defaults, segmentOverrides, liveSingleOverrides: liveSingle, liveSegmentOverrides: null);
+        }
+
+        private static void ApplyDimensionTextOverrides(
+            Dimension dim,
+            DimensionTextOverrides defaultOverrides,
+            IReadOnlyDictionary<int, DimensionSegmentTextPatch> segmentOverrides = null)
         {
             if (dim == null)
                 return;
@@ -1207,24 +1534,27 @@ namespace Bimmux.RevitDaemon
             // Never write ValueOverride directly on a multi-segment Dimension!
             AssociativeAnnotationHelpers.DispatchDimensionTextOverrides(
                 dim.NumberOfSegments,
-                ov,
+                defaultOverrides,
+                segmentOverrides,
                 writeSingleDimension: o =>
                 {
-                    if (dim.Prefix != o.Prefix) dim.Prefix = o.Prefix;
-                    if (dim.Suffix != o.Suffix) dim.Suffix = o.Suffix;
-                    if (dim.Above != o.Above) dim.Above = o.Above;
-                    if (dim.Below != o.Below) dim.Below = o.Below;
-                    if (dim.ValueOverride != o.ValueOverride) dim.ValueOverride = o.ValueOverride;
+                    if ((dim.Prefix ?? string.Empty) != o.Prefix) dim.Prefix = o.Prefix;
+                    if ((dim.Suffix ?? string.Empty) != o.Suffix) dim.Suffix = o.Suffix;
+                    if ((dim.Above ?? string.Empty) != o.Above) dim.Above = o.Above;
+                    if ((dim.Below ?? string.Empty) != o.Below) dim.Below = o.Below;
+                    if ((dim.ValueOverride ?? string.Empty) != o.ValueOverride) dim.ValueOverride = o.ValueOverride;
                 },
                 writeSegment: (idx, o) =>
                 {
-                    DimensionSegment seg = dim.Segments.get_Item(idx);
+                    var segments = dim.Segments;
+                    if (segments == null || idx < 0 || idx >= segments.Size) return;
+                    DimensionSegment seg = segments.get_Item(idx);
                     if (seg == null) return;
-                    if (seg.Prefix != o.Prefix) seg.Prefix = o.Prefix;
-                    if (seg.Suffix != o.Suffix) seg.Suffix = o.Suffix;
-                    if (seg.Above != o.Above) seg.Above = o.Above;
-                    if (seg.Below != o.Below) seg.Below = o.Below;
-                    if (seg.ValueOverride != o.ValueOverride) seg.ValueOverride = o.ValueOverride;
+                    if ((seg.Prefix ?? string.Empty) != o.Prefix) seg.Prefix = o.Prefix;
+                    if ((seg.Suffix ?? string.Empty) != o.Suffix) seg.Suffix = o.Suffix;
+                    if ((seg.Above ?? string.Empty) != o.Above) seg.Above = o.Above;
+                    if ((seg.Below ?? string.Empty) != o.Below) seg.Below = o.Below;
+                    if ((seg.ValueOverride ?? string.Empty) != o.ValueOverride) seg.ValueOverride = o.ValueOverride;
                 });
         }
 
