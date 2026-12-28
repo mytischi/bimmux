@@ -437,28 +437,7 @@ pub fn apply_spot(
             }
         }
 
-        // `origin` from `relative_to` (respecting inherited `spot_coordinate_types[type].origin`)
-        if let Some(rel) = item.get("relative_to").and_then(Value::as_str) {
-            let want_origin = ir_relative_to_bimc_origin(rel);
-            let cur_type_raw = base.get("type").and_then(Value::as_str).unwrap_or("");
-            let cur_type_name = resolve_lib_name(cur_type_raw, base_guid_to_name);
-            let cur_origin = resolve_spot_origin(
-                base.get("origin").and_then(Value::as_str),
-                &spot_kind,
-                (!cur_type_name.is_empty()).then_some(cur_type_name),
-                project,
-            )
-            .unwrap_or("base");
-            if !cur_origin.eq_ignore_ascii_case(want_origin) {
-                if want_origin == "base" {
-                    rec.remove("origin");
-                } else {
-                    rec.insert("origin".to_string(), json!(want_origin));
-                }
-            }
-        }
-
-        // `type`
+        // `type` (applied before `origin` so origin inheritance sees the final type)
         match item.get("type_name") {
             None => {}
             Some(Value::Null) => {
@@ -474,6 +453,30 @@ pub fn apply_spot(
                     }
                 } else {
                     rec.remove("type");
+                }
+            }
+        }
+
+        // `origin` from `relative_to` (respecting the final type's inherited origin)
+        if let Some(rel) = item.get("relative_to").and_then(Value::as_str) {
+            let want_origin = ir_relative_to_bimc_origin(rel);
+            let final_type_raw = rec.get("type").and_then(Value::as_str).unwrap_or("");
+            let final_type_name = resolve_lib_name(final_type_raw, base_guid_to_name);
+            let final_type_opt = (!final_type_name.is_empty()).then_some(final_type_name);
+            let inherited_origin =
+                resolve_spot_origin(None, &spot_kind, final_type_opt, project).unwrap_or("base");
+            let cur_effective_origin = resolve_spot_origin(
+                rec.get("origin").and_then(Value::as_str),
+                &spot_kind,
+                final_type_opt,
+                project,
+            )
+            .unwrap_or("base");
+            if !cur_effective_origin.eq_ignore_ascii_case(want_origin) {
+                if want_origin.eq_ignore_ascii_case(inherited_origin) {
+                    rec.remove("origin");
+                } else {
+                    rec.insert("origin".to_string(), json!(want_origin));
                 }
             }
         }
@@ -514,20 +517,22 @@ pub fn apply_spot(
     } else if spot_kind == "slope" {
         rec.insert("slope".to_string(), json!(true));
     }
-    if let Some(rel) = item.get("relative_to").and_then(Value::as_str) {
-        let origin = ir_relative_to_bimc_origin(rel);
-        if origin != "base" {
-            rec.insert("origin".to_string(), json!(origin));
-        }
-    }
-    if let Some(tn) = item
+    let created_type = item
         .get("type_name")
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+        .filter(|s| !s.is_empty());
+    if let Some(tn) = created_type {
         ensure_spot_type_in_project(project, &spot_kind, tn);
         rec.insert("type".to_string(), json!(tn));
+    }
+    if let Some(rel) = item.get("relative_to").and_then(Value::as_str) {
+        let want_origin = ir_relative_to_bimc_origin(rel);
+        let inherited_origin =
+            resolve_spot_origin(None, &spot_kind, created_type, project).unwrap_or("base");
+        if !want_origin.eq_ignore_ascii_case(inherited_origin) {
+            rec.insert("origin".to_string(), json!(want_origin));
+        }
     }
     if let Some(end_mm) = ir_end_mm {
         rec.insert("end".to_string(), json!(end_mm));

@@ -2114,7 +2114,7 @@ fn phase2a_section_tag_and_section_coordinate_spot_are_rejected_symmetrically() 
     let items = ir["drawings"]["items"].as_array().unwrap();
     assert!(!items
         .iter()
-        .any(|i| i["sync_key"] == "bimcraft/tag/aaaaaaaaaaaaaaaa8aaaaaaaaaaaaa85"));
+        .any(|i| i["sync_key"] == "bimcraft/tag/aaaaaaaaaaaa4aaa8aaaaaaaaaaaaa85"));
     assert!(!items
         .iter()
         .any(|i| i["sync_key"] == "bimcraft/spot/bbbbbbbbbbbb4bbb8bbbbbbbbbbbbb86"));
@@ -2247,4 +2247,102 @@ fn phase2a_non_orthogonal_linear_dim_warns_oblique_section_wall_intersects_and_s
     // Zero-edit --base round-trip preserves omitted `origin` on the inherited coordinate spot
     let rt = convert_ir_to_bimc_project_with_diagnostics(&ir, Some(proj.clone()), None).unwrap();
     assert_eq!(rt.project["elements"]["100097"], proj["elements"]["100097"]);
+
+    // (a) Updating `relative_to` -> `"project_base"` on a survey-inherited type writes explicit `"origin": "base"`
+    let spot_inh_key = format!("bimcraft/spot/{}", SPOT_INHERIT_GUID.replace('-', ""));
+    let mut ir_override_base = ir.clone();
+    for item in ir_override_base["drawings"]["items"].as_array_mut().unwrap() {
+        if item["sync_key"] == spot_inh_key {
+            item["relative_to"] = json!("project_base");
+        }
+    }
+    let res_a = convert_ir_to_bimc_project_with_diagnostics(&ir_override_base, Some(proj.clone()), None).unwrap();
+    assert_eq!(res_a.project["elements"]["100097"]["origin"], "base");
+    let re_a = convert_bimc_project_with_drawings(
+        &res_a.project, None, None, "internal", None, false, true, None,
+    )
+    .unwrap();
+    let re_a_spot = re_a["drawings"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["sync_key"] == spot_inh_key)
+        .unwrap();
+    assert_eq!(re_a_spot["relative_to"], "project_base");
+
+    // (b) Changing `type_name` away from a survey-inherited type to Project Base Point type
+    //     while keeping `relative_to: "survey"` writes explicit `"origin": "survey"`
+    let mut ir_retype = ir.clone();
+    for item in ir_retype["drawings"]["items"].as_array_mut().unwrap() {
+        if item["sync_key"] == spot_inh_key {
+            item["type_name"] = json!("Spot Coordinate - Project Base Point");
+            item["relative_to"] = json!("survey");
+        }
+    }
+    let res_b = convert_ir_to_bimc_project_with_diagnostics(&ir_retype, Some(proj.clone()), None).unwrap();
+    assert_eq!(
+        res_b.project["elements"]["100097"]["type"],
+        "Spot Coordinate - Project Base Point"
+    );
+    assert_eq!(res_b.project["elements"]["100097"]["origin"], "survey");
+    let re_b = convert_bimc_project_with_drawings(
+        &res_b.project, None, None, "internal", None, false, true, None,
+    )
+    .unwrap();
+    let re_b_spot = re_b["drawings"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["sync_key"] == spot_inh_key)
+        .unwrap();
+    assert_eq!(re_b_spot["relative_to"], "survey");
+
+    // (c) Creating a brand-new coordinate spot with `"Spot Coordinate - Survey Point"` and
+    //     `relative_to: "project_base"` writes explicit `"origin": "base"` so it does not inherit survey
+    const SPOT_NEW_GUID: &str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbb98";
+    let ir_create = json!({
+        "schema_version": "0.4",
+        "units": "mm",
+        "source": { "id": "test:spot-origin-create" },
+        "elements": [
+            { "sync_key": "lvl/1", "kind": "level", "name": "Level 1", "elevation": 0.0 }
+        ],
+        "drawings": {
+            "complete": true,
+            "views": [
+                { "sync_key": "revit/floor_plan/L1", "kind": "floor_plan", "name": "Level 1", "level": "Level 1", "primary": true }
+            ],
+            "items": [
+                {
+                    "sync_key": format!("bimcraft/spot/{}", SPOT_NEW_GUID.replace('-', "")),
+                    "kind": "spot",
+                    "view_key": "revit/floor_plan/L1",
+                    "spot_kind": "coordinate",
+                    "at": [1000.0, 1000.0],
+                    "type_name": "Spot Coordinate - Survey Point",
+                    "relative_to": "project_base"
+                }
+            ]
+        }
+    });
+    let res_c = convert_ir_to_bimc_project_with_diagnostics(&ir_create, None, None).unwrap();
+    let created_spot = res_c.project["elements"]
+        .as_object()
+        .unwrap()
+        .values()
+        .find(|e| e["guid"] == SPOT_NEW_GUID)
+        .unwrap();
+    assert_eq!(created_spot["type"], "Spot Coordinate - Survey Point");
+    assert_eq!(created_spot["origin"], "base");
+    let re_c = convert_bimc_project_with_drawings(
+        &res_c.project, None, None, "internal", None, false, true, None,
+    )
+    .unwrap();
+    let re_c_spot = re_c["drawings"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["sync_key"] == format!("bimcraft/spot/{}", SPOT_NEW_GUID.replace('-', "")))
+        .unwrap();
+    assert_eq!(re_c_spot["relative_to"], "project_base");
 }
