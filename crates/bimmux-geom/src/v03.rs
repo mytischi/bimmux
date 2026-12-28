@@ -524,7 +524,7 @@ impl<'a> IrV03Context<'a> {
             let Some(loc) = el.get("location").and_then(|p| parse_pt3(p, scale)) else {
                 continue;
             };
-            let (num_vars, _) = fdef
+            let (num_vars, _, _) = fdef
                 .map(|fd| build_param_env(fd, el, Some(wall.thickness_mm)))
                 .unwrap_or_default();
             let width = find_var_ci(&num_vars, "Width")
@@ -688,7 +688,13 @@ impl<'a> IrV03Context<'a> {
                     "types_count": fd.get("types").and_then(Value::as_array).map_or(0, Vec::len),
                     "nested_count": fd.get("nested_instances").and_then(Value::as_array).map_or(0, Vec::len),
                     "connectors_count": fd.get("connectors").and_then(Value::as_array).map_or(0, Vec::len),
-                    "symbols_2d_count": fd.get("symbols_2d").and_then(Value::as_array).map_or(0, Vec::len),
+                    "symbols_2d_count": fd
+                        .get("parametric")
+                        .and_then(|p| p.get("symbols_2d"))
+                        .and_then(Value::as_array)
+                        .filter(|a| !a.is_empty())
+                        .or_else(|| fd.get("symbols_2d").and_then(Value::as_array))
+                        .map_or(0, Vec::len),
                 })
             })
             .collect();
@@ -746,7 +752,24 @@ fn unwrap_str(val: &Value) -> Option<String> {
     val.as_str().map(str::to_string)
 }
 
+fn unwrap_bool(val: &Value) -> Option<bool> {
+    if let Some(obj) = val.as_object() {
+        return obj.get("value").and_then(Value::as_bool);
+    }
+    val.as_bool()
+}
+
 fn find_var_ci(vars: &HashMap<String, f64>, key: &str) -> Option<f64> {
+    if let Some(&v) = vars.get(key) {
+        return Some(v);
+    }
+    let kl = key.to_lowercase();
+    vars.iter()
+        .find(|(k, _)| k.to_lowercase() == kl)
+        .map(|(_, &v)| v)
+}
+
+fn find_bool_ci(vars: &HashMap<String, bool>, key: &str) -> Option<bool> {
     if let Some(&v) = vars.get(key) {
         return Some(v);
     }
@@ -766,13 +789,41 @@ fn find_str_ci<'a>(vars: &'a HashMap<String, String>, key: &str) -> Option<&'a s
         .map(|(_, v)| v.as_str())
 }
 
+fn insert_ci<T>(map: &mut HashMap<String, T>, key: &str, val: T) {
+    if map.contains_key(key) {
+        map.insert(key.to_string(), val);
+        return;
+    }
+    let kl = key.to_lowercase();
+    if let Some(existing) = map.keys().find(|k| k.to_lowercase() == kl).cloned() {
+        map.insert(existing, val);
+    } else {
+        map.insert(key.to_string(), val);
+    }
+}
+
+fn remove_ci<T>(map: &mut HashMap<String, T>, key: &str) {
+    if map.remove(key).is_some() {
+        return;
+    }
+    let kl = key.to_lowercase();
+    if let Some(existing) = map.keys().find(|k| k.to_lowercase() == kl).cloned() {
+        map.remove(&existing);
+    }
+}
+
 fn build_param_env(
     fdef: &Value,
     el: &Value,
     host_wall_thick_mm: Option<f64>,
-) -> (HashMap<String, f64>, HashMap<String, String>) {
+) -> (
+    HashMap<String, f64>,
+    HashMap<String, String>,
+    HashMap<String, bool>,
+) {
     let mut num_vars = HashMap::new();
     let mut str_vars = HashMap::new();
+    let mut bool_vars = HashMap::new();
 
     if let Some(wt) = host_wall_thick_mm {
         num_vars.insert("Wall Thickness".to_string(), wt);
@@ -787,10 +838,12 @@ fn build_param_env(
                 continue;
             };
             if let Some(def) = p.get("default") {
-                if let Some(n) = unwrap_num(def) {
-                    num_vars.insert(name.to_string(), n);
+                if let Some(b) = unwrap_bool(def) {
+                    insert_ci(&mut bool_vars, name, b);
+                } else if let Some(n) = unwrap_num(def) {
+                    insert_ci(&mut num_vars, name, n);
                 } else if let Some(s) = unwrap_str(def) {
-                    str_vars.insert(name.to_string(), s);
+                    insert_ci(&mut str_vars, name, s);
                 }
             }
         }
@@ -816,10 +869,14 @@ fn build_param_env(
         if let Some(tdef) = matched_type {
             if let Some(vals) = tdef.get("values").and_then(Value::as_object) {
                 for (k, v) in vals {
-                    if let Some(n) = unwrap_num(v) {
-                        num_vars.insert(k.clone(), n);
+                    if let Some(b) = unwrap_bool(v) {
+                        remove_ci(&mut num_vars, k);
+                        insert_ci(&mut bool_vars, k, b);
+                    } else if let Some(n) = unwrap_num(v) {
+                        remove_ci(&mut bool_vars, k);
+                        insert_ci(&mut num_vars, k, n);
                     } else if let Some(s) = unwrap_str(v) {
-                        str_vars.insert(k.clone(), s);
+                        insert_ci(&mut str_vars, k, s);
                     }
                 }
             }
@@ -829,15 +886,370 @@ fn build_param_env(
     // Instance parameter overrides
     if let Some(inst_params) = el.get("parameters").and_then(Value::as_object) {
         for (k, v) in inst_params {
-            if let Some(n) = unwrap_num(v) {
-                num_vars.insert(k.clone(), n);
+            if let Some(b) = unwrap_bool(v) {
+                remove_ci(&mut num_vars, k);
+                insert_ci(&mut bool_vars, k, b);
+            } else if let Some(n) = unwrap_num(v) {
+                remove_ci(&mut bool_vars, k);
+                insert_ci(&mut num_vars, k, n);
             } else if let Some(s) = unwrap_str(v) {
-                str_vars.insert(k.clone(), s);
+                insert_ci(&mut str_vars, k, s);
             }
         }
     }
 
-    (num_vars, str_vars)
+    (num_vars, str_vars, bool_vars)
+}
+
+const DEFAULT_DOT_SYMBOL_RADIUS_MM: f64 = 15.0;
+
+fn strip_outer_not_parens(s: &str) -> Option<&str> {
+    let t = s.trim();
+    let prefix = t.get(..3)?;
+    if !prefix.eq_ignore_ascii_case("not") {
+        return None;
+    }
+    let rest = t.get(3..)?.trim_start();
+    if !rest.starts_with('(') || !rest.ends_with(')') {
+        return None;
+    }
+    let mut depth = 0i32;
+    for (idx, ch) in rest.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 && idx < rest.len() - 1 {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+    if depth == 0 {
+        Some(&rest[1..rest.len() - 1])
+    } else {
+        None
+    }
+}
+
+fn eval_symbol_visible_str(
+    raw: &str,
+    num_vars: &HashMap<String, f64>,
+    bool_vars: &HashMap<String, bool>,
+) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("true") {
+        return true;
+    }
+    if trimmed.eq_ignore_ascii_case("false") {
+        return false;
+    }
+    if let Some(inner) = strip_outer_not_parens(trimmed) {
+        return !eval_symbol_visible_str(inner, num_vars, bool_vars);
+    }
+    if let Some(rest) = trimmed.strip_prefix('!') {
+        if !rest.starts_with('=') {
+            return !eval_symbol_visible_str(rest, num_vars, bool_vars);
+        }
+    }
+
+    let mut merged = num_vars.clone();
+    for (k, &b) in bool_vars {
+        if find_var_ci(&merged, k).is_none() {
+            merged.insert(k.clone(), if b { 1.0 } else { 0.0 });
+        }
+    }
+
+    for op in ["<=", ">=", "!=", "==", "<", ">", "="] {
+        if let Some(idx) = trimmed.find(op) {
+            let lhs = bimmux_ir::expr::eval_formula_str(&trimmed[..idx], &merged).ok();
+            let rhs = bimmux_ir::expr::eval_formula_str(&trimmed[idx + op.len()..], &merged).ok();
+            if let (Some(a), Some(b)) = (lhs, rhs) {
+                return match op {
+                    "<=" => a <= b + 1e-6,
+                    ">=" => a >= b - 1e-6,
+                    "!=" => (a - b).abs() > 1e-6,
+                    "==" | "=" => (a - b).abs() <= 1e-6,
+                    "<" => a < b - 1e-6,
+                    ">" => a > b + 1e-6,
+                    _ => true,
+                };
+            }
+        }
+    }
+
+    if let Some(b) = find_bool_ci(bool_vars, trimmed) {
+        return b;
+    }
+    if let Ok(v) = bimmux_ir::expr::eval_formula_str(trimmed, &merged) {
+        return v.abs() > 1e-9;
+    }
+    true
+}
+
+fn eval_symbol_visible(
+    val: Option<&Value>,
+    num_vars: &HashMap<String, f64>,
+    bool_vars: &HashMap<String, bool>,
+) -> bool {
+    let Some(v) = val else {
+        return true;
+    };
+    if let Some(b) = v.as_bool() {
+        return b;
+    }
+    if let Some(n) = v.as_f64() {
+        return n.abs() > 1e-9;
+    }
+    if let Some(s) = v.as_str() {
+        return eval_symbol_visible_str(s, num_vars, bool_vars);
+    }
+    true
+}
+
+fn eval_symbol_point_2d(
+    sym: &Value,
+    x_keys: &[&str],
+    y_keys: &[&str],
+    arr_keys: &[&str],
+    vars: &HashMap<String, f64>,
+) -> Option<(f64, f64)> {
+    for (&xk, &yk) in x_keys.iter().zip(y_keys.iter()) {
+        if let (Some(xv), Some(yv)) = (sym.get(xk), sym.get(yk)) {
+            if let (Some(x), Some(y)) = (
+                eval_formula_val(Some(xv), vars),
+                eval_formula_val(Some(yv), vars),
+            ) {
+                return Some((x, y));
+            }
+        }
+    }
+    for &ak in arr_keys {
+        if let Some(arr) = sym.get(ak).and_then(Value::as_array) {
+            if arr.len() >= 2 {
+                if let (Some(x), Some(y)) = (
+                    eval_formula_val(Some(&arr[0]), vars),
+                    eval_formula_val(Some(&arr[1]), vars),
+                ) {
+                    return Some((x, y));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn compile_symbols_2d_world(
+    fdef: &Value,
+    num_vars: &HashMap<String, f64>,
+    bool_vars: &HashMap<String, bool>,
+    world_frame: &InstanceFrame,
+    doc_scale_to_mm: f64,
+    plan_z_m: f64,
+) -> Vec<Value> {
+    let mut out = Vec::new();
+    let param_syms = fdef
+        .get("parametric")
+        .and_then(|p| p.get("symbols_2d"))
+        .and_then(Value::as_array)
+        .filter(|arr| !arr.is_empty());
+    let (syms, sym_scale) = if let Some(ps) = param_syms {
+        (ps, 1.0)
+    } else if let Some(ss) = fdef.get("symbols_2d").and_then(Value::as_array) {
+        (ss, doc_scale_to_mm)
+    } else {
+        return out;
+    };
+
+    for sym in syms {
+        let vis_val = sym.get("visible").or_else(|| sym.get("visible_param"));
+        if !eval_symbol_visible(vis_val, num_vars, bool_vars) {
+            continue;
+        }
+        let stype = sym
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_lowercase();
+        let subcat = sym
+            .get("subcategory")
+            .or_else(|| sym.get("style"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Opening");
+
+        match stype.as_str() {
+            "line" => {
+                let endpoints = if let (Some(sx), Some(sy), Some(ex), Some(ey)) = (
+                    eval_formula_val(sym.get("x0"), num_vars),
+                    eval_formula_val(sym.get("y0"), num_vars),
+                    eval_formula_val(sym.get("x1"), num_vars),
+                    eval_formula_val(sym.get("y1"), num_vars),
+                ) {
+                    Some((sx * sym_scale, sy * sym_scale, ex * sym_scale, ey * sym_scale))
+                } else if let (Some(st), Some(en)) = (
+                    sym.get("start").and_then(Value::as_array),
+                    sym.get("end").and_then(Value::as_array),
+                ) {
+                    if st.len() >= 2 && en.len() >= 2 {
+                        match (
+                            eval_formula_val(Some(&st[0]), num_vars),
+                            eval_formula_val(Some(&st[1]), num_vars),
+                            eval_formula_val(Some(&en[0]), num_vars),
+                            eval_formula_val(Some(&en[1]), num_vars),
+                        ) {
+                            (Some(sx), Some(sy), Some(ex), Some(ey)) => {
+                                Some((sx * sym_scale, sy * sym_scale, ex * sym_scale, ey * sym_scale))
+                            }
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                if let Some((sx, sy, ex, ey)) = endpoints {
+                    if (ex - sx).hypot(ey - sy) > 1e-4 {
+                        let w0 = world_frame.transform_pt([sx, sy, 0.0]);
+                        let w1 = world_frame.transform_pt([ex, ey, 0.0]);
+                        out.push(json!({
+                            "kind": "line",
+                            "subcategory": subcat,
+                            "points": [
+                                [r4_v03(w0[0] * 0.001), r4_v03(w0[1] * 0.001), plan_z_m],
+                                [r4_v03(w1[0] * 0.001), r4_v03(w1[1] * 0.001), plan_z_m],
+                            ],
+                        }));
+                    }
+                }
+            }
+            "arc" => {
+                let ctr = eval_symbol_point_2d(
+                    sym,
+                    &["cx", "x"],
+                    &["cy", "y"],
+                    &["center", "centre"],
+                    num_vars,
+                );
+                let rad = eval_formula_val(sym.get("radius"), num_vars).map(|r| r * sym_scale);
+                let a0 = match sym.get("start_deg") {
+                    Some(v) => eval_formula_val(Some(v), num_vars),
+                    None => Some(0.0),
+                };
+                let a1 = match sym.get("end_deg") {
+                    Some(v) => eval_formula_val(Some(v), num_vars),
+                    None => Some(90.0),
+                };
+                if let (Some((cx, cy)), Some(rad), Some(a0), Some(a1)) = (ctr, rad, a0, a1) {
+                    let (cx, cy) = (cx * sym_scale, cy * sym_scale);
+                    if rad > 0.5 && (a1 - a0).abs() > 1e-3 {
+                        let segs = if (a1 - a0).abs() > 180.0 { 36usize } else { 18usize };
+                        let mut arc_pts = Vec::with_capacity(segs + 1);
+                        for i in 0..=segs {
+                            let ang = (a0 + (a1 - a0) * (i as f64 / segs as f64)).to_radians();
+                            let lx = cx + rad * ang.cos();
+                            let ly = cy + rad * ang.sin();
+                            let wp = world_frame.transform_pt([lx, ly, 0.0]);
+                            arc_pts.push(json!([
+                                r4_v03(wp[0] * 0.001),
+                                r4_v03(wp[1] * 0.001),
+                                plan_z_m,
+                            ]));
+                        }
+                        out.push(json!({
+                            "kind": "arc",
+                            "subcategory": subcat,
+                            "points": arc_pts,
+                        }));
+                    }
+                }
+            }
+            "circle" => {
+                let ctr = eval_symbol_point_2d(
+                    sym,
+                    &["cx", "x"],
+                    &["cy", "y"],
+                    &["center", "centre"],
+                    num_vars,
+                );
+                let rad = eval_formula_val(sym.get("radius"), num_vars).map(|r| r * sym_scale);
+                if let (Some((cx, cy)), Some(rad)) = (ctr, rad) {
+                    let (cx, cy) = (cx * sym_scale, cy * sym_scale);
+                    if rad > 0.5 {
+                        let segs = 36usize;
+                        let mut pts = Vec::with_capacity(segs + 1);
+                        for i in 0..=segs {
+                            let ang = (360.0 * (i as f64 / segs as f64)).to_radians();
+                            let lx = cx + rad * ang.cos();
+                            let ly = cy + rad * ang.sin();
+                            let wp = world_frame.transform_pt([lx, ly, 0.0]);
+                            pts.push(json!([
+                                r4_v03(wp[0] * 0.001),
+                                r4_v03(wp[1] * 0.001),
+                                plan_z_m,
+                            ]));
+                        }
+                        out.push(json!({
+                            "kind": "circle",
+                            "subcategory": subcat,
+                            "points": pts,
+                        }));
+                    }
+                }
+            }
+            "dot" => {
+                let ctr = eval_symbol_point_2d(
+                    sym,
+                    &["cx", "x"],
+                    &["cy", "y"],
+                    &["center", "centre", "at", "point"],
+                    num_vars,
+                );
+                let rad = match sym.get("radius") {
+                    Some(v) => eval_formula_val(Some(v), num_vars).map(|r| r * sym_scale),
+                    None => Some(DEFAULT_DOT_SYMBOL_RADIUS_MM),
+                };
+                if let (Some((cx, cy)), Some(rad)) = (ctr, rad) {
+                    let (cx, cy) = (cx * sym_scale, cy * sym_scale);
+                    if rad > 0.1 {
+                        let segs = 12usize;
+                        let mut pts = Vec::with_capacity(segs + 1);
+                        for i in 0..=segs {
+                            let ang = (360.0 * (i as f64 / segs as f64)).to_radians();
+                            let lx = cx + rad * ang.cos();
+                            let ly = cy + rad * ang.sin();
+                            let wp = world_frame.transform_pt([lx, ly, 0.0]);
+                            pts.push(json!([
+                                r4_v03(wp[0] * 0.001),
+                                r4_v03(wp[1] * 0.001),
+                                plan_z_m,
+                            ]));
+                        }
+                        let wc = world_frame.transform_pt([cx, cy, 0.0]);
+                        out.push(json!({
+                            "kind": "dot",
+                            "subcategory": subcat,
+                            "center_m": [
+                                r4_v03(wc[0] * 0.001),
+                                r4_v03(wc[1] * 0.001),
+                                plan_z_m,
+                            ],
+                            "radius_m": r4_v03(rad * 0.001),
+                            "points": pts,
+                        }));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -1516,7 +1928,7 @@ fn build_fdef_parts_recursive(
                 let child_local = InstanceFrame::from_pos_rot([cx, cy, cz], cang, false);
                 let child_world = world_frame.compose_child(&child_local);
                 let dummy_el = json!({ "type_name": child_type_name });
-                let (mut c_nums, mut c_strs) = build_param_env(child_fd, &dummy_el, None);
+                let (mut c_nums, mut c_strs, _) = build_param_env(child_fd, &dummy_el, None);
                 if let Some(bindings) = ni.get("params").and_then(Value::as_object) {
                     for (k, expr_val) in bindings {
                         if let Some(v) = eval_formula_val(Some(expr_val), num_vars) {
@@ -1733,7 +2145,8 @@ pub fn compile_family_instance_v03_details(
         .get("host_sync_key")
         .and_then(Value::as_str)
         .and_then(|k| ctx.host_walls.get(&k.trim().to_lowercase()));
-    let (num_vars, str_vars) = build_param_env(fdef, el, host_wall.map(|w| w.thickness_mm));
+    let (num_vars, str_vars, bool_vars) =
+        build_param_env(fdef, el, host_wall.map(|w| w.thickness_mm));
     let mirrored = el.get("mirrored").and_then(Value::as_bool).unwrap_or(false);
 
     // Human-friendly type parameters + dimensions for Inspector
@@ -1742,7 +2155,9 @@ pub fn compile_family_instance_v03_details(
             let Some(pn) = p.get("name").and_then(Value::as_str) else {
                 continue;
             };
-            if let Some(&v) = num_vars.get(pn) {
+            if let Some(b) = find_bool_ci(&bool_vars, pn) {
+                type_parameters.insert(pn.to_string(), Value::String(b.to_string()));
+            } else if let Some(&v) = num_vars.get(pn) {
                 let is_len = p
                     .get("spec")
                     .and_then(Value::as_str)
@@ -1798,81 +2213,17 @@ pub fn compile_family_instance_v03_details(
         0,
     );
 
-    // Transform native 2D Plan symbols (`symbols_2d`: door swings, arcs, lines)
+    // Transform native 2D Plan symbols (preferring instance-evaluated `parametric.symbols_2d`,
+    // falling back to static top-level `symbols_2d` for Tier 3 baked families)
     let plan_z_m = r4_v03((lvl_z.max(world_frame.origin[2]) + 25.0) * 0.001);
-    if let Some(syms) = fdef.get("symbols_2d").and_then(Value::as_array) {
-        for sym in syms {
-            let stype = sym
-                .get("type")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_lowercase();
-            let subcat = sym
-                .get("subcategory")
-                .and_then(Value::as_str)
-                .unwrap_or("Opening");
-            if stype == "line" {
-                if let (Some(st), Some(en)) = (
-                    sym.get("start").and_then(Value::as_array),
-                    sym.get("end").and_then(Value::as_array),
-                ) {
-                    if st.len() >= 2 && en.len() >= 2 {
-                        if let (Some(sx), Some(sy), Some(ex), Some(ey)) = (
-                            eval_formula_val(Some(&st[0]), &num_vars),
-                            eval_formula_val(Some(&st[1]), &num_vars),
-                            eval_formula_val(Some(&en[0]), &num_vars),
-                            eval_formula_val(Some(&en[1]), &num_vars),
-                        ) {
-                            let w0 = world_frame.transform_pt([sx, sy, 0.0]);
-                            let w1 = world_frame.transform_pt([ex, ey, 0.0]);
-                            symbols_2d_world.push(json!({
-                                "kind": "line",
-                                "subcategory": subcat,
-                                "points": [
-                                    [r4_v03(w0[0] * 0.001), r4_v03(w0[1] * 0.001), plan_z_m],
-                                    [r4_v03(w1[0] * 0.001), r4_v03(w1[1] * 0.001), plan_z_m],
-                                ],
-                            }));
-                        }
-                    }
-                }
-            } else if stype == "arc" {
-                if let Some(ctr) = sym.get("center").and_then(Value::as_array) {
-                    if ctr.len() >= 2 {
-                        if let (Some(cx), Some(cy), Some(rad), Some(a0), Some(a1)) = (
-                            eval_formula_val(Some(&ctr[0]), &num_vars),
-                            eval_formula_val(Some(&ctr[1]), &num_vars),
-                            eval_formula_val(sym.get("radius"), &num_vars),
-                            eval_formula_val(sym.get("start_deg"), &num_vars),
-                            eval_formula_val(sym.get("end_deg"), &num_vars),
-                        ) {
-                            if rad > 1.0 {
-                                let segs = 18usize;
-                                let mut arc_pts = Vec::with_capacity(segs + 1);
-                                for i in 0..=segs {
-                                    let ang =
-                                        (a0 + (a1 - a0) * (i as f64 / segs as f64)).to_radians();
-                                    let lx = cx + rad * ang.cos();
-                                    let ly = cy + rad * ang.sin();
-                                    let wp = world_frame.transform_pt([lx, ly, 0.0]);
-                                    arc_pts.push(json!([
-                                        r4_v03(wp[0] * 0.001),
-                                        r4_v03(wp[1] * 0.001),
-                                        plan_z_m,
-                                    ]));
-                                }
-                                symbols_2d_world.push(json!({
-                                    "kind": "arc",
-                                    "subcategory": subcat,
-                                    "points": arc_pts,
-                                }));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
+    symbols_2d_world.extend(compile_symbols_2d_world(
+        fdef,
+        &num_vars,
+        &bool_vars,
+        &world_frame,
+        scale,
+        plan_z_m,
+    ));
 
     Some(V03FamilyDetails {
         parts,
@@ -2115,7 +2466,7 @@ pub fn build_family_instance_v03_solid_mesh(
         let local_mesh = local_cache
             .entry(cache_key)
             .or_insert_with(|| {
-                let (num_vars, str_vars) =
+                let (num_vars, str_vars, _) =
                     build_param_env(fdef, el, host_wall.map(|w| w.thickness_mm));
                 let mut parts = Vec::new();
                 build_fdef_parts_recursive(
@@ -2137,7 +2488,7 @@ pub fn build_family_instance_v03_solid_mesh(
         return Some(world_frame.transform_mesh(local_mesh));
     }
 
-    let (num_vars, str_vars) = build_param_env(fdef, el, host_wall.map(|w| w.thickness_mm));
+    let (num_vars, str_vars, _) = build_param_env(fdef, el, host_wall.map(|w| w.thickness_mm));
     let mut parts = Vec::new();
     build_fdef_parts_recursive(
         fdef,
@@ -2756,5 +3107,294 @@ mod tests {
             .find(|e| e["sync_key"] == "op/wall_1")
             .unwrap();
         assert_eq!(op_el["meshes"].as_array().map_or(0, Vec::len), 0);
+    }
+
+    #[test]
+    fn arc213_parametric_symbols_2d_evaluates_per_instance_width() {
+        let doc = json!({
+            "schema_version": "0.3",
+            "units": "mm",
+            "family_definitions": [{
+                "key": "f/door_swing",
+                "name": "Single Door",
+                "category": "OST_Doors",
+                "hosting": "wall_opening",
+                "parameters": [
+                    { "name": "Width", "spec": "length", "default": { "value": 900.0, "unit": "mm" } },
+                    { "name": "Height", "spec": "length", "default": { "value": 2100.0, "unit": "mm" } }
+                ],
+                // Static symbols_2d pre-evaluated at default 900 mm width (should be superseded by parametric.symbols_2d)
+                "symbols_2d": [
+                    { "type": "line", "start": [-450.0, 0.0], "end": [-450.0, 900.0], "subcategory": "Swing" },
+                    { "type": "arc", "center": [-450.0, 0.0], "radius": 900.0, "start_deg": 0.0, "end_deg": 90.0, "subcategory": "Swing" }
+                ],
+                "parametric": {
+                    "forms": [{
+                        "id": "leaf", "kind": "box_extrusion",
+                        "x0": "-Width / 2", "x1": "Width / 2",
+                        "y0": "-22", "y1": "22",
+                        "z0": "0", "z1": "Height"
+                    }],
+                    "symbols_2d": [
+                        { "type": "line", "x0": "-Width / 2", "y0": "0", "x1": "-Width / 2", "y1": "Width", "subcategory": "Swing" },
+                        { "type": "arc", "cx": "-Width / 2", "cy": "0", "radius": "Width", "start_deg": 0.0, "end_deg": 90.0, "subcategory": "Swing" }
+                    ]
+                }
+            }],
+            "elements": [
+                { "sync_key": "lvl/1", "kind": "level", "name": "L1", "elevation": 0.0 },
+                {
+                    "sync_key": "wall/W1", "kind": "wall", "level": "L1", "height": 3000.0, "thickness_mm": 200.0,
+                    "curve": { "type": "line", "start": [0.0, 0.0, 0.0], "end": [6000.0, 0.0, 0.0] }
+                },
+                {
+                    "sync_key": "door/D1500", "kind": "family_instance", "level": "L1",
+                    "family_ref": "f/door_swing", "host_sync_key": "wall/W1",
+                    "location": [3000.0, 0.0, 0.0],
+                    "parameters": { "Width": { "value": 1500.0, "unit": "mm" } }
+                }
+            ]
+        });
+
+        let scene = crate::scene::ir_to_viewer_scene(&doc, None, None, &crate::scene::SceneOptions::default());
+        let door = scene["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["sync_key"] == "door/D1500")
+            .unwrap();
+        let syms = door["symbols_2d_world"].as_array().unwrap();
+        assert_eq!(syms.len(), 2);
+
+        // Leaf line: hinge at X = 3.0 - 0.75 = 2.25 m, leaf tip at Y = +1.50 m
+        let line = &syms[0];
+        assert_eq!(line["kind"], "line");
+        let lpts = line["points"].as_array().unwrap();
+        assert!((lpts[0][0].as_f64().unwrap() - 2.25).abs() < 1e-4);
+        assert!((lpts[0][1].as_f64().unwrap() - 0.0).abs() < 1e-4);
+        assert!((lpts[1][0].as_f64().unwrap() - 2.25).abs() < 1e-4);
+        assert!((lpts[1][1].as_f64().unwrap() - 1.5).abs() < 1e-4);
+
+        // Swing arc: 0 deg -> (2.25 + 1.5, 0) = (3.75, 0), 90 deg -> (2.25, 1.5)
+        let arc = &syms[1];
+        assert_eq!(arc["kind"], "arc");
+        let apts = arc["points"].as_array().unwrap();
+        assert_eq!(apts.len(), 19);
+        assert!((apts[0][0].as_f64().unwrap() - 3.75).abs() < 1e-4);
+        assert!((apts[0][1].as_f64().unwrap() - 0.0).abs() < 1e-4);
+        assert!((apts[18][0].as_f64().unwrap() - 2.25).abs() < 1e-4);
+        assert!((apts[18][1].as_f64().unwrap() - 1.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn arc213_parametric_symbols_2d_circle_dot_and_conditional_visibility() {
+        let doc = json!({
+            "schema_version": "0.3",
+            "units": "mm",
+            "family_definitions": [{
+                "key": "f/fixture",
+                "name": "Fixture",
+                "category": "OST_LightingFixtures",
+                "parameters": [
+                    { "name": "Width", "spec": "length", "default": { "value": 800.0, "unit": "mm" } },
+                    { "name": "Show Marker", "spec": "yesno", "default": true },
+                    { "name": "Show Extra", "spec": "yesno", "default": false }
+                ],
+                "parametric": {
+                    "forms": [{
+                        "id": "body", "kind": "box_extrusion",
+                        "x0": "-Width / 2", "x1": "Width / 2",
+                        "y0": "-200", "y1": "200",
+                        "z0": "0", "z1": "100"
+                    }],
+                    "symbols_2d": [
+                        { "type": "circle", "cx": "0", "cy": "0", "radius": "Width / 2", "subcategory": "Plan" },
+                        { "type": "dot", "x": "Width / 4", "y": "0", "radius": "25", "visible": "Show Marker", "subcategory": "Marker" },
+                        { "type": "dot", "cx": "0", "cy": "0", "visible": "Width > 1000", "subcategory": "LargeOnly" },
+                        { "type": "line", "x0": "-Width / 2", "y0": "0", "x1": "Width / 2", "y1": "0", "visible": "Show Extra", "subcategory": "Extra" },
+                        { "type": "line", "x0": "0", "y0": "-100", "x1": "0", "y1": "100", "visible": "!Show Extra", "subcategory": "Compact" }
+                    ]
+                }
+            }],
+            "elements": [
+                { "sync_key": "lvl/1", "kind": "level", "name": "L1", "elevation": 0.0 },
+                {
+                    "sync_key": "fix/small", "kind": "family_instance", "level": "L1",
+                    "family_ref": "f/fixture", "location": [1000.0, 2000.0, 0.0],
+                    "parameters": { "Width": 800.0, "Show Marker": false }
+                },
+                {
+                    "sync_key": "fix/large", "kind": "family_instance", "level": "L1",
+                    "family_ref": "f/fixture", "location": [4000.0, 2000.0, 0.0],
+                    "parameters": { "Width": 1200.0, "Show Marker": true, "Show Extra": true }
+                }
+            ]
+        });
+
+        let scene = crate::scene::ir_to_viewer_scene(&doc, None, None, &crate::scene::SceneOptions::default());
+        let els = scene["elements"].as_array().unwrap();
+
+        // Small instance (Width=800, Show Marker=false, Show Extra=false):
+        // Expects: circle (r=400mm) + Compact line (!Show Extra == true).
+        // Marker dot (Show Marker=false), LargeOnly dot (800>1000 false), Extra line (Show Extra=false) omitted!
+        let small = els.iter().find(|e| e["sync_key"] == "fix/small").unwrap();
+        let small_syms = small["symbols_2d_world"].as_array().unwrap();
+        assert_eq!(small_syms.len(), 2, "small_syms={:?}", small_syms);
+        assert_eq!(small_syms[0]["kind"], "circle");
+        assert_eq!(small_syms[0]["points"].as_array().unwrap().len(), 37);
+        // 0 deg point of circle at (1.0 + 0.4, 2.0) = (1.4, 2.0)
+        assert!((small_syms[0]["points"][0][0].as_f64().unwrap() - 1.4).abs() < 1e-4);
+        assert!((small_syms[0]["points"][0][1].as_f64().unwrap() - 2.0).abs() < 1e-4);
+        assert_eq!(small_syms[1]["kind"], "line");
+        assert_eq!(small_syms[1]["subcategory"], "Compact");
+
+        // Large instance (Width=1200, Show Marker=true, Show Extra=true):
+        // Expects: circle (r=600mm) + Marker dot (cx=4.3m, r=0.025m) + LargeOnly dot (default r=0.015m) + Extra line.
+        // Compact line (!Show Extra == false) omitted!
+        let large = els.iter().find(|e| e["sync_key"] == "fix/large").unwrap();
+        let large_syms = large["symbols_2d_world"].as_array().unwrap();
+        assert_eq!(large_syms.len(), 4, "large_syms={:?}", large_syms);
+        assert_eq!(large_syms[0]["kind"], "circle");
+        assert!((large_syms[0]["points"][0][0].as_f64().unwrap() - 4.6).abs() < 1e-4);
+        assert_eq!(large_syms[1]["kind"], "dot");
+        assert_eq!(large_syms[1]["subcategory"], "Marker");
+        assert!((large_syms[1]["center_m"][0].as_f64().unwrap() - 4.3).abs() < 1e-4);
+        assert!((large_syms[1]["radius_m"].as_f64().unwrap() - 0.025).abs() < 1e-4);
+        assert_eq!(large_syms[2]["kind"], "dot");
+        assert_eq!(large_syms[2]["subcategory"], "LargeOnly");
+        assert!((large_syms[2]["radius_m"].as_f64().unwrap() - 0.015).abs() < 1e-4);
+        assert_eq!(large_syms[3]["kind"], "line");
+        assert_eq!(large_syms[3]["subcategory"], "Extra");
+    }
+
+    #[test]
+    fn arc213_static_symbols_2d_fallback_works_when_parametric_absent() {
+        let doc = json!({
+            "schema_version": "0.3",
+            "units": "mm",
+            "family_definitions": [{
+                "key": "f/baked_basin",
+                "name": "Baked Basin",
+                "category": "OST_PlumbingFixtures",
+                "baked": {
+                    "Default": {
+                        "mesh": {
+                            "vertices": [
+                                [-250.0, -200.0, 0.0], [250.0, -200.0, 0.0], [250.0, 200.0, 0.0], [-250.0, 200.0, 0.0],
+                                [-250.0, -200.0, 150.0], [250.0, -200.0, 150.0], [250.0, 200.0, 150.0], [-250.0, 200.0, 150.0]
+                            ],
+                            "faces": [
+                                [0, 2, 1], [0, 3, 2], [4, 5, 6], [4, 6, 7],
+                                [0, 1, 5], [0, 5, 4], [1, 2, 6], [1, 6, 5],
+                                [2, 3, 7], [2, 7, 6], [3, 0, 4], [3, 4, 7]
+                            ]
+                        }
+                    }
+                },
+                "symbols_2d": [
+                    { "type": "line", "start": [-250.0, 0.0], "end": [250.0, 0.0], "subcategory": "Fixture" },
+                    { "type": "circle", "center": [0.0, 0.0], "radius": 180.0, "subcategory": "Basin" },
+                    { "type": "dot", "center": [0.0, -50.0], "radius": 20.0, "subcategory": "Drain" }
+                ]
+            }],
+            "elements": [
+                { "sync_key": "lvl/1", "kind": "level", "name": "L1", "elevation": 0.0 },
+                {
+                    "sync_key": "plumb/B1", "kind": "family_instance", "level": "L1",
+                    "family_ref": "f/baked_basin", "location": [2000.0, 1000.0, 0.0]
+                }
+            ]
+        });
+
+        let scene = crate::scene::ir_to_viewer_scene(&doc, None, None, &crate::scene::SceneOptions::default());
+        assert_eq!(scene["v03"]["symbols_2d_count"], 3);
+        let basin = scene["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["sync_key"] == "plumb/B1")
+            .unwrap();
+        let syms = basin["symbols_2d_world"].as_array().unwrap();
+        assert_eq!(syms.len(), 3);
+        assert_eq!(syms[0]["kind"], "line");
+        assert_eq!(syms[1]["kind"], "circle");
+        assert_eq!(syms[2]["kind"], "dot");
+        assert!((syms[2]["center_m"][0].as_f64().unwrap() - 2.0).abs() < 1e-4);
+        assert!((syms[2]["center_m"][1].as_f64().unwrap() - 0.95).abs() < 1e-4);
+    }
+
+    #[test]
+    fn arc213_visible_handles_cyrillic_and_multibyte_without_panicking() {
+        let doc = json!({
+            "schema_version": "0.3",
+            "units": "mm",
+            "family_definitions": [{
+                "key": "f/cyr_door",
+                "name": "Дверь",
+                "category": "OST_Doors",
+                "parameters": [
+                    { "name": "Ширина", "spec": "length", "default": { "value": 900.0, "unit": "mm" } },
+                    { "name": "Показать маркер", "spec": "yesno", "default": true }
+                ],
+                "parametric": {
+                    "forms": [{
+                        "id": "leaf", "kind": "box_extrusion",
+                        "x0": "-Ширина / 2", "x1": "Ширина / 2",
+                        "y0": "-20", "y1": "20",
+                        "z0": "0", "z1": "2100"
+                    }],
+                    "symbols_2d": [
+                        { "type": "dot", "x": "0", "y": "0", "radius": "20", "visible": "Показать маркер", "subcategory": "DirectTrue" },
+                        { "type": "dot", "x": "100", "y": "0", "radius": "20", "visible": "!Показать маркер", "subcategory": "NegBang" },
+                        { "type": "dot", "x": "200", "y": "0", "radius": "20", "visible": "not(Показать маркер)", "subcategory": "NegNot" },
+                        { "type": "circle", "cx": "0", "cy": "0", "radius": "Ширина / 2", "visible": "Ширина > 1200", "subcategory": "WideCmp" },
+                        { "type": "line", "x0": "-100", "y0": "0", "x1": "100", "y1": "0", "visible": "!Ширина > 1200", "subcategory": "NarrowCmp" }
+                    ]
+                }
+            }],
+            "elements": [
+                { "sync_key": "lvl/1", "kind": "level", "name": "L1", "elevation": 0.0 },
+                {
+                    "sync_key": "door/narrow", "kind": "family_instance", "level": "L1",
+                    "family_ref": "f/cyr_door", "location": [1000.0, 0.0, 0.0],
+                    "parameters": { "Ширина": 900.0, "Показать маркер": true }
+                },
+                {
+                    "sync_key": "door/wide", "kind": "family_instance", "level": "L1",
+                    "family_ref": "f/cyr_door", "location": [4000.0, 0.0, 0.0],
+                    "parameters": { "Ширина": 1500.0, "Показать маркер": false }
+                }
+            ]
+        });
+
+        let scene = crate::scene::ir_to_viewer_scene(&doc, None, None, &crate::scene::SceneOptions::default());
+        let els = scene["elements"].as_array().unwrap();
+
+        // Narrow (Ширина=900, Показать маркер=true): DirectTrue + NarrowCmp
+        let narrow = els.iter().find(|e| e["sync_key"] == "door/narrow").unwrap();
+        let narrow_subs: Vec<&str> = narrow["symbols_2d_world"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["subcategory"].as_str().unwrap())
+            .collect();
+        assert_eq!(narrow_subs, vec!["DirectTrue", "NarrowCmp"]);
+
+        // Wide (Ширина=1500, Показать маркер=false): NegBang + NegNot + WideCmp
+        let wide = els.iter().find(|e| e["sync_key"] == "door/wide").unwrap();
+        let wide_subs: Vec<&str> = wide["symbols_2d_world"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["subcategory"].as_str().unwrap())
+            .collect();
+        assert_eq!(wide_subs, vec!["NegBang", "NegNot", "WideCmp"]);
+
+        // Direct unit tests on short / multibyte / emoji UTF-8 strings never panic
+        let nums = HashMap::new();
+        let bools = HashMap::new();
+        for s in ["А", "Да", "Нет", "Ок", "Показать маркер", "not(А)", "!Да", "🔥"] {
+            let _ = eval_symbol_visible(Some(&json!(s)), &nums, &bools);
+        }
     }
 }
