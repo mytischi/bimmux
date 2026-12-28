@@ -2725,6 +2725,7 @@ pub fn default_category_for_kind(kind: &str) -> &'static str {
         "roof" => "OST_Roofs",
         "ceiling" => "OST_Ceilings",
         "toposolid" => "OST_Toposolid",
+        "property_line" => "OST_Site",
         "column" => "OST_StructuralColumns",
         "beam" => "OST_StructuralFraming",
         "stair" => "OST_Stairs",

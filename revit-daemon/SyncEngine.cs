@@ -36,6 +36,7 @@ namespace Bimmux.RevitDaemon
             ["level"] = 10,
             ["grid"] = 20,
             ["toposolid"] = 25,
+            ["property_line"] = 26,
             ["wall"] = 30,
             ["floor"] = 35,
             ["roof"] = 35,
@@ -127,6 +128,7 @@ namespace Bimmux.RevitDaemon
                 case "room": return candidate is Room;
                 case "area": return candidate is Area;
                 case "direct_shape": return candidate is DirectShape;
+                case "property_line": return BimBuilder.IsPropertyLine(candidate);
                 case "opening": return candidate is Opening;
                 case "stair": return candidate is Stairs || candidate is DirectShape;
                 case "ramp":
@@ -2231,6 +2233,11 @@ namespace Bimmux.RevitDaemon
                         ["category"] = ds.Category != null ? ((BuiltInCategory)ds.Category.Id.Value).ToString() : "OST_GenericModel"
                     };
                     var meshDict = ExtractElementMesh(ds, ctx, linkXf);
+                    if (BimBuilder.IsPropertyLine(ds) && TryBuildPulledPropertyLine(ds, meshDict, ctx, out var plotFields))
+                    {
+                        outElements.Add(Wrap(ds, "property_line", track, plotFields));
+                        continue;
+                    }
                     if (meshDict != null)
                         fields["mesh"] = meshDict;
                     outElements.Add(Wrap(ds, "direct_shape", track, fields));
@@ -3622,6 +3629,33 @@ namespace Bimmux.RevitDaemon
                 }
             }
             return (outer, openings);
+        }
+
+        private static bool TryBuildPulledPropertyLine(
+            DirectShape ds,
+            Dictionary<string, object> mesh,
+            CoordContext ctx,
+            out Dictionary<string, object> fields)
+        {
+            fields = null;
+            if (mesh == null)
+                return false;
+            var verts = ((List<object>)mesh["vertices"])
+                .Select(v => ((IList<object>)v).Select(Convert.ToDouble).ToArray()).ToList();
+            var faces = ((List<object>)mesh["faces"])
+                .Select(f => ((IList<object>)f).Select(Convert.ToInt32).ToArray()).ToList();
+            if (!BimBuilder.TryRebuildPropertyLine(verts, faces, ctx.FromFeet(0.5 / 304.8), out var ring, out double height))
+                return false;
+
+            double bottomFt = ds.get_BoundingBox(null)?.Min.Z ?? 0.0;
+            fields = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["name"] = ds.Name ?? string.Empty,
+                ["level"] = BimBuilder.PropertyLineLevel(ds, bottomFt)?.Name ?? string.Empty,
+                ["boundary"] = ring.Select(p => (object)p.Cast<object>().ToList()).ToList(),
+                ["height"] = Math.Round(height, 4)
+            };
+            return true;
         }
 
         private static Dictionary<string, object> ExtractElementMesh(Element el, CoordContext ctx, Transform linkXf = null)

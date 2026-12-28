@@ -735,6 +735,10 @@ fn compile_scene_element(
                     .mm;
                     dimensions.insert("thickness_mm".into(), json!((t * 10.0).round() / 10.0));
                 }
+                "property_line" => {
+                    let h = crate::property_line::property_line_height_mm(el, scale);
+                    dimensions.insert("height_mm".into(), json!((h * 10.0).round() / 10.0));
+                }
                 "column" => {
                     let (w, d) = resolve_column_dims_mm(el, scale, None);
                     dimensions.insert("width_mm".into(), json!((w * 10.0).round() / 10.0));

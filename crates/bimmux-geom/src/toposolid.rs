@@ -173,13 +173,13 @@ impl SnappedVertices {
     }
 }
 
-struct TriangulatedSurface {
-    verts_2d: Vec<[f64; 2]>,
-    verts_z: Vec<f64>,
-    tris: Vec<[usize; 3]>,
+pub(crate) struct TriangulatedSurface {
+    pub(crate) verts_2d: Vec<[f64; 2]>,
+    pub(crate) verts_z: Vec<f64>,
+    pub(crate) tris: Vec<[usize; 3]>,
 }
 
-fn triangulate_toposolid_surface(
+pub(crate) fn triangulate_toposolid_surface(
     outer_xy: &[[f64; 2]],
     holes_xy: &[Vec<[f64; 2]>],
     points_3d: &[[f64; 3]],
