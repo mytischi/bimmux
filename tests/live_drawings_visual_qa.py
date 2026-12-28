@@ -1,0 +1,343 @@
+#!/usr/bin/env python3
+"""Deterministic Live Drawings Visual & Geometric QA Runner (B1/B2/B7/B8 + I1-I7).
+
+Orchestrates:
+  1. `bimmux audit` (optional, when --bimmux-bin is provided) on --ir and/or --pulled-ir
+  2. `tests/visual/sheet_oracle.py` checks (PRECONDITION_RESOLUTION, I1-I7, B7)
+  3. Crisp ASCII summary table + structured JSON report (--out-report)
+
+Exits 0 if ALL checks pass, 1 if ANY check fails.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any, Sequence
+
+ROOT = Path(__file__).resolve().parent.parent
+VISUAL_DIR = ROOT / "tests" / "visual"
+if str(VISUAL_DIR) not in sys.path:
+    sys.path.insert(0, str(VISUAL_DIR))
+
+import sheet_oracle as oracle  # noqa: E402
+
+
+def _resolve_path(raw: str | Path, base_dir: Path) -> Path:
+    p = Path(raw)
+    if p.is_absolute() or p.exists():
+        return p
+    candidate = base_dir / p
+    return candidate if candidate.exists() else p
+
+
+def _parse_roi4(raw: str) -> tuple[float, float, float, float]:
+    parts = [float(x.strip()) for x in raw.split(",")]
+    if len(parts) != 4:
+        raise ValueError(f"Expected 4 comma-separated floats for ROI, got {raw!r}")
+    return (parts[0], parts[1], parts[2], parts[3])
+
+
+def run_bimmux_audit(bimmux_bin: Path, ir_path: Path, label: str) -> dict[str, Any]:
+    """Run `bimmux audit --report-only` on an IR JSON file and convert to a QA check entry."""
+    cmd = [str(bimmux_bin), "audit", "--report-only", str(ir_path)]
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    failures: list[str] = []
+    report_data: dict[str, Any] = {}
+    if proc.stdout.strip():
+        try:
+            report_data = json.loads(proc.stdout)
+        except json.JSONDecodeError as exc:
+            failures.append(f"AUDIT '{label}': invalid JSON from bimmux audit: {exc}")
+    else:
+        failures.append(
+            f"AUDIT '{label}': bimmux audit produced empty stdout (rc={proc.returncode}, stderr={proc.stderr.strip()[:200]})."
+        )
+
+    defects = report_data.get("defects") or []
+    fail_defects = [d for d in defects if d.get("status") == "fail"]
+    warn_defects = [d for d in defects if d.get("status") == "warn"]
+    drawing_defects = [d for d in defects if str(d.get("code", "")).startswith("DRAWING_")]
+
+    for d in fail_defects:
+        failures.append(
+            f"AUDIT '{label}' [{d.get('code')}]: {d.get('sync_key')} - {d.get('message')}"
+        )
+
+    if proc.returncode not in (0, 2) and not failures:
+        failures.append(
+            f"AUDIT '{label}': bimmux audit exited unexpectedly with code {proc.returncode}."
+        )
+
+    return {
+        "id": "B1_B2_B8_IR_AUDIT",
+        "label": label,
+        "ir_path": str(ir_path),
+        "passed": len(failures) == 0,
+        "fail_count": len(fail_defects),
+        "warn_count": len(warn_defects),
+        "drawing_defect_count": len(drawing_defects),
+        "by_code": (report_data.get("summary") or {}).get("by_code", {}),
+        "defects": drawing_defects,
+        "failures": failures,
+    }
+
+
+def _check_metric_summary(chk: dict[str, Any]) -> str:
+    cid = chk.get("id", "")
+    if cid == "PRECONDITION_RESOLUTION":
+        return f"{chk.get('px_per_mm_x', 0):.2f}x{chk.get('px_per_mm_y', 0):.2f} px/mm (min {chk.get('min_px_per_mm')})"
+    if cid == "I1_VIEWPORT_INK":
+        vps = chk.get("viewports") or []
+        bad = sum(1 for v in vps if not v.get("passed"))
+        return f"{len(vps) - bad}/{len(vps)} viewports ok"
+    if cid == "I2_TITLEBLOCK_INK":
+        return (
+            f"revit={chk.get('revit_ink_mm2', 0):.1f} mm2, "
+            f"bimcraft={chk.get('bimcraft_ink_mm2', 0):.1f} mm2, "
+            f"ratio={chk.get('ratio', 0):.3f}"
+        )
+    if cid == "I3_BORDER_CLIPPING":
+        return f"border_ink={chk.get('border_ink_px', 0)} px (margin {chk.get('margin_px', 2)} px)"
+    if cid == "I5_I6_ALIGNED_OVERLAP":
+        return (
+            f"recall={chk.get('best_recall', 0):.3f}, "
+            f"shift=({chk.get('best_shift_mm_x', 0):+.2f}, {chk.get('best_shift_mm_y', 0):+.2f}) mm "
+            f"({chk.get('shift_dist_mm', 0):.2f} mm)"
+        )
+    if cid == "I7_COLOR_ISOLATION":
+        return (
+            f"inside={chk.get('inside_changed_px', 0)} px, "
+            f"outside={chk.get('outside_changed_px', 0)} px"
+        )
+    if cid == "B7_BIMCRAFT_CLI_GATE":
+        return f"findings={len(chk.get('findings') or [])}"
+    if cid == "B1_B2_B8_IR_AUDIT":
+        return (
+            f"fail={chk.get('fail_count', 0)}, warn={chk.get('warn_count', 0)}, "
+            f"drawing_defects={chk.get('drawing_defect_count', 0)}"
+        )
+    return ""
+
+
+def format_summary_table(report: dict[str, Any]) -> str:
+    rows: list[tuple[str, str, str, str]] = []
+    for chk in report.get("checks") or []:
+        status = "PASS" if chk.get("passed") else "FAIL"
+        cid = str(chk.get("id", ""))
+        label = str(chk.get("label", "-"))
+        detail = _check_metric_summary(chk)
+        rows.append((status, cid, label, detail))
+
+    headers = ("STATUS", "CHECK", "TARGET", "METRICS")
+    widths = [
+        max(len(headers[i]), *(len(r[i]) for r in rows)) if rows else len(headers[i])
+        for i in range(4)
+    ]
+    sep = "+-" + "-+-".join("-" * w for w in widths) + "-+"
+    lines = [
+        sep,
+        "| " + " | ".join(headers[i].ljust(widths[i]) for i in range(4)) + " |",
+        sep,
+    ]
+    for r in rows:
+        lines.append("| " + " | ".join(r[i].ljust(widths[i]) for i in range(4)) + " |")
+    lines.append(sep)
+    overall = "PASS" if report.get("passed") else "FAIL"
+    lines.append(
+        f"OVERALL: {overall} ({report.get('checks_total', 0) - report.get('checks_failed', 0)}/"
+        f"{report.get('checks_total', 0)} checks passed, {len(report.get('failures') or [])} failure(s))"
+    )
+    if report.get("failures"):
+        lines.append("")
+        lines.append("Failures:")
+        for f in report["failures"]:
+            lines.append(f"  - {f}")
+    return "\n".join(lines)
+
+
+def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(
+        description="Deterministic live drawings visual & geometric QA harness (B1/B2/B7/B8 + I1-I7)."
+    )
+    p.add_argument("--ir", type=Path, help="Input IR v0.4 JSON file.")
+    p.add_argument("--pulled-ir", type=Path, help="Pulled IR v0.4 JSON file.")
+    p.add_argument("--revit-sheet", type=Path, help="Revit exported sheet PNG.")
+    p.add_argument("--bimcraft-sheet", type=Path, help="BIMCraft exported sheet PNG.")
+    p.add_argument(
+        "--views-json",
+        type=Path,
+        help="JSON manifest of standalone views (border_views, view_pairs, color_diffs, bimcraft_logs).",
+    )
+    p.add_argument("--bimmux-bin", type=Path, help="Optional path to bimmux CLI binary for `bimmux audit`.")
+    p.add_argument("--sheet-key", help="Optional sheet sync_key or number (defaults to first sheet).")
+    p.add_argument(
+        "--bimcraft-log",
+        action="append",
+        default=[],
+        help="Path to bimcraft-cli log file for B7 check (repeatable).",
+    )
+    p.add_argument(
+        "--allowlist",
+        action="append",
+        default=[],
+        help="Allowlisted warning substring for B7 check (repeatable).",
+    )
+    p.add_argument("--out-report", type=Path, help="Optional path to write full JSON QA report.")
+    p.add_argument("--min-px-per-mm", type=float, default=oracle.DEFAULT_MIN_PX_PER_MM)
+    p.add_argument("--min-ink-mm2", type=float, default=oracle.DEFAULT_MIN_INK_MM2)
+    p.add_argument("--min-recall", type=float, default=oracle.DEFAULT_MIN_RECALL)
+    p.add_argument("--max-shift-mm", type=float, default=oracle.DEFAULT_MAX_SHIFT_MM)
+    p.add_argument("--max-registration-shift-mm", type=float, default=None)
+    p.add_argument(
+        "--titleblock-roi-mm",
+        help="Optional titleblock ROI override as 'x0,y0,x1,y1' in bottom-up paper mm.",
+    )
+    return p.parse_args(argv)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = _parse_args(argv)
+    checks: list[dict[str, Any]] = []
+
+    # 1. Optional Rust `bimmux audit` on --ir and/or --pulled-ir
+    if args.bimmux_bin:
+        if args.ir:
+            checks.append(run_bimmux_audit(args.bimmux_bin, args.ir, label=f"ir:{args.ir.name}"))
+        if args.pulled_ir:
+            checks.append(
+                run_bimmux_audit(
+                    args.bimmux_bin, args.pulled_ir, label=f"pulled_ir:{args.pulled_ir.name}"
+                )
+            )
+
+    # 2. Sheet comparison checks (PRECONDITION_RESOLUTION, I1, I2, I5/I6 per viewport)
+    ir_for_sheet = args.pulled_ir or args.ir
+    if args.revit_sheet and args.bimcraft_sheet:
+        if not ir_for_sheet:
+            print("ERROR: --ir or --pulled-ir is required when comparing sheets.", file=sys.stderr)
+            return 2
+        ir_doc = json.loads(ir_for_sheet.read_text(encoding="utf-8"))
+        extracted = oracle.extract_sheet_viewports_from_ir(ir_doc, sheet_key=args.sheet_key)
+        tb_roi = _parse_roi4(args.titleblock_roi_mm) if args.titleblock_roi_mm else None
+        sheet_rep = oracle.evaluate_sheet_pair(
+            sheet_size_mm=extracted["sheet_size_mm"],
+            viewports=extracted["viewports"],
+            revit_sheet_png=args.revit_sheet,
+            bimcraft_sheet_png=args.bimcraft_sheet,
+            titleblock_roi_mm=tb_roi,
+            min_px_per_mm=args.min_px_per_mm,
+            min_ink_mm2=args.min_ink_mm2,
+            min_recall=args.min_recall,
+            max_shift_mm=args.max_shift_mm,
+            max_registration_shift_mm=args.max_registration_shift_mm,
+        )
+        checks.extend(sheet_rep["checks"])
+
+    # 3. Standalone views, cross-engine view pairs, color diffs, and logs from --views-json
+    if args.views_json:
+        manifest_dir = args.views_json.resolve().parent
+        raw_manifest = json.loads(args.views_json.read_text(encoding="utf-8"))
+        if isinstance(raw_manifest, list):
+            manifest: dict[str, Any] = {"border_views": raw_manifest}
+        elif isinstance(raw_manifest, dict):
+            manifest = raw_manifest
+        else:
+            print("ERROR: --views-json must be a JSON object or array.", file=sys.stderr)
+            return 2
+
+        for entry in manifest.get("border_views") or []:
+            v_path = _resolve_path(entry["path"], manifest_dir)
+            checks.append(
+                oracle.check_border_clipping(
+                    v_path,
+                    margin_px=int(entry.get("margin_px", oracle.DEFAULT_BORDER_MARGIN_PX)),
+                    max_border_ink_px=int(entry.get("max_border_ink_px", 0)),
+                    label=str(entry.get("label", v_path.name)),
+                )
+            )
+
+        for entry in manifest.get("view_pairs") or []:
+            r_path = _resolve_path(entry["revit_png"], manifest_dir)
+            b_path = _resolve_path(entry["bimcraft_png"], manifest_dir)
+            phys = entry["physical_size_mm"]
+            checks.append(
+                oracle.check_aligned_overlap(
+                    revit_png=r_path,
+                    bimcraft_png=b_path,
+                    physical_size_mm=(float(phys[0]), float(phys[1])),
+                    min_recall=float(entry.get("min_recall", args.min_recall)),
+                    max_shift_mm=float(entry.get("max_shift_mm", args.max_shift_mm)),
+                    max_registration_shift_mm=entry.get(
+                        "max_registration_shift_mm", args.max_registration_shift_mm
+                    ),
+                    label=str(entry.get("label", r_path.name)),
+                )
+            )
+
+        for entry in manifest.get("color_diffs") or []:
+            before_p = _resolve_path(entry["before_png"], manifest_dir)
+            after_p = _resolve_path(entry["after_png"], manifest_dir)
+            roi = entry["expected_roi"]
+            checks.append(
+                oracle.check_color_change_isolation(
+                    before_png=before_p,
+                    after_png=after_p,
+                    expected_roi=(float(roi[0]), float(roi[1]), float(roi[2]), float(roi[3])),
+                    normalized=bool(entry.get("normalized", True)),
+                    min_changed_px=int(entry.get("min_changed_px", 10)),
+                    max_outside_changed_px=int(entry.get("max_outside_changed_px", 0)),
+                    label=str(entry.get("label", before_p.name)),
+                )
+            )
+
+        for entry in manifest.get("bimcraft_logs") or []:
+            log_p = _resolve_path(entry["path"], manifest_dir)
+            allow = list(args.allowlist) + list(entry.get("allowlist") or [])
+            checks.append(
+                oracle.check_bimcraft_cli_output(
+                    log_p.read_text(encoding="utf-8", errors="replace"),
+                    allowlist=allow,
+                    label=str(entry.get("label", log_p.name)),
+                )
+            )
+
+    # 4. Direct --bimcraft-log flags
+    for raw_log in args.bimcraft_log:
+        log_p = Path(raw_log)
+        checks.append(
+            oracle.check_bimcraft_cli_output(
+                log_p.read_text(encoding="utf-8", errors="replace"),
+                allowlist=args.allowlist,
+                label=log_p.name,
+            )
+        )
+
+    failures: list[str] = []
+    for chk in checks:
+        failures.extend(chk.get("failures") or [])
+
+    report: dict[str, Any] = {
+        "passed": len(failures) == 0,
+        "checks_total": len(checks),
+        "checks_failed": sum(1 for c in checks if not c.get("passed", False)),
+        "checks": checks,
+        "failures": failures,
+    }
+
+    if args.out_report:
+        args.out_report.parent.mkdir(parents=True, exist_ok=True)
+        args.out_report.write_text(
+            json.dumps(report, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+
+    print(format_summary_table(report))
+    return 0 if report["passed"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
