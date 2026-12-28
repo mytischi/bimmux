@@ -294,6 +294,8 @@ pub struct AppState {
     pub watchers: Mutex<HashMap<String, notify::RecommendedWatcher>>,
     /// Always-on lightweight `.bimmux/dashboard.yaml` & `project.yaml` watchers keyed by `project_id`.
     pub config_watchers: Mutex<HashMap<String, notify::RecommendedWatcher>>,
+    /// Per-project serialization locks for `refresh_project*` so concurrent refreshes cannot interleave.
+    pub refresh_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     pub lan_handle: Mutex<LanHandle>,
     pub ws_tx: broadcast::Sender<WsEvent>,
     pub local_port: RwLock<u16>,
@@ -317,6 +319,7 @@ impl AppState {
             activity: Mutex::new(VecDeque::with_capacity(120)),
             watchers: Mutex::new(HashMap::new()),
             config_watchers: Mutex::new(HashMap::new()),
+            refresh_locks: Mutex::new(HashMap::new()),
             lan_handle: Mutex::new(LanHandle {
                 info: LanShareInfo {
                     active: false,
@@ -359,6 +362,14 @@ impl AppState {
             project_id: project_id.map(String::from),
             payload,
         });
+    }
+
+    pub async fn project_refresh_lock(&self, project_id: &str) -> Arc<Mutex<()>> {
+        let mut locks = self.refresh_locks.lock().await;
+        locks
+            .entry(project_id.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
     }
 
     /// Apply a requested tab order. Unknown and duplicate ids are ignored; open projects missing
