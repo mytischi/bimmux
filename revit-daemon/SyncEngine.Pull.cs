@@ -56,6 +56,18 @@ namespace Bimmux.RevitDaemon
                     {
                         cats.Add("Railings");
                     }
+                    else if (string.Equals(s, "OST_RoomSeparationLines", StringComparison.OrdinalIgnoreCase) ||
+                             string.Equals(s, "RoomSeparators", StringComparison.OrdinalIgnoreCase) ||
+                             string.Equals(s, "RoomSeparator", StringComparison.OrdinalIgnoreCase))
+                    {
+                        cats.Add("RoomSeparators");
+                    }
+                    else if (string.Equals(s, "Rooms", StringComparison.OrdinalIgnoreCase) ||
+                             string.Equals(s, "OST_Rooms", StringComparison.OrdinalIgnoreCase))
+                    {
+                        cats.Add("Rooms");
+                        cats.Add("RoomSeparators");
+                    }
                     else if (string.Equals(s, "OST_MechanicalEquipment", StringComparison.OrdinalIgnoreCase) ||
                              string.Equals(s, "OST_ElectricalEquipment", StringComparison.OrdinalIgnoreCase) ||
                              string.Equals(s, "OST_PlumbingFixtures", StringComparison.OrdinalIgnoreCase) ||
@@ -79,7 +91,7 @@ namespace Bimmux.RevitDaemon
                 {
                     "Levels", "Grids", "Walls", "Floors", "Roofs", "Ceilings", "Toposolids",
                     "Columns", "Beams", "Stairs", "Ramps", "Railings",
-                    "Openings", "DirectShapes", "FamilyInstances", "Rooms", "Areas",
+                    "Openings", "DirectShapes", "FamilyInstances", "RoomSeparators", "Rooms", "Areas",
                     "Pipes", "Ducts", "CableTrays", "Conduits"
                 });
             }
@@ -1393,6 +1405,48 @@ namespace Bimmux.RevitDaemon
                     {
                         RecordPullElementSkippedWarning(outDiagnostics, fi, "family_instance", ex);
                     }
+                }
+            }
+
+            if (Want("RoomSeparators"))
+            {
+                var levelsByElev = new FilteredElementCollector(targetDoc)
+                    .OfClass(typeof(Level))
+                    .Cast<Level>()
+                    .Select(l => (l.Name ?? string.Empty, l.ProjectElevation))
+                    .ToList();
+
+                foreach (Element sepEl in new FilteredElementCollector(targetDoc)
+                    .OfCategory(BuiltInCategory.OST_RoomSeparationLines)
+                    .WhereElementIsNotElementType())
+                {
+                    if (!(sepEl is CurveElement ce)) continue;
+                    var curve = ce.GeometryCurve;
+                    if (curve == null) continue;
+                    var track = ElementTracker.TryRead(ce);
+                    if (trackedOnly && track == null) continue;
+
+                    var lvl = (ce.LevelId != null && ce.LevelId != ElementId.InvalidElementId)
+                        ? targetDoc.GetElement(ce.LevelId) as Level
+                        : null;
+                    string levelName = lvl?.Name;
+                    if (string.IsNullOrEmpty(levelName))
+                    {
+                        double zFt = ce.SketchPlane != null
+                            ? ce.SketchPlane.GetPlane().Origin.Z
+                            : curve.GetEndPoint(0).Z;
+                        levelName = BimBuilder.ResolveNearestLevelNameByElevationFt(levelsByElev, zFt);
+                    }
+
+                    var irCurve = GeometryConverter.FromRevitCurve(curve, ctx, linkXf);
+                    if (irCurve == null) continue;
+
+                    var fields = new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["level"] = levelName ?? string.Empty,
+                        ["curve"] = irCurve
+                    };
+                    outElements.Add(Wrap(ce, "room_separator", track, fields));
                 }
             }
 

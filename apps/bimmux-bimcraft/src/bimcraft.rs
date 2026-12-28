@@ -3155,76 +3155,8 @@ fn extract_parametric_family_spec(
         return None;
     }
 
-    // Preserve parametric 2D symbolic curves (exact formulas for flexing Door swings!)
-    let mut param_syms: Vec<Value> = Vec::new();
-    if let Some(syms) = fam_val.get("symbols").and_then(Value::as_array) {
-        for sym in syms {
-            let subcat = sym
-                .get("subcategory")
-                .or_else(|| sym.get("style"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            if let Some(line_arr) = sym.get("line").and_then(Value::as_array) {
-                if line_arr.len() >= 2 {
-                    for win in line_arr.windows(2) {
-                        if let (Some(a), Some(b)) = (win[0].as_array(), win[1].as_array()) {
-                            if a.len() >= 2 && b.len() >= 2 {
-                                if let (Some(x0), Some(y0), Some(x1), Some(y1)) = (
-                                    value_to_expr_string(&a[0]),
-                                    value_to_expr_string(&a[1]),
-                                    value_to_expr_string(&b[0]),
-                                    value_to_expr_string(&b[1]),
-                                ) {
-                                    if x0 == x1 && y0 == y1 {
-                                        continue;
-                                    }
-                                    let mut so = Map::new();
-                                    so.insert("type".to_string(), json!("line"));
-                                    so.insert("x0".to_string(), json!(x0));
-                                    so.insert("y0".to_string(), json!(y0));
-                                    so.insert("x1".to_string(), json!(x1));
-                                    so.insert("y1".to_string(), json!(y1));
-                                    if let Some(sc) = subcat {
-                                        so.insert("subcategory".to_string(), json!(sc));
-                                    }
-                                    param_syms.push(Value::Object(so));
-                                }
-                            }
-                        }
-                    }
-                }
-            } else if let Some(arc_obj) = sym.get("arc").and_then(Value::as_object) {
-                if let Some(c_arr) = arc_obj.get("centre").and_then(Value::as_array) {
-                    if c_arr.len() >= 2 {
-                        if let (Some(cx), Some(cy), Some(rad)) = (
-                            value_to_expr_string(&c_arr[0]),
-                            value_to_expr_string(&c_arr[1]),
-                            arc_obj.get("radius").and_then(value_to_expr_string),
-                        ) {
-                            let mut so = Map::new();
-                            so.insert("type".to_string(), json!("arc"));
-                            so.insert("cx".to_string(), json!(cx));
-                            so.insert("cy".to_string(), json!(cy));
-                            so.insert("radius".to_string(), json!(rad));
-                            so.insert(
-                                "start_deg".to_string(),
-                                json!(arc_obj.get("from").and_then(Value::as_f64).unwrap_or(0.0)),
-                            );
-                            so.insert(
-                                "end_deg".to_string(),
-                                json!(arc_obj.get("to").and_then(Value::as_f64).unwrap_or(90.0)),
-                            );
-                            if let Some(sc) = subcat {
-                                so.insert("subcategory".to_string(), json!(sc));
-                            }
-                            param_syms.push(Value::Object(so));
-                        }
-                    }
-                }
-            }
-        }
-    }
+    // Preserve parametric 2D symbolic curves (exact formulas for flexing Door swings, arcs, dots, circles)
+    let param_syms = crate::symbols_2d::extract_parametric_symbols_2d(fam_val);
 
     let mut spec = Map::new();
     spec.insert("forms".to_string(), Value::Array(forms_out));
@@ -6050,9 +5982,29 @@ pub fn convert_bimc_project(
                 skipped_nested_elements += 1;
                 skipped_non_model += 1;
             }
+            "roomseparator" => {
+                let lvl_guid = el.get("level").and_then(Value::as_str).unwrap_or("");
+                let (lvl_name, lvl_elev) = levels_by_guid
+                    .get(lvl_guid)
+                    .map(|l| (l.name.clone(), l.elevation))
+                    .unwrap_or_else(|| (default_level_name.clone(), default_level_elev));
+                if let Some(rs_el) = crate::room_separators::read_bimc_room_separator(
+                    id_str,
+                    guid,
+                    &slug,
+                    el,
+                    rt_sync_key,
+                    rt_unique_id.as_deref(),
+                    &lvl_name,
+                    lvl_elev,
+                    origin_shift,
+                ) {
+                    elements_out.push(rs_el);
+                }
+            }
             "dimension" | "tag" | "elevation" | "section" | "sheet" | "annotation"
             | "viewport" | "text" | "spot" | "schedule" | "view3d" | "view" | "plan"
-            | "ceilingplan" | "roomseparator" | "detailline" | "detail_line"
+            | "ceilingplan" | "detailline" | "detail_line"
             | "filledregion" | "maskingregion" | "callout" | "legend" | "drafting"
             | "scopebox" | "referenceplane" | "refplane" | "group" | "picture"
             // Tags of BIMCraft's `Element` enum; those above without a match there come from older files.
@@ -7295,103 +7247,13 @@ fn emit_family_definition_recursive(
     }
 
     // 7. Extract 2D GOST Symbolic Curves (`symbols[]`) evaluated at default dimensions
-    let mut symbols_2d_out: Vec<Value> = Vec::new();
-    if let Some(syms) = fam_val.get("symbols").and_then(Value::as_array) {
-        for (sym_idx, sym) in syms.iter().enumerate() {
-            let subcat = sym
-                .get("subcategory")
-                .or_else(|| sym.get("style"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            if let Some(line_arr) = sym.get("line").and_then(Value::as_array) {
-                if line_arr.len() >= 2 {
-                    for win in line_arr.windows(2) {
-                        if let (Some(a), Some(b)) = (win[0].as_array(), win[1].as_array()) {
-                            if a.len() >= 2 && b.len() >= 2 {
-                                if let (Some(x0), Some(y0), Some(x1), Some(y1)) = (
-                                    eval_simple_expr(&a[0], &default_vars),
-                                    eval_simple_expr(&a[1], &default_vars),
-                                    eval_simple_expr(&b[0], &default_vars),
-                                    eval_simple_expr(&b[1], &default_vars),
-                                ) {
-                                    if (x1 - x0).hypot(y1 - y0) < 1e-4 {
-                                        continue;
-                                    }
-                                    let mut so = Map::new();
-                                    so.insert("type".to_string(), json!("line"));
-                                    so.insert("start".to_string(), json!([x0, y0]));
-                                    so.insert("end".to_string(), json!([x1, y1]));
-                                    if let Some(sc) = subcat {
-                                        so.insert("subcategory".to_string(), json!(sc));
-                                    }
-                                    symbols_2d_out.push(Value::Object(so));
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    diagnostics_out.push(json!({
-                        "filter": "bimmux-bimcraft",
-                        "level": "warn",
-                        "code": "BIMCRAFT_UNSUPPORTED_PLAN_SYMBOL",
-                        "message": format!(
-                            "Family '{}' plan symbol #{} has a 'line' with fewer than 2 points; skipped.",
-                            fam_name, sym_idx
-                        ),
-                        "metrics": { "family": fam_name, "symbol_index": sym_idx, "symbol_kind": "line" }
-                    }));
-                }
-            } else if let Some(arc_obj) = sym.get("arc").and_then(Value::as_object) {
-                if let Some(c_arr) = arc_obj.get("centre").and_then(Value::as_array) {
-                    if c_arr.len() >= 2 {
-                        if let (Some(cx), Some(cy), Some(r)) = (
-                            eval_simple_expr(&c_arr[0], &default_vars),
-                            eval_simple_expr(&c_arr[1], &default_vars),
-                            arc_obj
-                                .get("radius")
-                                .and_then(|rv| eval_simple_expr(rv, &default_vars)),
-                        ) {
-                            if r > 1.0 {
-                                let a0 = arc_obj.get("from").and_then(Value::as_f64).unwrap_or(0.0);
-                                let a1 = arc_obj.get("to").and_then(Value::as_f64).unwrap_or(90.0);
-                                let mut so = Map::new();
-                                so.insert("type".to_string(), json!("arc"));
-                                so.insert("center".to_string(), json!([cx, cy]));
-                                so.insert("radius".to_string(), json!(r));
-                                so.insert("start_deg".to_string(), json!(a0));
-                                so.insert("end_deg".to_string(), json!(a1));
-                                if let Some(sc) = subcat {
-                                    so.insert("subcategory".to_string(), json!(sc));
-                                }
-                                symbols_2d_out.push(Value::Object(so));
-                            }
-                        }
-                    }
-                }
-            } else {
-                let sym_kind = if sym.get("text").is_some() {
-                    "text"
-                } else if sym.get("dot").is_some() {
-                    "dot"
-                } else if sym.get("fill").is_some() {
-                    "fill"
-                } else {
-                    "unknown"
-                };
-                diagnostics_out.push(json!({
-                    "filter": "bimmux-bimcraft",
-                    "level": "warn",
-                    "code": "BIMCRAFT_UNSUPPORTED_PLAN_SYMBOL",
-                    "message": format!(
-                        "Family '{}' plan symbol #{} of kind '{}' is not supported in IR symbols_2d and was skipped.",
-                        fam_name, sym_idx, sym_kind
-                    ),
-                    "metrics": { "family": fam_name, "symbol_index": sym_idx, "symbol_kind": sym_kind }
-                }));
-            }
-        }
-    }
+    let symbols_2d_out = crate::symbols_2d::extract_static_symbols_2d(
+        fam_name,
+        fam_val,
+        &default_vars,
+        eval_simple_expr,
+        diagnostics_out,
+    );
 
     let resolve_val = json!({ "policy": ["library", "parametric", "baked"] });
 
@@ -10089,6 +9951,12 @@ fn ensure_bimc_family_and_type(
         if !built.forms.is_empty() {
             fam_obj.insert("forms".to_string(), Value::Array(built.forms));
         }
+        if let Some(fd) = fdef {
+            let syms_out = crate::symbols_2d::reconstruct_bimc_symbols_from_ir_def(fd, cat_s);
+            if !syms_out.is_empty() {
+                fam_obj.insert("symbols".to_string(), Value::Array(syms_out));
+            }
+        }
         if work_plane_based
             || fdef
                 .and_then(|fd| fd.get("work_plane_based"))
@@ -10135,6 +10003,18 @@ fn ensure_bimc_family_and_type(
                 }
             }
             types_map.insert(type_name.to_string(), Value::Object(tv));
+        }
+        let has_existing_symbols = fam_obj
+            .get("symbols")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty());
+        if !has_existing_symbols {
+            if let Some(fd) = fdef {
+                let syms_out = crate::symbols_2d::reconstruct_bimc_symbols_from_ir_def(fd, cat_s);
+                if !syms_out.is_empty() {
+                    fam_obj.insert("symbols".to_string(), Value::Array(syms_out));
+                }
+            }
         }
     }
 
@@ -12229,6 +12109,25 @@ pub fn convert_ir_to_bimc_project_with_diagnostics(
                     updated_count += 1;
                 }
             }
+            "room_separator" => {
+                let (lvl_guid, _) =
+                    resolve_level(&level_guid_by_name, el.get("level").and_then(Value::as_str));
+                if let Some(res) = crate::room_separators::write_ir_room_separator_to_bimc(
+                    el,
+                    sk,
+                    &lvl_guid,
+                    unit_scale,
+                    &mut project,
+                    &mut next_id,
+                    &existing_id_by_sync_key,
+                    &existing_id_by_guid,
+                    resolve_or_alloc_bimc_slot,
+                ) {
+                    written_elem_id_by_ir_idx.insert(ir_idx, res.primary_id);
+                    written_count += res.written;
+                    updated_count += res.updated;
+                }
+            }
             "room" => {
                 let Some(loc) = read_point3_mm(el.get("location"), unit_scale) else {
                     continue;
@@ -12904,7 +12803,7 @@ fn resolve_or_alloc_bimc_slot(
     cat: &str,
 ) -> (String, String, bool) {
     let existing = find_base_record_id(sync_key, ir_el, by_sk, by_guid).or_else(|| {
-        (cat == "propertyline" && !sync_key.is_empty())
+        (matches!(cat, "propertyline" | "roomseparator") && !sync_key.is_empty())
             .then(|| by_guid.get(&deterministic_guid(cat, sync_key)))
             .flatten()
             .filter(|id| by_guid.is_id_free(id, sync_key))

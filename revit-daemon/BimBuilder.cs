@@ -901,6 +901,7 @@ namespace Bimmux.RevitDaemon
                 case "direct_shape": res = UpsertDirectShape(b, el, existing); break;
                 case "toposolid": res = UpsertToposolid(b, el, existing); break;
                 case "property_line": res = UpsertPropertyLine(b, el, existing); break;
+                case "room_separator": res = UpsertRoomSeparator(b, el, existing); break;
                 case "room": res = UpsertRoom(b, el, existing); break;
                 case "area": res = UpsertArea(b, el, existing); break;
                 case "pipe": res = UpsertPipe(b, el, existing); break;
