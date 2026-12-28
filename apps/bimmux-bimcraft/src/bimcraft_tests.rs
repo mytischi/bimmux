@@ -6149,3 +6149,168 @@ fn pr50_review_base_type_change_and_zero_inch_imperial_type_names() {
     // Top-level zero dimension must still be rejected
     assert_eq!(parse_opening_dims_from_type_name("0 x 2100"), None);
 }
+
+#[test]
+fn localized_revit_doors_and_windows_write_as_native_openings_without_base() {
+    // Regression test for localized Russian (and other non-English) Revit round-trip without --base:
+    // 1. `revit.category` ("Двери"/"Окна"/"Türen") must NOT shadow top-level BuiltInCategory
+    //    (`OST_Doors`/`OST_Windows`).
+    // 2. Localized-only capitalized Cyrillic `revit.category` ("Двери"/"Окна") must match via
+    //    Unicode `.to_lowercase()`, writing native BIMCraft "door"/"window" (NOT "component"),
+    //    while preserving opening dimensions and `flip_hand`.
+    let ir = json!({
+        "schema_version": "0.4",
+        "units": "mm",
+        "source": { "id": "revit:ru-localized-openings" },
+        "elements": [
+            { "sync_key": "lvl/1", "kind": "level", "name": "Уровень 1", "elevation": 0.0 },
+            {
+                "sync_key": "wall/south",
+                "kind": "wall",
+                "level": "Уровень 1",
+                "type_name": "Стена 200",
+                "height": 3000.0,
+                "curve": { "type": "line", "start": [0.0, 0.0, 0.0], "end": [12000.0, 0.0, 0.0] }
+            },
+            {
+                // Both language-invariant BuiltInCategory and localized Russian revit.category
+                "sync_key": "door/ru-both",
+                "kind": "family_instance",
+                "category": "OST_Doors",
+                "revit": { "category": "Двери", "unique_id": "ru-door-1" },
+                "family_name": "Дверь однопольная",
+                "type_name": "0900 x 2100 мм",
+                "host_sync_key": "wall/south",
+                "level": "Уровень 1",
+                "location": [2000.0, 0.0, 0.0],
+                "facing": [0.0, 1.0, 0.0],
+                "hand": [1.0, 0.0, 0.0],
+                "parameters": { "Ширина": 910.0, "Высота": 2110.0 }
+            },
+            {
+                // Both language-invariant BuiltInCategory and localized Russian revit.category
+                "sync_key": "win/ru-both",
+                "kind": "family_instance",
+                "category": "OST_Windows",
+                "revit": { "category": "Окна", "unique_id": "ru-win-1" },
+                "family_name": "Окно глухое",
+                "type_name": "1200 x 1500 мм",
+                "host_sync_key": "wall/south",
+                "level": "Уровень 1",
+                "location": [4500.0, 0.0, 880.0],
+                "sill_height": 880.0,
+                "facing": [0.0, 1.0, 0.0],
+                "hand": [-1.0, 0.0, 0.0],
+                "parameters": { "Ширина": 1220.0, "Высота": 1520.0, "Высота нижнего бруса": 880.0 }
+            },
+            {
+                // Localized-only capitalized Cyrillic revit.category (no top-level category)
+                "sync_key": "door/ru-only",
+                "kind": "family_instance",
+                "revit": { "category": "Двери", "unique_id": "ru-door-2" },
+                "family_name": "Дверь входная",
+                "type_name": "1000 x 2200 мм",
+                "host_sync_key": "wall/south",
+                "level": "Уровень 1",
+                "location": [7000.0, 0.0, 0.0],
+                "facing": [0.0, 1.0, 0.0],
+                "hand": [-1.0, 0.0, 0.0]
+            },
+            {
+                // Localized-only capitalized Cyrillic revit.category (no top-level category)
+                "sync_key": "win/ru-only",
+                "kind": "family_instance",
+                "revit": { "category": "Окна", "unique_id": "ru-win-2" },
+                "family_name": "Окно поворотное",
+                "type_name": "1400 x 1600 мм",
+                "host_sync_key": "wall/south",
+                "level": "Уровень 1",
+                "location": [9000.0, 0.0, 850.0],
+                "sill_height": 850.0,
+                "facing": [0.0, 1.0, 0.0],
+                "hand": [1.0, 0.0, 0.0]
+            },
+            {
+                // Non-English/non-Russian locale with language-invariant OST_Doors
+                "sync_key": "door/de-both",
+                "kind": "family_instance",
+                "category": "OST_Doors",
+                "revit": { "category": "Türen", "unique_id": "de-door-1" },
+                "family_name": "Einzeltür",
+                "type_name": "0850 x 2050 mm",
+                "host_sync_key": "wall/south",
+                "level": "Уровень 1",
+                "location": [10800.0, 0.0, 0.0],
+                "facing": [0.0, 1.0, 0.0],
+                "hand": [1.0, 0.0, 0.0]
+            }
+        ]
+    });
+
+    let res = convert_ir_to_bimc_project_with_diagnostics(&ir, None, None).unwrap();
+    let elems = res.project["elements"].as_object().unwrap();
+
+    // None of the five hosted openings may fall back to "component"
+    assert!(
+        !elems.values().any(|el| el["category"] == "component"),
+        "localized doors/windows must not be written as components: {elems:#?}"
+    );
+
+    let find_at_offset = |want_offset: f64| -> &Value {
+        elems
+            .values()
+            .find(|el| {
+                el.get("offset")
+                    .and_then(Value::as_f64)
+                    .is_some_and(|off| (off - want_offset).abs() < 1.0)
+            })
+            .unwrap_or_else(|| panic!("missing opening at offset {want_offset}"))
+    };
+
+    let d_ru_both = find_at_offset(2000.0);
+    assert_eq!(d_ru_both["category"], "door");
+    assert_eq!(d_ru_both["flip_hand"], true);
+
+    let w_ru_both = find_at_offset(4500.0);
+    assert_eq!(w_ru_both["category"], "window");
+    assert_eq!(w_ru_both["flip_hand"], false);
+    assert!((w_ru_both["sill"].as_f64().unwrap() - 880.0).abs() < 1e-6);
+
+    let d_ru_only = find_at_offset(7000.0);
+    assert_eq!(d_ru_only["category"], "door");
+    assert_eq!(d_ru_only["flip_hand"], false);
+
+    let w_ru_only = find_at_offset(9000.0);
+    assert_eq!(w_ru_only["category"], "window");
+    assert_eq!(w_ru_only["flip_hand"], true);
+    assert!((w_ru_only["sill"].as_f64().unwrap() - 850.0).abs() < 1e-6);
+
+    let d_de_both = find_at_offset(10800.0);
+    assert_eq!(d_de_both["category"], "door");
+    assert_eq!(d_de_both["flip_hand"], true);
+
+    // Dimensions are preserved in BIMCraft opening types
+    let door_types = res.project["types"]["door"].as_object().unwrap();
+    let win_types = res.project["types"]["window"].as_object().unwrap();
+
+    assert!((door_types["0900 x 2100 мм"]["width"].as_f64().unwrap() - 910.0).abs() < 1e-6);
+    assert!((door_types["0900 x 2100 мм"]["height"].as_f64().unwrap() - 2110.0).abs() < 1e-6);
+    assert!((door_types["1000 x 2200 мм"]["width"].as_f64().unwrap() - 1000.0).abs() < 1e-6);
+    assert!((door_types["1000 x 2200 мм"]["height"].as_f64().unwrap() - 2200.0).abs() < 1e-6);
+    assert!((door_types["0850 x 2050 mm"]["width"].as_f64().unwrap() - 850.0).abs() < 1e-6);
+    assert!((door_types["0850 x 2050 mm"]["height"].as_f64().unwrap() - 2050.0).abs() < 1e-6);
+
+    assert!((win_types["1200 x 1500 мм"]["width"].as_f64().unwrap() - 1220.0).abs() < 1e-6);
+    assert!((win_types["1200 x 1500 мм"]["height"].as_f64().unwrap() - 1520.0).abs() < 1e-6);
+    assert!((win_types["1200 x 1500 мм"]["sill"].as_f64().unwrap() - 880.0).abs() < 1e-6);
+    assert!((win_types["1400 x 1600 мм"]["width"].as_f64().unwrap() - 1400.0).abs() < 1e-6);
+    assert!((win_types["1400 x 1600 мм"]["height"].as_f64().unwrap() - 1600.0).abs() < 1e-6);
+
+    assert!(
+        !res.diagnostics
+            .iter()
+            .any(|d| d["code"] == "BIMCRAFT_OPENING_DIMS_FALLBACK"),
+        "unexpected opening dims fallback warning: {:?}",
+        res.diagnostics
+    );
+}

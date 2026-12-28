@@ -9506,6 +9506,16 @@ fn expr_json_from_ir(v: &Value) -> Option<Value> {
 const BIMC_MAX_TRIANGLES_PER_FORM: usize = 100_000;
 const BIMC_MAX_SKETCH_LINES: usize = 1000;
 
+fn category_str_is_door(cat: &str) -> bool {
+    let low = cat.to_lowercase();
+    low.contains("door") || low.contains("двер")
+}
+
+fn category_str_is_window(cat: &str) -> bool {
+    let low = cat.to_lowercase();
+    low.contains("window") || low.contains("окн")
+}
+
 fn map_revit_category_to_bimcraft(revit_cat: &str) -> &'static str {
     match revit_cat.trim() {
         "OST_Doors" => "door",
@@ -12064,10 +12074,10 @@ pub fn convert_ir_to_bimc_project_with_options(
                     .or_else(|| el.get("type_ref"))
                     .and_then(Value::as_str)
                     .unwrap_or("Default");
+                let top_cat_str = el.get("category").and_then(Value::as_str).unwrap_or("");
                 let revit_cat_str = el
                     .get("revit")
                     .and_then(|r| r.get("category"))
-                    .or_else(|| el.get("category"))
                     .and_then(Value::as_str)
                     .unwrap_or("");
                 let ext_bc_cat = el
@@ -12075,19 +12085,21 @@ pub fn convert_ir_to_bimc_project_with_options(
                     .and_then(|x| x.get("bimcraft_category"))
                     .and_then(Value::as_str);
 
-                // Revit names categories in its own language; the record of the base project knows better.
+                // Revit names categories in its own language; check both the language-invariant
+                // top-level category (e.g. `OST_Doors`/`OST_Windows`) and the localized
+                // `revit.category` display name using Unicode lowercasing, plus the base project.
                 let base_cat =
                     find_base_record_id(sk, el, &existing_id_by_sync_key, &existing_id_by_guid)
                         .and_then(|id| bimc_element(&project, id)?.get("category")?.as_str());
 
                 let is_door = ext_bc_cat == Some("door")
                     || base_cat == Some("door")
-                    || revit_cat_str.to_ascii_lowercase().contains("door")
-                    || revit_cat_str.to_ascii_lowercase().contains("двер");
+                    || category_str_is_door(top_cat_str)
+                    || category_str_is_door(revit_cat_str);
                 let is_window = ext_bc_cat == Some("window")
                     || base_cat == Some("window")
-                    || revit_cat_str.to_ascii_lowercase().contains("window")
-                    || revit_cat_str.to_ascii_lowercase().contains("окн");
+                    || category_str_is_window(top_cat_str)
+                    || category_str_is_window(revit_cat_str);
 
                 let fdef = el
                     .get("family_ref")
