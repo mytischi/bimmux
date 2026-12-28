@@ -4,7 +4,7 @@
 use crate::apply_batches;
 use crate::cli_args::{CaptureArgs, Cli, PullArgs};
 use crate::errors::{
-    CliError, EXIT_INTERNAL, EXIT_OK, EXIT_PARTIAL, EXIT_VALIDATION_OR_DIFF,
+    CliError, EXIT_INTERNAL, EXIT_OK, EXIT_PARTIAL, EXIT_REVIT_API, EXIT_VALIDATION_OR_DIFF,
 };
 use crate::{family_map, ir, paths, pipe, update};
 use bimmux_rpc::guards::load_guards_config;
@@ -506,6 +506,34 @@ pub(crate) fn resolve_and_validate_shared_params(
     Ok(None)
 }
 
+/// Refuse to write to Revit when the `.bimmux/project.yaml` around the input or around the
+/// current directory does not say `target.mode: writable`.
+pub(crate) fn enforce_project_write_mode(
+    input_dir: Option<&Path>,
+    operation: &str,
+) -> Result<(), CliError> {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let starts: Vec<&Path> = input_dir.into_iter().chain([cwd.as_path()]).collect();
+    let Some(block) = bimmux_workspace::config::find_target_write_block(&starts)? else {
+        return Ok(());
+    };
+    let path = block.project_path.to_string_lossy().to_string();
+    Err(CliError::new(
+        EXIT_REVIT_API,
+        "READ_ONLY_GUARD",
+        format!(
+            "'{}' is blocked: '{}' sets target.mode: {}.",
+            operation, path, block.mode
+        ),
+    )
+    .with_hint(format!(
+        "If the project owner allows writing to Revit, set 'mode: writable' under 'target:' in '{}'. \
+         'plan', 'pull', 'verify' and 'export' work without it.",
+        path
+    ))
+    .with_context(json!({ "project_path": path, "target_mode": block.mode })))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn run_plan(
     cli: &Cli,
@@ -627,6 +655,7 @@ pub fn run_apply(
     } else {
         Some(PathBuf::from(&loaded.base_dir))
     };
+    enforce_project_write_mode(hint_dir.as_deref(), "apply")?;
     let resolved_shared_params =
         resolve_and_validate_shared_params(shared_params, hint_dir.as_deref())?;
     let resolved_map =
@@ -1761,6 +1790,65 @@ mod tests {
             _ => panic!("expected Apply"),
         }
         assert_eq!(apply_pipe_timeout_ms(50), 6_000);
+    }
+
+    #[test]
+    fn project_target_mode_gates_apply_and_watch_apply() {
+        use clap::Parser;
+
+        let dir = std::env::temp_dir().join(format!(
+            "bimmux_apply_mode_{}_{}",
+            std::process::id(),
+            crate::errors::now_ms()
+        ));
+        fs::create_dir_all(dir.join(".bimmux")).unwrap();
+        let ir_path = dir.join("model.ir.json");
+        fs::write(
+            &ir_path,
+            r#"{"schema_version":"0.1","units":"mm","elements":[{"sync_key":"level/L1","kind":"level","name":"L1","elevation":0}]}"#,
+        )
+        .unwrap();
+        let set_mode = |mode: &str| {
+            fs::write(
+                dir.join(".bimmux").join("project.yaml"),
+                format!("schema: bimmux.project/1\nname: test\ntarget:\n  mode: {mode}\n"),
+            )
+            .unwrap();
+        };
+        // PID 0 never matches a Revit instance, so an allowed apply stops before any write.
+        let cli = Cli::try_parse_from(["bimmux", "--target", "pid:0", "ping"]).unwrap();
+        let apply = || {
+            run_apply(
+                &cli, Some(&ir_path), false, false, false, false, false, &[], true, 1000, 0, &[],
+                None, true,
+            )
+            .unwrap_err()
+        };
+        let watch_apply = || {
+            crate::cmd_misc::run_watch(
+                &cli, &ir_path, None, true, false, false, 500, &[], true, None, false, &[], true,
+                None,
+            )
+            .unwrap_err()
+        };
+
+        set_mode("read_only");
+        for err in [apply(), watch_apply()] {
+            assert_eq!(err.code, "READ_ONLY_GUARD");
+            assert_eq!(err.exit_code, EXIT_REVIT_API);
+            assert!(err.hint.as_deref().unwrap().contains("mode: writable"));
+        }
+
+        set_mode("writable");
+        for err in [apply(), watch_apply()] {
+            assert!(
+                matches!(err.code.as_str(), "DAEMON_UNREACHABLE" | "TARGET_NOT_FOUND"),
+                "writable must reach target resolution, got {}",
+                err.code
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

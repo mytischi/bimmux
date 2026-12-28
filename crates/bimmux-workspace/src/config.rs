@@ -106,6 +106,69 @@ fn default_target_mode() -> String {
     "read_only".to_string()
 }
 
+/// The only `target.mode` value that permits writes. Everything else (the `read_only` default,
+/// `plan_only`, a typo) blocks them.
+pub const TARGET_MODE_WRITABLE: &str = "writable";
+
+/// A `.bimmux/project.yaml` whose `target.mode` forbids writing to Revit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TargetWriteBlock {
+    pub project_path: PathBuf,
+    pub mode: String,
+}
+
+/// Locate the nearest `.bimmux/project.yaml` at or above `start` (file or directory).
+/// An empty `start` means the current directory.
+pub fn find_project_yaml(start: &Path) -> Option<PathBuf> {
+    let start = if start.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        start
+    };
+    let abs = fs::canonicalize(start)
+        .or_else(|_| std::path::absolute(start))
+        .unwrap_or_else(|_| start.to_path_buf());
+    let mut cur = clean_windows_path(&abs);
+    if cur.is_file() {
+        cur.pop();
+    }
+    let data_dir = clean_windows_path(&bimmux_ir::errors::bimmux_data_dir());
+    loop {
+        let bm_dir = cur.join(".bimmux");
+        let proj = bm_dir.join("project.yaml");
+        if bm_dir != data_dir && proj.is_file() {
+            return Some(proj);
+        }
+        if !cur.pop() {
+            return None;
+        }
+    }
+}
+
+/// Check the workspaces around every path in `starts` and return the first one that forbids writes.
+/// A project without a `target:` section does not restrict writes (same rule as Cockpit).
+/// An unreadable or invalid `project.yaml` is an error, so a broken file never unlocks a model.
+pub fn find_target_write_block(starts: &[&Path]) -> Result<Option<TargetWriteBlock>, CliError> {
+    for start in starts {
+        let Some(project_path) = find_project_yaml(start) else {
+            continue;
+        };
+        let Some(target) = load_project_yaml(&project_path)?.target else {
+            continue;
+        };
+        let mode = target.mode.trim();
+        if !mode.eq_ignore_ascii_case(TARGET_MODE_WRITABLE) {
+            let mode = if mode.is_empty() {
+                default_target_mode()
+            } else {
+                mode.to_string()
+            };
+            return Ok(Some(TargetWriteBlock { project_path, mode }));
+        }
+    }
+    Ok(None)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ControlsDef {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -938,4 +1001,83 @@ pub fn default_international_classify_rules() -> Vec<ClassifyRule> {
             },
         },
     ]
+}
+
+#[cfg(test)]
+mod target_mode_tests {
+    use super::*;
+
+    fn temp_workspace(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "bimmux_target_mode_{}_{}_{}",
+            tag,
+            std::process::id(),
+            bimmux_ir::errors::now_ms()
+        ));
+        fs::create_dir_all(dir.join(".bimmux")).unwrap();
+        fs::create_dir_all(dir.join("models")).unwrap();
+        dir
+    }
+
+    fn write_project(root: &Path, body: &str) {
+        fs::write(
+            root.join(".bimmux").join("project.yaml"),
+            format!("schema: bimmux.project/1\nname: test\n{body}"),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn only_writable_target_mode_allows_writes() {
+        let dir = temp_workspace("modes");
+        let nested = dir.join("models");
+        let block = |body: &str| {
+            write_project(&dir, body);
+            find_target_write_block(&[&nested]).unwrap()
+        };
+
+        for body in [
+            "target:\n  mode: read_only\n",
+            "target:\n  mode: plan_only\n",
+            "target:\n  mode: writeable\n",
+            "target:\n  mode: ''\n",
+            "target:\n  revit: '2026'\n",
+        ] {
+            let blocked = block(body).unwrap_or_else(|| panic!("must block: {body:?}"));
+            assert!(blocked.project_path.ends_with("project.yaml"));
+            assert!(!blocked.mode.is_empty());
+        }
+        assert_eq!(block("target:\n  mode: writable\n"), None);
+        assert_eq!(block("target:\n  mode: ' Writable '\n"), None);
+        assert_eq!(block(""), None, "no target section does not restrict writes");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn any_protected_start_blocks_and_broken_yaml_is_an_error() {
+        let open = temp_workspace("open");
+        let locked = temp_workspace("locked");
+        write_project(&open, "target:\n  mode: writable\n");
+        write_project(&locked, "target:\n  mode: read_only\n");
+
+        // Missing files still resolve to the workspace around them.
+        let blocked = find_target_write_block(&[&open, &locked.join("models/new.ir.json")])
+            .unwrap()
+            .expect("second start is read_only");
+        assert_eq!(blocked.mode, "read_only");
+
+        // A nested workspace with only a dashboard does not hide the parent's project.yaml.
+        let sub = locked.join("models");
+        fs::create_dir_all(sub.join(".bimmux")).unwrap();
+        fs::write(sub.join(".bimmux").join("dashboard.yaml"), "preset: none\n").unwrap();
+        assert!(find_target_write_block(&[&sub]).unwrap().is_some());
+
+        write_project(&open, "target: [not, a, mapping\n");
+        let err = find_target_write_block(&[&open]).unwrap_err();
+        assert_eq!(err.code, "PROJECT_YAML_INVALID");
+
+        let _ = fs::remove_dir_all(&open);
+        let _ = fs::remove_dir_all(&locked);
+    }
 }

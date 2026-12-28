@@ -1030,6 +1030,36 @@ async fn api_list_issues(
     }
 }
 
+/// Ticket writes can wait for a file lock, so they run off the async executor.
+async fn run_issue_write<T: Send + 'static>(
+    write: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tokio::task::spawn_blocking(write)
+        .await
+        .map_err(|e| format!("Ticket write failed: {}", e))?
+}
+
+/// Broadcast the stored tickets after a change. They are read while holding the projects write
+/// lock, so concurrent requests cannot send an older list after a newer one.
+async fn publish_issues(ctx: &RouterCtx, id: &str, root_dir: &std::path::Path, send_state: bool) {
+    let mut projects = ctx.state.projects.write().await;
+    let Ok(all) = issues::load_issues(root_dir) else {
+        return;
+    };
+    if let Some(rt) = projects.get_mut(id) {
+        rt.summary.issues_open = all.issues.iter().filter(|i| i.status != "resolved").count();
+        if send_state {
+            ctx.state.emit_ws(
+                "project.state",
+                Some(id),
+                serde_json::to_value(&rt.summary).unwrap_or(Value::Null),
+            );
+        }
+    }
+    ctx.state
+        .emit_ws("issues.updated", Some(id), json!({ "issues": all.issues }));
+}
+
 async fn api_create_issue(
     State(ctx): State<RouterCtx>,
     AxumPath(id): AxumPath<String>,
@@ -1042,23 +1072,10 @@ async fn api_create_issue(
     let Some(root_dir) = root else {
         return (StatusCode::NOT_FOUND, Json(json!({ "ok": false })));
     };
-    match issues::create_issue(&root_dir, req) {
+    let dir = root_dir.clone();
+    match run_issue_write(move || issues::create_issue(&dir, req)).await {
         Ok(ticket) => {
-            let all = issues::load_issues(&root_dir).unwrap_or_default();
-            let open_cnt = all.issues.iter().filter(|i| i.status != "resolved").count();
-            if let Some(rt) = ctx.state.projects.write().await.get_mut(&id) {
-                rt.summary.issues_open = open_cnt;
-                ctx.state.emit_ws(
-                    "project.state",
-                    Some(&id),
-                    serde_json::to_value(&rt.summary).unwrap_or(Value::Null),
-                );
-            }
-            ctx.state.emit_ws(
-                "issues.updated",
-                Some(&id),
-                json!({ "issues": all.issues }),
-            );
+            publish_issues(&ctx, &id, &root_dir, true).await;
             (StatusCode::CREATED, Json(json!({ "ok": true, "issue": ticket })))
         }
         Err(e) => (
@@ -1080,18 +1097,10 @@ async fn api_update_issue(
     let Some(root_dir) = root else {
         return (StatusCode::NOT_FOUND, Json(json!({ "ok": false })));
     };
-    match issues::update_issue(&root_dir, &issue_id, req) {
+    let dir = root_dir.clone();
+    match run_issue_write(move || issues::update_issue(&dir, &issue_id, req)).await {
         Ok(ticket) => {
-            let all = issues::load_issues(&root_dir).unwrap_or_default();
-            let open_cnt = all.issues.iter().filter(|i| i.status != "resolved").count();
-            if let Some(rt) = ctx.state.projects.write().await.get_mut(&id) {
-                rt.summary.issues_open = open_cnt;
-            }
-            ctx.state.emit_ws(
-                "issues.updated",
-                Some(&id),
-                json!({ "issues": all.issues }),
-            );
+            publish_issues(&ctx, &id, &root_dir, false).await;
             (StatusCode::OK, Json(json!({ "ok": true, "issue": ticket })))
         }
         Err(e) => (
@@ -1113,14 +1122,10 @@ async fn api_add_comment(
     let Some(root_dir) = root else {
         return (StatusCode::NOT_FOUND, Json(json!({ "ok": false })));
     };
-    match issues::add_comment(&root_dir, &issue_id, req) {
+    let dir = root_dir.clone();
+    match run_issue_write(move || issues::add_comment(&dir, &issue_id, req)).await {
         Ok(ticket) => {
-            let all = issues::load_issues(&root_dir).unwrap_or_default();
-            ctx.state.emit_ws(
-                "issues.updated",
-                Some(&id),
-                json!({ "issues": all.issues }),
-            );
+            publish_issues(&ctx, &id, &root_dir, false).await;
             (StatusCode::OK, Json(json!({ "ok": true, "issue": ticket })))
         }
         Err(e) => (

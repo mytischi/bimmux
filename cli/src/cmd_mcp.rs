@@ -8,6 +8,7 @@
 //!
 //! Protocol: MCP stdio JSON-RPC 2.0 (newline-delimited JSON per MCP 2024-11-05).
 
+use crate::cmd_sync::enforce_project_write_mode;
 use crate::errors::{now_ms, CliError};
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
@@ -50,16 +51,19 @@ fn tools_schema() -> Value {
         },
         {
             "name": "bimmux_sync",
-            "description": "Run `bimmux plan` or `bimmux apply` against Revit using an on-disk Scene/BIM IR file OR a direct producer CLI command (keeps raw geometry out-of-band).",
+            "description": "Run `bimmux plan` or `bimmux apply` against Revit using an on-disk Scene/BIM IR file OR a direct producer CLI command (keeps raw geometry out-of-band). `apply` requires `doc` and is blocked unless the workspace `.bimmux/project.yaml` allows it (`target.mode: writable`).",
             "inputSchema": {
                 "type": "object",
                 "required": ["mode"],
+                "if": { "required": ["mode"], "properties": { "mode": { "const": "apply" } } },
+                "then": { "required": ["doc"] },
                 "properties": {
                     "mode": { "type": "string", "enum": ["plan", "apply"] },
                     "ir_path": { "type": "string", "description": "Path to an existing Scene/BIM IR JSON file on disk." },
                     "producer_cmd": { "type": "string", "description": "Direct producer CLI command emitting Scene/BIM IR JSON on stdout (no shell operators; e.g. `python gen.py` or `bimmux-rhino read a.3dm`)." },
                     "target": { "type": "string", "description": "Revit target selector (e.g. '2024', '2026', 'pid:12345')." },
-                    "doc": { "type": "string", "description": "Required active Revit document substring/wildcard (--doc safety guard)." },
+                    "doc": { "type": "string", "description": "Active Revit document substring/wildcard (--doc safety guard). Required when mode is 'apply'." },
+                    "only": { "type": "array", "items": { "type": "string", "minLength": 1 }, "minItems": 1, "description": "Sync only elements whose sync_key matches these masks, plus their dependencies (bimmux --only, e.g. 'wall/*')." },
                     "prune": { "type": "boolean", "default": false },
                     "fallback_types": { "type": "boolean", "default": false },
                     "colors": { "type": "boolean", "default": false },
@@ -332,6 +336,113 @@ fn run_cli(cmd: &[String], stdin_text: Option<&str>) -> Result<(i32, Value, Stri
     Ok((rc, parsed, stderr))
 }
 
+fn invalid_params(message: impl Into<String>) -> Value {
+    json!({
+        "ok": false,
+        "error": { "code": "INVALID_PARAMS", "message": message.into() }
+    })
+}
+
+fn non_empty_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+}
+
+struct SyncRequest<'a> {
+    mode: &'a str,
+    only: Vec<&'a str>,
+}
+
+/// Validate `bimmux_sync` arguments and the workspace write mode before anything runs.
+fn sync_preflight(args: &Value) -> Result<SyncRequest<'_>, Value> {
+    let Some(mode) = args.get("mode").and_then(Value::as_str) else {
+        return Err(invalid_params("Missing required 'mode' ('plan' or 'apply')."));
+    };
+    if mode != "plan" && mode != "apply" {
+        return Err(invalid_params(format!(
+            "Invalid mode '{}'; expected 'plan' or 'apply'.",
+            mode
+        )));
+    }
+
+    // A malformed `only` must never silently widen the sync to the whole model.
+    let only = match args.get("only").filter(|v| !v.is_null()) {
+        None => Vec::new(),
+        Some(value) => value
+            .as_array()
+            .filter(|items| !items.is_empty())
+            .and_then(|items| {
+                items
+                    .iter()
+                    .map(|v| v.as_str().filter(|s| !s.trim().is_empty()))
+                    .collect::<Option<Vec<_>>>()
+            })
+            .ok_or_else(|| {
+                invalid_params(
+                    "'only' must be a non-empty array of sync_key masks; omit it to sync everything.",
+                )
+            })?,
+    };
+
+    if mode == "apply" {
+        if non_empty_str(args, "doc").is_none() {
+            return Err(invalid_params(
+                "'doc' is required when mode is 'apply': pass the active Revit document name or a wildcard.",
+            ));
+        }
+        // A producer command streams IR over stdin, so only the current directory applies to it.
+        let ir_dir = match args.get("producer_cmd").filter(|v| !v.is_null()) {
+            Some(_) => None,
+            None => non_empty_str(args, "ir_path").and_then(|p| Path::new(p).parent()),
+        };
+        enforce_project_write_mode(ir_dir, "bimmux_sync apply").map_err(|e| e.to_json_envelope())?;
+    }
+
+    Ok(SyncRequest { mode, only })
+}
+
+fn build_sync_command(
+    bimmux: String,
+    args: &Value,
+    request: &SyncRequest<'_>,
+    input_arg: String,
+) -> Vec<String> {
+    let mode = request.mode;
+    let mut cmd = vec![bimmux, "--json".into()];
+    if let Some(t) = args.get("target").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        cmd.push("--target".into());
+        cmd.push(t.into());
+    }
+    if let Some(d) = args.get("doc").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        cmd.push("--doc".into());
+        cmd.push(d.into());
+    }
+    cmd.push(mode.into());
+    cmd.push(input_arg);
+    // `--only=<mask>` keeps a mask that starts with '-' from being read as an option.
+    cmd.extend(request.only.iter().map(|p| format!("--only={}", p)));
+    if args.get("prune").and_then(Value::as_bool) == Some(true) {
+        cmd.push("--prune".into());
+    }
+    if args.get("fallback_types").and_then(Value::as_bool) == Some(true) {
+        cmd.push("--fallback-types".into());
+    }
+    if mode == "apply" && args.get("colors").and_then(Value::as_bool) == Some(true) {
+        cmd.push("--colors".into());
+    }
+    if let Some(sp) = args
+        .get("shared_params")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        cmd.push("--shared-params".into());
+        cmd.push(sp.into());
+    }
+    cmd
+}
+
 pub fn handle_tool(name: &str, args: &Value) -> Value {
     let bimmux = self_bimmux_exe();
 
@@ -374,18 +485,10 @@ pub fn handle_tool(name: &str, args: &Value) -> Value {
         }
 
         "bimmux_sync" => {
-            let Some(mode) = args.get("mode").and_then(Value::as_str) else {
-                return json!({
-                    "ok": false,
-                    "error": { "code": "INVALID_PARAMS", "message": "Missing required 'mode' ('plan' or 'apply')." }
-                });
+            let request = match sync_preflight(args) {
+                Ok(r) => r,
+                Err(e) => return e,
             };
-            if mode != "plan" && mode != "apply" {
-                return json!({
-                    "ok": false,
-                    "error": { "code": "INVALID_PARAMS", "message": format!("Invalid mode '{}'; expected 'plan' or 'apply'.", mode) }
-                });
-            }
 
             let mut stdin_ir: Option<String> = None;
             let input_arg: String;
@@ -441,35 +544,7 @@ pub fn handle_tool(name: &str, args: &Value) -> Value {
                 });
             }
 
-            let mut cmd = vec![bimmux, "--json".into()];
-            if let Some(t) = args.get("target").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                cmd.push("--target".into());
-                cmd.push(t.into());
-            }
-            if let Some(d) = args.get("doc").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                cmd.push("--doc".into());
-                cmd.push(d.into());
-            }
-            cmd.push(mode.into());
-            cmd.push(input_arg);
-            if args.get("prune").and_then(Value::as_bool) == Some(true) {
-                cmd.push("--prune".into());
-            }
-            if args.get("fallback_types").and_then(Value::as_bool) == Some(true) {
-                cmd.push("--fallback-types".into());
-            }
-            if mode == "apply" && args.get("colors").and_then(Value::as_bool) == Some(true) {
-                cmd.push("--colors".into());
-            }
-            if let Some(sp) = args
-                .get("shared_params")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                cmd.push("--shared-params".into());
-                cmd.push(sp.into());
-            }
+            let cmd = build_sync_command(bimmux, args, &request, input_arg);
 
             match run_cli(&cmd, stdin_ir.as_deref()) {
                 Ok((rc, res, err)) => {
@@ -893,6 +968,63 @@ mod tests {
 
         let unk = dispatch(&json!({ "jsonrpc": "2.0", "id": 4, "method": "foo/bar" })).unwrap();
         assert_eq!(unk["error"]["code"], -32601);
+    }
+
+    #[test]
+    fn mcp_sync_enforces_project_target_mode_doc_and_only() {
+        let dir = std::env::temp_dir().join(format!(
+            "bimmux_mcp_mode_{}_{}",
+            std::process::id(),
+            now_ms()
+        ));
+        std::fs::create_dir_all(dir.join(".bimmux")).unwrap();
+        let ir_path = dir.join("model.ir.json").to_string_lossy().to_string();
+        let set_mode = |mode: &str| {
+            std::fs::write(
+                dir.join(".bimmux").join("project.yaml"),
+                format!("schema: bimmux.project/1\nname: test\ntarget:\n  mode: {mode}\n"),
+            )
+            .unwrap();
+        };
+        let args = |mode: &str| json!({ "mode": mode, "ir_path": ir_path, "doc": "sample" });
+        let code_of = |a: Value| sync_preflight(&a).err().map(|e| e["error"]["code"].clone());
+
+        set_mode("read_only");
+        assert!(sync_preflight(&args("plan")).is_ok());
+        assert_eq!(code_of(args("apply")), Some(json!("READ_ONLY_GUARD")));
+        // The real tool call stops here too, before spawning anything.
+        assert_eq!(
+            handle_tool("bimmux_sync", &args("apply"))["error"]["code"],
+            "READ_ONLY_GUARD"
+        );
+
+        set_mode("writable");
+        assert!(sync_preflight(&args("apply")).is_ok());
+
+        for doc in [Value::Null, json!(""), json!("  ")] {
+            let mut a = args("apply");
+            a["doc"] = doc;
+            assert_eq!(code_of(a), Some(json!("INVALID_PARAMS")));
+        }
+        assert!(sync_preflight(&json!({ "mode": "plan", "ir_path": ir_path })).is_ok());
+
+        for bad in [json!([]), json!("wall/*"), json!(["wall/*", ""]), json!([1])] {
+            let mut a = args("apply");
+            a["only"] = bad;
+            assert_eq!(code_of(a), Some(json!("INVALID_PARAMS")));
+        }
+        let mut a = args("apply");
+        a["only"] = json!(["wall/*", "door/D1"]);
+        let request = sync_preflight(&a).expect("valid only");
+        let cmd = build_sync_command("bimmux".into(), &a, &request, ir_path.clone());
+        assert!(cmd.ends_with(&["--only=wall/*".to_string(), "--only=door/D1".to_string()]));
+
+        let tools = tools_schema();
+        let schema = &tools[1]["inputSchema"];
+        assert_eq!(schema["then"]["required"], json!(["doc"]));
+        assert!(schema["properties"].get("only").is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
