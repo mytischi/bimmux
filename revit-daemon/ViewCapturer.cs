@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
@@ -463,20 +464,45 @@ namespace Bimmux.RevitDaemon
         /// Pure-managed predicate deciding whether non-active 2D views may use temporary rolled-back
         /// white extent anchors inside a <see cref="TransactionGroup"/> so <c>SetOfViews</c> +
         /// <c>FitToPage</c> exports genuine pre-pad white canvas margin without switching
-        /// <c>UIDocument.ActiveView</c>, modifying read-only documents, or polluting the undo stack.
+        /// <c>UIDocument.ActiveView</c>, bypassing <c>bimmux guard lock</c>, checking out elements
+        /// on workshared models, modifying read-only documents, or polluting the undo stack.
         /// </summary>
         internal static bool CanUseTemporaryExtentPadding(
             bool isNonSheet2D,
             bool isReadOnly,
             bool isModifiable,
+            bool isGuardProtected,
+            bool isWorkshared,
             double extentMarginFraction)
         {
             return isNonSheet2D &&
                    !isReadOnly &&
                    !isModifiable &&
+                   !isGuardProtected &&
+                   !isWorkshared &&
                    !double.IsNaN(extentMarginFraction) &&
                    !double.IsInfinity(extentMarginFraction) &&
                    extentMarginFraction > 0.0;
+        }
+
+        /// <summary>
+        /// Pure-managed orthogonal projection of a 3D point onto a plane defined by
+        /// (<paramref name="planeOrigin"/>, <paramref name="planeNormalUnit"/>) so temporary
+        /// <c>DetailCurve</c> anchors always lie strictly in the target view's sketch plane.
+        /// </summary>
+        internal static (double X, double Y, double Z) ProjectPointOntoPlane(
+            (double X, double Y, double Z) point,
+            (double X, double Y, double Z) planeOrigin,
+            (double X, double Y, double Z) planeNormalUnit)
+        {
+            double dist =
+                (point.X - planeOrigin.X) * planeNormalUnit.X +
+                (point.Y - planeOrigin.Y) * planeNormalUnit.Y +
+                (point.Z - planeOrigin.Z) * planeNormalUnit.Z;
+            return (
+                point.X - dist * planeNormalUnit.X,
+                point.Y - dist * planeNormalUnit.Y,
+                point.Z - dist * planeNormalUnit.Z);
         }
 
         /// <summary>
@@ -781,17 +807,48 @@ namespace Bimmux.RevitDaemon
                         out produced);
                 }
 
-                if (!usedPaddedUiView &&
-                    CanUseTemporaryExtentPadding(shouldExpandExtent, doc.IsReadOnly, doc.IsModifiable, extentMarginFraction))
+                if (!usedPaddedUiView && shouldExpandExtent && extentMarginFraction > 0.0)
                 {
-                    usedTempAnchorPadding = TryExportNonActive2DWithExtentAnchors(
-                        doc,
-                        targetView,
-                        tempDir,
-                        tempPrefix,
-                        widthPx,
-                        extentMarginFraction,
-                        out produced);
+                    // Fail closed: never open transactions on guarded (bimmux guard lock),
+                    // workshared (central element checkout persists past TransactionGroup.RollBack),
+                    // read-only, or already-modifiable documents.
+                    bool isGuardProtected = true;
+                    try
+                    {
+                        isGuardProtected = GuardPolicy.IsProtected(
+                            doc,
+                            Process.GetCurrentProcess().Id,
+                            uiapp.Application?.VersionNumber,
+                            out _);
+                    }
+                    catch
+                    {
+                        isGuardProtected = true;
+                    }
+
+                    bool isWorkshared = true;
+                    try { isWorkshared = doc.IsWorkshared; }
+                    catch { isWorkshared = true; }
+
+                    if (CanUseTemporaryExtentPadding(
+                        shouldExpandExtent,
+                        doc.IsReadOnly,
+                        doc.IsModifiable,
+                        isGuardProtected,
+                        isWorkshared,
+                        extentMarginFraction))
+                    {
+                        usedTempAnchorPadding = TryExportNonActive2DWithExtentAnchors(
+                            doc,
+                            targetView,
+                            tempDir,
+                            tempPrefix,
+                            widthPx,
+                            extentMarginFraction,
+                            isGuardProtected,
+                            isWorkshared,
+                            out produced);
+                    }
                 }
 
                 if (!usedPaddedUiView && !usedTempAnchorPadding)
@@ -1105,21 +1162,48 @@ namespace Bimmux.RevitDaemon
             XYZ pMin,
             XYZ pMax,
             XYZ right,
+            XYZ viewDir,
             double spanU)
         {
             try
             {
+                // Never unhide user-hidden categories (OST_Lines) — hidden lines must not appear in captured PNGs.
                 var linesCatId = new ElementId(BuiltInCategory.OST_Lines);
                 if (targetView.GetCategoryHidden(linesCatId))
+                    return false;
+
+                // Project anchor endpoints strictly onto the view's sketch plane (when present, else
+                // the plane through targetView.Origin normal to viewDir) so NewDetailCurve never throws
+                // on uncropped model 2D views whose 3D elements sit off the sketch plane.
+                Plane sketchPlane = null;
+                try { sketchPlane = targetView.SketchPlane?.GetPlane(); } catch { }
+                XYZ planeOrigin = sketchPlane != null ? sketchPlane.Origin : (targetView.Origin ?? XYZ.Zero);
+                XYZ planeNormal = (sketchPlane != null && sketchPlane.Normal != null && sketchPlane.Normal.GetLength() > 1e-6)
+                    ? sketchPlane.Normal.Normalize()
+                    : ((viewDir != null && viewDir.GetLength() > 1e-6) ? viewDir.Normalize() : XYZ.BasisZ);
+
+                XYZ ToPlane(XYZ pt)
                 {
-                    if (!targetView.CanCategoryBeHidden(linesCatId))
-                        return false;
-                    targetView.SetCategoryHidden(linesCatId, false);
+                    var proj = ProjectPointOntoPlane(
+                        (pt.X, pt.Y, pt.Z),
+                        (planeOrigin.X, planeOrigin.Y, planeOrigin.Z),
+                        (planeNormal.X, planeNormal.Y, planeNormal.Z));
+                    return new XYZ(proj.X, proj.Y, proj.Z);
                 }
 
                 double segLenFt = ComputeAnchorSegmentLengthFeet(spanU, doc.Application.ShortCurveTolerance);
-                var lineMin = Line.CreateBound(pMin, pMin + right * segLenFt);
-                var lineMax = Line.CreateBound(pMax - right * segLenFt, pMax);
+                XYZ a0 = ToPlane(pMin);
+                XYZ a1 = ToPlane(pMin + right * segLenFt);
+                XYZ b0 = ToPlane(pMax - right * segLenFt);
+                XYZ b1 = ToPlane(pMax);
+                if (a0.DistanceTo(a1) <= doc.Application.ShortCurveTolerance ||
+                    b0.DistanceTo(b1) <= doc.Application.ShortCurveTolerance)
+                {
+                    return false;
+                }
+
+                var lineMin = Line.CreateBound(a0, a1);
+                var lineMax = Line.CreateBound(b0, b1);
 
                 var dcMin = doc.Create.NewDetailCurve(targetView, lineMin);
                 var dcMax = doc.Create.NewDetailCurve(targetView, lineMax);
@@ -1151,13 +1235,10 @@ namespace Bimmux.RevitDaemon
         {
             try
             {
+                // Never unhide user-hidden categories (OST_TextNotes) — hidden notes must not appear in captured PNGs.
                 var textCatId = new ElementId(BuiltInCategory.OST_TextNotes);
                 if (targetView.GetCategoryHidden(textCatId))
-                {
-                    if (!targetView.CanCategoryBeHidden(textCatId))
-                        return false;
-                    targetView.SetCategoryHidden(textCatId, false);
-                }
+                    return false;
 
                 var seedType = new FilteredElementCollector(doc)
                     .OfClass(typeof(TextNoteType))
@@ -1209,27 +1290,38 @@ namespace Bimmux.RevitDaemon
             string tempPrefix,
             int widthPx,
             double marginFraction,
+            bool isGuardProtected,
+            bool isWorkshared,
             out string producedPng)
         {
             producedPng = null;
             if (doc == null || targetView == null)
                 return false;
-            if (!CanUseTemporaryExtentPadding(isNonSheet2D: true, doc.IsReadOnly, doc.IsModifiable, marginFraction))
+            if (!CanUseTemporaryExtentPadding(
+                isNonSheet2D: true,
+                doc.IsReadOnly,
+                doc.IsModifiable,
+                isGuardProtected,
+                isWorkshared,
+                marginFraction))
+            {
                 return false;
+            }
 
             if (!TryComputeViewContentExtent2D(
                 doc, targetView,
                 out XYZ origin, out XYZ right, out XYZ up, out XYZ viewDir,
                 out double minU, out double minV, out double maxU, out double maxV,
-                out double planeW, out bool cropActive,
+                out _, out bool cropActive,
                 out double cropMinU, out double cropMinV, out double cropMaxU, out double cropMaxV))
             {
                 return false;
             }
 
             var (eMinU, eMinV, eMaxU, eMaxV) = ExpandViewExtentWithMargin(minU, minV, maxU, maxV, marginFraction);
-            XYZ pMin = origin + right * eMinU + up * eMinV + viewDir * planeW;
-            XYZ pMax = origin + right * eMaxU + up * eMaxV + viewDir * planeW;
+            // Place anchors directly on the view plane passing through view.Origin (planeW = 0)
+            XYZ pMin = origin + right * eMinU + up * eMinV;
+            XYZ pMax = origin + right * eMaxU + up * eMaxV;
 
             using (var txGroup = new TransactionGroup(doc, "bimmux: temporary capture extent padding"))
             {
@@ -1245,34 +1337,39 @@ namespace Bimmux.RevitDaemon
                         if (cropActive)
                         {
                             // DetailCurves are clipped by model CropBox, whereas TextNotes are only clipped
-                            // by Annotation Crop. Ensure Annotation Crop does not clip our white corner anchors.
+                            // by Annotation Crop. Prefer bounded ViewCropRegionShapeManager offset expansion
+                            // so distant annotations intentionally outside the crop remain clipped, falling
+                            // back to disabling VIEWER_ANNOTATION_CROP_ACTIVE only if offset expansion is unavailable.
                             var annCropParam = targetView.get_Parameter(BuiltInParameter.VIEWER_ANNOTATION_CROP_ACTIVE);
                             if (annCropParam != null && annCropParam.AsInteger() != 0)
                             {
-                                if (!annCropParam.IsReadOnly)
+                                bool expandedAnnotationCrop = false;
+                                try
+                                {
+                                    var csm = targetView.GetCropRegionShapeManager();
+                                    if (csm != null && csm.CanHaveAnnotationCrop)
+                                    {
+                                        double scale = Math.Max(1.0, (double)targetView.Scale);
+                                        double bufPaperFt = 10.0 * ViewCoordProjector.FeetPerMm;
+                                        double needLeft = Math.Max(0.0, cropMinU - eMinU) / scale + bufPaperFt;
+                                        double needRight = Math.Max(0.0, eMaxU - cropMaxU) / scale + bufPaperFt;
+                                        double needBottom = Math.Max(0.0, cropMinV - eMinV) / scale + bufPaperFt;
+                                        double needTop = Math.Max(0.0, eMaxV - cropMaxV) / scale + bufPaperFt;
+                                        if (csm.LeftAnnotationCropOffset < needLeft) csm.LeftAnnotationCropOffset = needLeft;
+                                        if (csm.RightAnnotationCropOffset < needRight) csm.RightAnnotationCropOffset = needRight;
+                                        if (csm.BottomAnnotationCropOffset < needBottom) csm.BottomAnnotationCropOffset = needBottom;
+                                        if (csm.TopAnnotationCropOffset < needTop) csm.TopAnnotationCropOffset = needTop;
+                                        expandedAnnotationCrop = true;
+                                    }
+                                }
+                                catch
+                                {
+                                    expandedAnnotationCrop = false;
+                                }
+
+                                if (!expandedAnnotationCrop && !annCropParam.IsReadOnly)
                                 {
                                     annCropParam.Set(0);
-                                }
-                                else
-                                {
-                                    try
-                                    {
-                                        var csm = targetView.GetCropRegionShapeManager();
-                                        if (csm != null && csm.CanHaveAnnotationCrop)
-                                        {
-                                            double scale = Math.Max(1.0, (double)targetView.Scale);
-                                            double bufPaperFt = 10.0 * ViewCoordProjector.FeetPerMm;
-                                            double needLeft = Math.Max(0.0, cropMinU - eMinU) / scale + bufPaperFt;
-                                            double needRight = Math.Max(0.0, eMaxU - cropMaxU) / scale + bufPaperFt;
-                                            double needBottom = Math.Max(0.0, cropMinV - eMinV) / scale + bufPaperFt;
-                                            double needTop = Math.Max(0.0, eMaxV - cropMaxV) / scale + bufPaperFt;
-                                            if (csm.LeftAnnotationCropOffset < needLeft) csm.LeftAnnotationCropOffset = needLeft;
-                                            if (csm.RightAnnotationCropOffset < needRight) csm.RightAnnotationCropOffset = needRight;
-                                            if (csm.BottomAnnotationCropOffset < needBottom) csm.BottomAnnotationCropOffset = needBottom;
-                                            if (csm.TopAnnotationCropOffset < needTop) csm.TopAnnotationCropOffset = needTop;
-                                        }
-                                    }
-                                    catch { }
                                 }
                             }
 
@@ -1281,8 +1378,8 @@ namespace Bimmux.RevitDaemon
                         else
                         {
                             // Uncropped 2D views (e.g. DraftingView): prefer symmetric white DetailCurve corner
-                            // anchors (no type duplication), falling back to white TextNote anchors if needed.
-                            anchorsPlaced = TryPlaceWhiteDetailLineAnchors(doc, targetView, pMin, pMax, right, eMaxU - eMinU);
+                            // anchors projected onto the view sketch plane, falling back to white TextNote anchors.
+                            anchorsPlaced = TryPlaceWhiteDetailLineAnchors(doc, targetView, pMin, pMax, right, viewDir, eMaxU - eMinU);
                             if (!anchorsPlaced)
                                 anchorsPlaced = TryPlaceWhiteTextAnchors(doc, targetView, pMin, pMax);
                         }

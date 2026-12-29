@@ -901,23 +901,44 @@ namespace Bimmux.RevitDaemon.Tests
         }
 
         [Theory]
-        [InlineData(true, false, false, 0.12, true)]
-        [InlineData(false, false, false, 0.12, false)] // Sheet or 3D -> never place temporary anchors
-        [InlineData(true, true, false, 0.12, false)]   // Read-only doc -> never mutate
-        [InlineData(true, false, true, 0.12, false)]   // Open transaction -> skip
-        [InlineData(true, false, false, 0.0, false)]   // Zero margin -> skip
-        [InlineData(true, false, false, -0.1, false)]
-        [InlineData(true, false, false, double.NaN, false)]
-        public void CanUseTemporaryExtentPadding_RespectsDocumentAndMarginGuards(
+        [InlineData(true, false, false, false, false, 0.12, true)]
+        [InlineData(false, false, false, false, false, 0.12, false)] // Sheet or 3D -> never place temporary anchors
+        [InlineData(true, true, false, false, false, 0.12, false)]   // Read-only doc -> never mutate
+        [InlineData(true, false, true, false, false, 0.12, false)]   // Open transaction -> skip
+        [InlineData(true, false, false, true, false, 0.12, false)]   // bimmux guard lock protected -> zero transactions
+        [InlineData(true, false, false, false, true, 0.12, false)]   // Workshared doc -> avoid central checkout side effects
+        [InlineData(true, false, false, false, false, 0.0, false)]   // Zero margin -> skip
+        [InlineData(true, false, false, false, false, -0.1, false)]
+        [InlineData(true, false, false, false, false, double.NaN, false)]
+        public void CanUseTemporaryExtentPadding_RespectsDocumentGuardWorksharedAndMarginGuards(
             bool isNonSheet2D,
             bool isReadOnly,
             bool isModifiable,
+            bool isGuardProtected,
+            bool isWorkshared,
             double marginFraction,
             bool expected)
         {
             Assert.Equal(
                 expected,
-                ViewCapturer.CanUseTemporaryExtentPadding(isNonSheet2D, isReadOnly, isModifiable, marginFraction));
+                ViewCapturer.CanUseTemporaryExtentPadding(
+                    isNonSheet2D, isReadOnly, isModifiable, isGuardProtected, isWorkshared, marginFraction));
+        }
+
+        [Fact]
+        public void ProjectPointOntoPlane_ProjectsOffPlane3DPointsStrictlyOntoSketchPlane()
+        {
+            // Horizontal sketch plane at Z = 10 ft, normal +Z -> point at (3, 4, 27) projects to (3, 4, 10)
+            var pPlan = ViewCapturer.ProjectPointOntoPlane((3.0, 4.0, 27.0), (0.0, 0.0, 10.0), (0.0, 0.0, 1.0));
+            Assert.Equal(3.0, pPlan.X, 9);
+            Assert.Equal(4.0, pPlan.Y, 9);
+            Assert.Equal(10.0, pPlan.Z, 9);
+
+            // Vertical section sketch plane at Y = 5 ft, normal (0, -1, 0) -> point at (12, 18, 6) projects to (12, 5, 6)
+            var pSec = ViewCapturer.ProjectPointOntoPlane((12.0, 18.0, 6.0), (0.0, 5.0, 0.0), (0.0, -1.0, 0.0));
+            Assert.Equal(12.0, pSec.X, 9);
+            Assert.Equal(5.0, pSec.Y, 9);
+            Assert.Equal(6.0, pSec.Z, 9);
         }
 
         [Fact]
@@ -972,12 +993,15 @@ namespace Bimmux.RevitDaemon.Tests
             Assert.Equal(-6.0, rightHeads[0].MinY, 4);
             Assert.Equal(6.0, rightHeads[0].MaxY, 4);
 
-            // 2. Top-right corner protrusion: must localize near top-right (NOT down to y=-6 where south wall is!)
-            var topRightViewer = new Rect2D(10.0, -6.0, 33.0, 11.0);
-            var trHeads = DrawingQaEngine.ExtractCalloutHeadRects(topRightViewer, crop);
+            // 2. Top-right corner protrusion on a wide callout: must localize tightly near top-right
+            //    along BOTH vertical and horizontal axes (NOT down to y=-6 and NOT all the way left to x=10!)
+            var wideCrop = new Rect2D(10.0, -6.0, 80.0, 6.0);
+            var topRightViewer = new Rect2D(10.0, -6.0, 88.0, 11.0);
+            var trHeads = DrawingQaEngine.ExtractCalloutHeadRects(topRightViewer, wideCrop);
             Assert.NotEmpty(trHeads);
-            // None of the localized top-right head boxes should reach y = -5 (far below top-right corner)
-            Assert.All(trHeads, r => Assert.True(r.MinY >= -3.0, $"Expected top-right head MinY >= -3, got {r.MinY}"));
+            // band = max(8, 5) = 8 mm -> MinY >= 6 - 8 = -2 and MinX >= 80 - 8 = 72
+            Assert.All(trHeads, r => Assert.True(r.MinY >= -2.5, $"Expected top-right head MinY >= -2.5, got {r.MinY}"));
+            Assert.All(trHeads, r => Assert.True(r.MinX >= 71.5, $"Expected top-right head MinX >= 71.5 on wide crop, got {r.MinX}"));
 
             // 3. Viewer box equal to crop box (no protrusion) -> empty so framed walls are never false-positived
             var noProtrusion = DrawingQaEngine.ExtractCalloutHeadRects(crop, crop);

@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
 using Autodesk.Revit.DB;
+using Autodesk.Revit.DB.Architecture;
 
 namespace Bimmux.RevitDaemon
 {
@@ -1682,8 +1683,11 @@ namespace Bimmux.RevitDaemon
                 {
                     if (el == null || !el.IsValidObject || !el.ViewSpecific || el.OwnerViewId != parentView.Id)
                         continue;
-                    if (!(el is RevisionCloud) && !(el is TextNote) && !(el is IndependentTag) && !(el is SpotDimension))
+                    if (!(el is RevisionCloud) && !(el is TextNote) && !(el is IndependentTag) &&
+                        !(el is RoomTag) && !(el is AreaTag) && !(el is SpotDimension))
+                    {
                         continue;
+                    }
                     BoundingBoxXYZ ebb = null;
                     try { ebb = el.get_BoundingBox(parentView); } catch { }
                     var rect = ProjectBBoxIr(ebb);

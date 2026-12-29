@@ -633,13 +633,14 @@ namespace Bimmux.RevitDaemon
                 return result;
 
             // Corner cases (two adjacent protruding sides): localize head zone tightly around the corner
-            // so a top-right callout bubble does not falsely cover the bottom half of the right edge.
+            // along both axes so a top-right callout bubble does not falsely cover the far opposite end
+            // of the vertical or horizontal crop edge when geometry extraction falls back.
             if (r && t && !l && !b)
             {
                 double band = Math.Max(protrudeRight, protrudeTop);
                 double yLo = Math.Max(v.MinY, c.MaxY - band);
                 result.Add(new Rect2D(c.MaxX, yLo, v.MaxX, v.MaxY));
-                double topX0 = Math.Max(v.MinX, c.MinX);
+                double topX0 = Math.Max(Math.Max(v.MinX, c.MinX), c.MaxX - band);
                 if (c.MaxX - topX0 > tol)
                     result.Add(new Rect2D(topX0, c.MaxY, c.MaxX, v.MaxY));
                 return result;
@@ -649,7 +650,7 @@ namespace Bimmux.RevitDaemon
                 double band = Math.Max(protrudeRight, protrudeBottom);
                 double yHi = Math.Min(v.MaxY, c.MinY + band);
                 result.Add(new Rect2D(c.MaxX, v.MinY, v.MaxX, yHi));
-                double botX0 = Math.Max(v.MinX, c.MinX);
+                double botX0 = Math.Max(Math.Max(v.MinX, c.MinX), c.MaxX - band);
                 if (c.MaxX - botX0 > tol)
                     result.Add(new Rect2D(botX0, v.MinY, c.MaxX, c.MinY));
                 return result;
@@ -659,7 +660,7 @@ namespace Bimmux.RevitDaemon
                 double band = Math.Max(protrudeLeft, protrudeTop);
                 double yLo = Math.Max(v.MinY, c.MaxY - band);
                 result.Add(new Rect2D(v.MinX, yLo, c.MinX, v.MaxY));
-                double topX1 = Math.Min(v.MaxX, c.MaxX);
+                double topX1 = Math.Min(Math.Min(v.MaxX, c.MaxX), c.MinX + band);
                 if (topX1 - c.MinX > tol)
                     result.Add(new Rect2D(c.MinX, c.MaxY, topX1, v.MaxY));
                 return result;
@@ -669,7 +670,7 @@ namespace Bimmux.RevitDaemon
                 double band = Math.Max(protrudeLeft, protrudeBottom);
                 double yHi = Math.Min(v.MaxY, c.MinY + band);
                 result.Add(new Rect2D(v.MinX, v.MinY, c.MinX, yHi));
-                double botX1 = Math.Min(v.MaxX, c.MaxX);
+                double botX1 = Math.Min(Math.Min(v.MaxX, c.MaxX), c.MinX + band);
                 if (botX1 - c.MinX > tol)
                     result.Add(new Rect2D(c.MinX, v.MinY, botX1, c.MinY));
                 return result;
