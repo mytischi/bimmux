@@ -5,8 +5,8 @@ The full list of options is in `bimmux --help` and `bimmux <command> --help`.
 ## Installation
 
 What gets installed (no administrator rights needed):
-- **`bimmux.exe`** (Rust Core CLI: Revit sync, `bimmux clash`, `bimmux audit`, `bimmux verify`, `bimmux render`, `bimmux cockpit`, `bimmux pack-scene`, `bimmux metrics`, `bimmux map`, `bimmux export`, `bimmux mcp`, `bimmux update` + git-style `bimmux-<tool>` plugin dispatch) → `%LOCALAPPDATA%\bimmux\bin` (added to User `PATH`).
-- **Native Rust plugins:** **`bimmux-bimcraft.exe`** (`.bimc` ↔ IR v0.3) and **`bimmux-import.exe`** (OBJ/STL/GLB/glTF + pure-Rust IFC2x3/IFC4/IFC4X3 via `ifc-lite`).
+- **`bimmux.exe`** (Rust Core CLI: Revit sync, `bimmux ping`, `bimmux info`, `bimmux clash`, `bimmux audit`, `bimmux verify`, `bimmux zones`, `bimmux render`, `bimmux cockpit`, `bimmux pack-scene`, `bimmux metrics`, `bimmux map`, `bimmux export`, `bimmux mcp`, `bimmux update` + git-style `bimmux-<tool>` plugin dispatch) → `%LOCALAPPDATA%\bimmux\bin` (added to User `PATH`).
+- **Native Rust plugins:** **`bimmux-bimcraft.exe`** (`.bimc` ↔ IR v0.3/v0.4) and **`bimmux-import.exe`** (OBJ/STL/GLB/glTF + pure-Rust IFC2x3/IFC4/IFC4X3 via `ifc-lite`).
 - **`bimmux-cockpit.exe`** (local-first Tauri 2 + React + axum multi-project 3D Cockpit with WebGPU/WebGL2 viewport, 3D-diff, section box, clash/audit workspace, and `--headless --lan` server).
 - **`Bimmux.RevitDaemon.dll`** + `.addin` manifest for detected **Revit 2024** (`net48`), **Revit 2025**, and **Revit 2026** (`net8.0-windows`).
 - **`bimmux_bridge.rb`** live Ruby bridge for detected **SketchUp 2021–2026**.
@@ -36,6 +36,8 @@ Offline ZIP bundles are published on [GitHub Releases](https://github.com/mytisc
 bimmux doctor
 bimmux targets
 bimmux up --revit 2026
+bimmux --target 2026 ping --json
+bimmux --target 2026 info --json
 bimmux guard lock --doc-pattern "PROD_*"
 bimmux --target 2026 --doc MyModel pull --catalog --out catalog.json
 bimmux --target 2026 --doc MyModel pull --drawings --out model_drawings.ir.json
@@ -44,7 +46,12 @@ bimmux --target 2026 --doc MyModel apply model.ir.json --fallback-types --prune
 bimmux --target 2026 --doc MyModel apply model.ir.json --shared-params shared_params.txt
 bimmux --target 2026 --doc MyModel apply model.ir.json --only "wall_*" --batch-seconds 30
 bimmux --target 2026 --doc MyModel verify model.ir.json --json
+bimmux --target 2026 --doc MyModel verify --drawings --json
+bimmux --target 2026 --doc MyModel verify --drawings model_drawings.ir.json --json
 ```
+`bimmux ping` checks daemon liveness on a background thread without touching the Revit UI thread; `bimmux info` queries live open documents, active view, read-only guard state, and Project Base Point.
+
+Live Revit 2D drawing QA (`bimmux verify --drawings`): read-only safe under `bimmux guard lock`, invokes the live Revit `drawing_qa` RPC (rules **R1–R7**) to check viewport bounds and overlap on sheets (`R1`), viewport title label bounds and overlap (`R2`), uncropped placed plan views (`R3`), 2D annotation collisions (`R4`), openings clipped by view crops (`R5`), tracked tag text drift (`R6`, also using IR `measured_text` when an IR file is passed), and door swing hinge extraction (`R7`, using `--origin` or IR `coord_system.origin`). Exits with code `2` whenever `errors > 0` or `passed` is `false`. Can run standalone without an IR file (`bimmux verify --drawings`) or combined with 3D geometry verification (`bimmux verify --drawings model_drawings.ir.json`).
 
 #### Protecting a model from writes
 
@@ -80,8 +87,9 @@ bimmux map init --dir D:\Studio\RevitFamilies --out .bimmux/family-map.yaml
 # Audit coverage against live Revit (checks loaded families, parameters & type_policy)
 bimmux map check house.bimc --target 2026 --strict
 
-# Convert .bimc -> Scene/BIM IR v0.3 (auto-applies .bimmux/family-map.yaml cascade) and apply to Revit
+# Convert .bimc -> Scene/BIM IR v0.3/v0.4 (auto-applies .bimmux/family-map.yaml cascade) and apply to Revit
 bimmux bimcraft read house.bimc -o house.ir.json
+bimmux bimcraft read house.bimc --drawings -o house_drawings.ir.json
 bimmux --target 2026 --doc MyModel apply house.ir.json --fallback-types
 
 # Optional: verify conversion geometry against BIMCraft's GLB (requires bimcraft-cli or --verify-glb;
@@ -111,12 +119,19 @@ python gen.py | bimmux clash --filter - | bimmux cockpit -
 # Headless zero-Python PNG render for agents & CI (iso / top / plan / front / back / left / right)
 bimmux render curr.ir.json --compare prev.ir.json --clash --view iso --size 1600x1000 --out preview.png
 
-# Deterministic Rust 3D audit + headless render + Revit screenshot
+# Deterministic Rust 3D & 2D drawing audit + headless render + Revit screenshot
 bimmux-rhino read concept.3dm --map mapping.yaml `
   | bimmux audit - --profile bim-ready --prev prev.ir.json --fail-on fail `
   | bimmux --target 2026 apply - --fallback-types
+bimmux audit model_drawings.ir.json --report-only --fail-on fail
 bimmux --target 2026 capture --out revit_3d.png --view iso3d --width 1600
+
+# Derive IPMS 1 (gross exterior) & IPMS 2 (net interior) storey area zones from walls, slabs, and shafts
+bimmux zones derive house.bimc --filter --gross-scheme "IPMS 1 Gross" --net-scheme "IPMS 2 Net" --out house_zones.ir.json
 ```
+When an IR v0.4 file contains `drawings`, `bimmux audit` also runs deterministic pure-geometry 2D drawing layout checks (**B1**, **B2**, **B8**): viewport sheet bounds, missing scale, uncropped placed plans, and pairwise viewport overlap (**B1**); opaque paint-order viewport occlusion (**B2**); and long sheet titles, empty filled-region foreground hatch patterns, and pairwise 2D annotation overlap (**B8**).
+
+`bimmux zones derive` generates closed `kind: "area"` polygons with shaft/void openings (pass `--only-gross`, `--only-net`, or `--above-grade-only` to narrow output, and `--filter` to append zones onto the input IR).
 
 ### 4. Rust 3D Clash Detection (`bimmux clash`)
 ```powershell

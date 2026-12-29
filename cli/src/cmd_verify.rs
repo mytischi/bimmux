@@ -22,8 +22,9 @@ use bimmux_geom::{
 use bimmux_ir::defaults::geometry_defaults;
 use bimmux_ir::expr::eval_visible_cond;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::fmt::Write as _;
 use std::fs;
 use std::path::PathBuf;
 use std::time::UNIX_EPOCH;
@@ -172,6 +173,31 @@ pub struct DrawingsVerifyStatus {
     pub status: String,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DrawingQaSummary {
+    #[serde(default)]
+    pub errors: usize,
+    #[serde(default)]
+    pub warnings: usize,
+    #[serde(default)]
+    pub sheets_checked: usize,
+    #[serde(default)]
+    pub views_checked: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DrawingQaReport {
+    pub ok: bool,
+    pub performed: bool,
+    pub passed: bool,
+    pub document: String,
+    pub summary: DrawingQaSummary,
+    #[serde(default)]
+    pub findings: Vec<Value>,
+    #[serde(default)]
+    pub door_hinges: Vec<Value>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct VerifyReport {
     pub ok: bool,
@@ -184,9 +210,295 @@ pub struct VerifyReport {
     pub summary: VerifySummary,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub drawings: Option<DrawingsVerifyStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub drawing_qa: Option<DrawingQaReport>,
     pub differing: Vec<DifferingElement>,
     pub missing_in_revit: Vec<MissingInRevit>,
     pub skipped: Vec<SkippedElement>,
+}
+
+pub fn resolve_drawing_qa_origin(
+    cli_origin: Option<&str>,
+    ir: Option<&Value>,
+) -> Result<String, CliError> {
+    let raw = cli_origin
+        .or_else(|| {
+            ir.and_then(|doc| doc.get("coord_system"))
+                .and_then(|cs| cs.get("origin"))
+                .and_then(Value::as_str)
+        })
+        .unwrap_or("project_base")
+        .trim()
+        .to_ascii_lowercase();
+    match raw.as_str() {
+        "project_base" | "internal" | "survey" => Ok(raw),
+        _ => Err(CliError::validation(
+            "INVALID_ORIGIN",
+            format!(
+                "--origin must be one of 'project_base', 'internal', or 'survey' (got '{}').",
+                raw
+            ),
+            "Pass --origin project_base, --origin internal, or --origin survey.",
+            None,
+        )),
+    }
+}
+
+pub fn extract_expected_tags_from_ir(ir: &Value) -> Map<String, Value> {
+    let mut expected = Map::new();
+    let Some(items) = ir
+        .get("drawings")
+        .and_then(|d| d.get("items"))
+        .and_then(Value::as_array)
+    else {
+        return expected;
+    };
+    for item in items {
+        if item.get("kind").and_then(Value::as_str) != Some("tag") {
+            continue;
+        }
+        let Some(sync_key) = item
+            .get("sync_key")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let Some(measured) = item
+            .get("measured_text")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        expected.insert(sync_key.to_string(), Value::String(measured.to_string()));
+    }
+    expected
+}
+
+pub fn parse_drawing_qa_result(result: &Value) -> Result<DrawingQaReport, CliError> {
+    let obj = result.as_object().ok_or_else(|| {
+        CliError::new(
+            EXIT_INTERNAL,
+            "DRAWING_QA_PARSE_ERROR",
+            "Revit drawing_qa RPC returned a non-object result payload.",
+        )
+    })?;
+
+    let document = obj
+        .get("document")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+
+    let findings = obj
+        .get("findings")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    let door_hinges = obj
+        .get("door_hinges")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    let mut error_findings = 0usize;
+    let mut warning_findings = 0usize;
+    for finding in &findings {
+        let sev = finding
+            .get("severity")
+            .and_then(Value::as_str)
+            .unwrap_or("warning")
+            .trim();
+        if sev.eq_ignore_ascii_case("error") {
+            error_findings += 1;
+        } else {
+            warning_findings += 1;
+        }
+    }
+
+    let summary_obj = obj.get("summary").and_then(Value::as_object);
+    let summary_errors = summary_obj
+        .and_then(|s| s.get("errors"))
+        .and_then(Value::as_u64)
+        .map(|n| n as usize)
+        .unwrap_or(0);
+    let summary_warnings = summary_obj
+        .and_then(|s| s.get("warnings"))
+        .and_then(Value::as_u64)
+        .map(|n| n as usize)
+        .unwrap_or(0);
+    let sheets_checked = summary_obj
+        .and_then(|s| s.get("sheets_checked"))
+        .and_then(Value::as_u64)
+        .map(|n| n as usize)
+        .unwrap_or(0);
+    let views_checked = summary_obj
+        .and_then(|s| s.get("views_checked"))
+        .and_then(Value::as_u64)
+        .map(|n| n as usize)
+        .unwrap_or(0);
+
+    let errors = summary_errors.max(error_findings);
+    let warnings = summary_warnings.max(warning_findings);
+    let raw_passed = obj
+        .get("passed")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let passed = raw_passed && errors == 0;
+
+    Ok(DrawingQaReport {
+        ok: true,
+        performed: true,
+        passed,
+        document,
+        summary: DrawingQaSummary {
+            errors,
+            warnings,
+            sheets_checked,
+            views_checked,
+        },
+        findings,
+        door_hinges,
+    })
+}
+
+pub fn drawing_qa_exit_code(report: &DrawingQaReport) -> u8 {
+    if report.passed && report.summary.errors == 0 {
+        EXIT_OK
+    } else {
+        EXIT_VALIDATION_OR_DIFF
+    }
+}
+
+pub fn attach_drawing_qa(report: &mut VerifyReport, qa: DrawingQaReport) {
+    let qa_passed = drawing_qa_exit_code(&qa) == EXIT_OK;
+    if let Some(ref mut drw) = report.drawings {
+        drw.status = if qa_passed { "passed" } else { "failed" }.to_string();
+    }
+    report.passed = report.passed && qa_passed;
+    report.drawing_qa = Some(qa);
+}
+
+pub fn format_drawing_qa_human(report: &DrawingQaReport) -> String {
+    let mut out = String::new();
+    let status = if drawing_qa_exit_code(report) == EXIT_OK {
+        "PASSED"
+    } else {
+        "FAILED"
+    };
+    let doc_label = if report.document.is_empty() {
+        "<unnamed>"
+    } else {
+        report.document.as_str()
+    };
+    let _ = writeln!(
+        out,
+        "DRAWING QA {} on '{}' (sheets={}, views={}, errors={}, warnings={}, door_hinges={})",
+        status,
+        doc_label,
+        report.summary.sheets_checked,
+        report.summary.views_checked,
+        report.summary.errors,
+        report.summary.warnings,
+        report.door_hinges.len()
+    );
+    if !report.findings.is_empty() {
+        let _ = writeln!(out, "  findings ({}):", report.findings.len());
+        for f in &report.findings {
+            let sev = f
+                .get("severity")
+                .and_then(Value::as_str)
+                .unwrap_or("warning")
+                .to_ascii_uppercase();
+            let rule = f.get("rule").and_then(Value::as_str).unwrap_or("?");
+            let code = f.get("code").and_then(Value::as_str).unwrap_or("FINDING");
+            let msg = f.get("message").and_then(Value::as_str).unwrap_or("");
+            let mut loc_parts: Vec<String> = Vec::new();
+            if let Some(sn) = f
+                .get("sheet_number")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                loc_parts.push(format!("sheet={}", sn));
+            }
+            if let Some(vn) = f
+                .get("view_name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                loc_parts.push(format!("view={}", vn));
+            }
+            if let Some(sk) = f
+                .get("sync_key")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                loc_parts.push(format!("key={}", sk));
+            }
+            if loc_parts.is_empty() {
+                let _ = writeln!(out, "    - [{}] {} {}: {}", sev, rule, code, msg);
+            } else {
+                let _ = writeln!(
+                    out,
+                    "    - [{}] {} {} ({}): {}",
+                    sev,
+                    rule,
+                    code,
+                    loc_parts.join(", "),
+                    msg
+                );
+            }
+        }
+    }
+    if !report.door_hinges.is_empty() {
+        let resolved = report
+            .door_hinges
+            .iter()
+            .filter(|d| {
+                d.get("hinge_xy_mm")
+                    .map(|v| !v.is_null())
+                    .unwrap_or(false)
+            })
+            .count();
+        let _ = writeln!(
+            out,
+            "  door_hinges: {} checked ({} resolved)",
+            report.door_hinges.len(),
+            resolved
+        );
+    }
+    out
+}
+
+fn call_live_drawing_qa(
+    pipe_name: &str,
+    expected_doc: &str,
+    origin: &str,
+    expected_tags: Option<&Map<String, Value>>,
+    timeout_ms: u64,
+) -> Result<DrawingQaReport, CliError> {
+    let mut params = Map::new();
+    params.insert("timeout_ms".to_string(), json!(timeout_ms));
+    params.insert("expected_doc".to_string(), json!(expected_doc));
+    params.insert("origin".to_string(), json!(origin));
+    if let Some(tags) = expected_tags {
+        if !tags.is_empty() {
+            params.insert("expected_tags".to_string(), Value::Object(tags.clone()));
+        }
+    }
+    let resp = pipe::call_pipe(
+        pipe_name,
+        "drawing_qa",
+        Value::Object(params),
+        timeout_ms.saturating_add(5000),
+    )
+    .map_err(pipe_err)?;
+    check_rpc_ok(&resp)?;
+    parse_drawing_qa_result(&resp["result"])
 }
 
 pub fn run_verify(cli: &Cli, args: &VerifyArgs, json_mode: bool) -> Result<u8, CliError> {
@@ -205,6 +517,38 @@ pub fn run_verify(cli: &Cli, args: &VerifyArgs, json_mode: bool) -> Result<u8, C
             "Pass e.g. --volume-tol-pct 0.5.",
             None,
         ));
+    }
+
+    let timeout_ms = args.timeout_ms.max(1000);
+
+    // Standalone live Revit 2D drawing QA (`bimmux verify --drawings`) when no IR input is passed.
+    if args.drawings && args.input.is_none() {
+        let origin = resolve_drawing_qa_origin(args.origin.as_deref(), None)?;
+        let target = pipe::resolve_target(cli.target.as_deref())?;
+        let qa_report = call_live_drawing_qa(
+            &target.meta.pipe_name,
+            cli.doc.as_deref().unwrap_or(""),
+            &origin,
+            None,
+            timeout_ms,
+        )?;
+        if json_mode {
+            let encoded = serde_json::to_string(&qa_report).map_err(|e| {
+                CliError::new(
+                    EXIT_INTERNAL,
+                    "SERIALIZE_ERROR",
+                    format!("Failed serializing drawing_qa report: {}", e),
+                )
+            })?;
+            println!("{}", encoded);
+        } else {
+            print!("{}", format_drawing_qa_human(&qa_report));
+        }
+        return Ok(drawing_qa_exit_code(&qa_report));
+    }
+
+    if let Some(ref origin) = args.origin {
+        let _ = resolve_drawing_qa_origin(Some(origin.as_str()), None)?;
     }
 
     let mut loaded = ir::load_ir(args.input.as_deref())?;
@@ -242,7 +586,6 @@ pub fn run_verify(cli: &Cli, args: &VerifyArgs, json_mode: bool) -> Result<u8, C
         })
         .unwrap_or_default();
 
-    let timeout_ms = args.timeout_ms.max(1000);
     let resp = pipe::call_pipe(
         &target.meta.pipe_name,
         "pull_clash_geometry",
@@ -288,10 +631,30 @@ pub fn run_verify(cli: &Cli, args: &VerifyArgs, json_mode: bool) -> Result<u8, C
         check_materials: !args.no_materials,
     };
 
-    let report = verify_ir_against_revit(&loaded.doc, &snapshot, &opts);
+    let mut report = verify_ir_against_revit(&loaded.doc, &snapshot, &opts);
+
+    if args.drawings {
+        let origin = resolve_drawing_qa_origin(args.origin.as_deref(), Some(&loaded.doc))?;
+        let expected_tags = extract_expected_tags_from_ir(&loaded.doc);
+        let qa_report = call_live_drawing_qa(
+            &target.meta.pipe_name,
+            cli.doc.as_deref().unwrap_or(""),
+            &origin,
+            Some(&expected_tags),
+            timeout_ms,
+        )?;
+        attach_drawing_qa(&mut report, qa_report);
+    }
 
     if json_mode {
-        println!("{}", serde_json::to_string(&report).unwrap());
+        let encoded = serde_json::to_string(&report).map_err(|e| {
+            CliError::new(
+                EXIT_INTERNAL,
+                "SERIALIZE_ERROR",
+                format!("Failed serializing verify report: {}", e),
+            )
+        })?;
+        println!("{}", encoded);
     } else {
         print_verify_human(&report);
     }
@@ -395,6 +758,9 @@ pub fn print_verify_human(report: &VerifyReport) {
             "  drawings: views={}, items={}, status={}",
             drw.views, drw.items, drw.status
         );
+    }
+    if let Some(ref qa) = report.drawing_qa {
+        print!("{}", format_drawing_qa_human(qa));
     }
 }
 
@@ -938,6 +1304,7 @@ pub fn verify_ir_against_revit(
             materials_mismatch,
         },
         drawings,
+        drawing_qa: None,
         differing,
         missing_in_revit,
         skipped,
@@ -3601,5 +3968,243 @@ mod tests {
         let rep_missing = verify_ir_against_revit(&ir, &missing_snap, &VerifyOptions::default());
         assert!(!rep_missing.passed);
         assert_eq!(rep_missing.summary.missing_in_revit, 1);
+    }
+
+    #[test]
+    fn cli_parses_verify_drawings_standalone_and_with_ir() {
+        use crate::cli_args::{command_name, Cli, Commands};
+        use clap::Parser;
+
+        let cli_standalone = Cli::try_parse_from([
+            "bimmux",
+            "--target",
+            "2026",
+            "--doc",
+            "SampleModel",
+            "verify",
+            "--drawings",
+            "--json",
+        ])
+        .unwrap();
+        assert!(cli_standalone.json);
+        assert_eq!(cli_standalone.target.as_deref(), Some("2026"));
+        assert_eq!(cli_standalone.doc.as_deref(), Some("SampleModel"));
+        assert_eq!(command_name(&cli_standalone.command), "drawing_qa");
+        match cli_standalone.command {
+            Commands::Verify(ref v) => {
+                assert!(v.drawings);
+                assert!(v.input.is_none());
+                assert!(v.origin.is_none());
+            }
+            _ => panic!("expected Commands::Verify"),
+        }
+
+        let cli_combined = Cli::try_parse_from([
+            "bimmux",
+            "verify",
+            "--drawings",
+            "--origin",
+            "internal",
+            "model.ir.json",
+        ])
+        .unwrap();
+        assert_eq!(command_name(&cli_combined.command), "verify");
+        match cli_combined.command {
+            Commands::Verify(ref v) => {
+                assert!(v.drawings);
+                assert_eq!(v.input.as_deref(), Some(std::path::Path::new("model.ir.json")));
+                assert_eq!(v.origin.as_deref(), Some("internal"));
+            }
+            _ => panic!("expected Commands::Verify"),
+        }
+    }
+
+    #[test]
+    fn drawing_qa_parse_exit_codes_and_formatting_cover_pass_warn_and_error() {
+        // 1. Clean pass
+        let pass_payload = json!({
+            "ok": true,
+            "passed": true,
+            "document": "SampleHouse",
+            "summary": {
+                "errors": 0,
+                "warnings": 0,
+                "sheets_checked": 2,
+                "views_checked": 5
+            },
+            "findings": [],
+            "door_hinges": [
+                {
+                    "sync_key": "door/D01",
+                    "element_id": 1001,
+                    "level": "Level 1",
+                    "host_wall_sync_key": "wall/W01",
+                    "hinge_xy_mm": [1200.0, 0.0],
+                    "hinge_side": "start"
+                }
+            ]
+        });
+        let pass_rep = parse_drawing_qa_result(&pass_payload).unwrap();
+        assert!(pass_rep.passed);
+        assert_eq!(drawing_qa_exit_code(&pass_rep), EXIT_OK);
+        let pass_text = format_drawing_qa_human(&pass_rep);
+        assert!(pass_text.contains("DRAWING QA PASSED on 'SampleHouse'"));
+        assert!(pass_text.contains("sheets=2, views=5, errors=0, warnings=0, door_hinges=1"));
+        assert!(pass_text.contains("door_hinges: 1 checked (1 resolved)"));
+
+        // 2. Warnings only -> passes (exit 0), prints R4 warning
+        let warn_payload = json!({
+            "ok": true,
+            "passed": true,
+            "document": "SampleHouse",
+            "summary": {
+                "errors": 0,
+                "warnings": 1,
+                "sheets_checked": 1,
+                "views_checked": 3
+            },
+            "findings": [
+                {
+                    "source": "drawing_qa",
+                    "rule": "R4",
+                    "severity": "warning",
+                    "code": "DRAWING_QA_ANNOTATION_OVERLAP",
+                    "view_name": "Level 1",
+                    "sync_key": "item/tag/1",
+                    "message": "Annotations overlap by 4.20 mm2 in view 'Level 1'."
+                }
+            ],
+            "door_hinges": []
+        });
+        let warn_rep = parse_drawing_qa_result(&warn_payload).unwrap();
+        assert!(warn_rep.passed);
+        assert_eq!(warn_rep.summary.warnings, 1);
+        assert_eq!(drawing_qa_exit_code(&warn_rep), EXIT_OK);
+        let warn_text = format_drawing_qa_human(&warn_rep);
+        assert!(warn_text.contains("DRAWING QA PASSED"));
+        assert!(warn_text.contains("[WARNING] R4 DRAWING_QA_ANNOTATION_OVERLAP"));
+
+        // 3. Errors -> fails (exit 2), prints R1 error
+        let err_payload = json!({
+            "ok": true,
+            "passed": false,
+            "document": "SampleHouse",
+            "summary": {
+                "errors": 1,
+                "warnings": 0,
+                "sheets_checked": 1,
+                "views_checked": 2
+            },
+            "findings": [
+                {
+                    "source": "drawing_qa",
+                    "rule": "R1",
+                    "severity": "error",
+                    "code": "DRAWING_QA_VIEWPORT_OUT_OF_SHEET",
+                    "sheet_number": "A-101",
+                    "sync_key": "item/vp/1",
+                    "message": "Viewport extends outside sheet 'A-101'."
+                }
+            ],
+            "door_hinges": []
+        });
+        let err_rep = parse_drawing_qa_result(&err_payload).unwrap();
+        assert!(!err_rep.passed);
+        assert_eq!(err_rep.summary.errors, 1);
+        assert_eq!(drawing_qa_exit_code(&err_rep), EXIT_VALIDATION_OR_DIFF);
+        let err_text = format_drawing_qa_human(&err_rep);
+        assert!(err_text.contains("DRAWING QA FAILED"));
+        assert!(err_text.contains("[ERROR] R1 DRAWING_QA_VIEWPORT_OUT_OF_SHEET"));
+        assert!(err_text.contains("sheet=A-101"));
+
+        // 4. Fail-closed when summary.errors > 0 even if raw passed==true
+        let inconsistent_a = json!({
+            "ok": true,
+            "passed": true,
+            "document": "SampleHouse",
+            "summary": { "errors": 1, "warnings": 0, "sheets_checked": 1, "views_checked": 1 },
+            "findings": [],
+            "door_hinges": []
+        });
+        let rep_a = parse_drawing_qa_result(&inconsistent_a).unwrap();
+        assert!(!rep_a.passed);
+        assert_eq!(drawing_qa_exit_code(&rep_a), EXIT_VALIDATION_OR_DIFF);
+
+        // 5. Fail-closed when passed==false even if summary.errors == 0
+        let inconsistent_b = json!({
+            "ok": true,
+            "passed": false,
+            "document": "SampleHouse",
+            "summary": { "errors": 0, "warnings": 0, "sheets_checked": 1, "views_checked": 1 },
+            "findings": [],
+            "door_hinges": []
+        });
+        let rep_b = parse_drawing_qa_result(&inconsistent_b).unwrap();
+        assert!(!rep_b.passed);
+        assert_eq!(drawing_qa_exit_code(&rep_b), EXIT_VALIDATION_OR_DIFF);
+    }
+
+    #[test]
+    fn drawing_qa_attach_updates_verify_report_and_extracts_expected_tags() {
+        let ir_v04 = json!({
+            "schema_version": "0.4",
+            "units": "mm",
+            "coord_system": { "origin": "survey" },
+            "elements": [
+                { "sync_key": "lvl/1", "kind": "level", "name": "Level 1", "elevation": 0.0 }
+            ],
+            "drawings": {
+                "complete": true,
+                "views": [
+                    { "sync_key": "view/p1", "kind": "floor_plan", "name": "Level 1", "level": "Level 1", "primary": true }
+                ],
+                "items": [
+                    { "sync_key": "item/tag/D1", "kind": "tag", "view_key": "view/p1", "target_key": "door/D1", "at": [100.0, 200.0], "measured_text": "D-01" },
+                    { "sync_key": "item/note/1", "kind": "text_note", "view_key": "view/p1", "at": [0.0, 0.0], "text": "Note", "type_name": "Note 2.5" }
+                ]
+            }
+        });
+
+        let tags = extract_expected_tags_from_ir(&ir_v04);
+        assert_eq!(tags.len(), 1);
+        assert_eq!(tags.get("item/tag/D1").and_then(Value::as_str), Some("D-01"));
+        assert_eq!(
+            resolve_drawing_qa_origin(None, Some(&ir_v04)).unwrap(),
+            "survey"
+        );
+        assert_eq!(
+            resolve_drawing_qa_origin(Some("internal"), Some(&ir_v04)).unwrap(),
+            "internal"
+        );
+        assert!(resolve_drawing_qa_origin(Some("bogus"), None).is_err());
+
+        let snap = RevitVerifySnapshot {
+            document: "DrawingsDoc".to_string(),
+            elements: vec![RevitElementSnapshot {
+                sync_key: "lvl/1".to_string(),
+                element_id: 101,
+                kind: "level".to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut rep = verify_ir_against_revit(&ir_v04, &snap, &VerifyOptions::default());
+        assert!(rep.passed);
+        assert_eq!(rep.drawings.as_ref().unwrap().status, "not_verified");
+
+        let qa_fail = parse_drawing_qa_result(&json!({
+            "ok": true,
+            "passed": false,
+            "document": "DrawingsDoc",
+            "summary": { "errors": 1, "warnings": 0, "sheets_checked": 1, "views_checked": 1 },
+            "findings": [{ "rule": "R3", "severity": "error", "code": "DRAWING_QA_UNCROPPED_PLACED_PLAN", "message": "Uncropped plan" }],
+            "door_hinges": []
+        }))
+        .unwrap();
+
+        attach_drawing_qa(&mut rep, qa_fail);
+        assert!(!rep.passed);
+        assert_eq!(rep.drawings.as_ref().unwrap().status, "failed");
+        assert!(rep.drawing_qa.is_some());
     }
 }

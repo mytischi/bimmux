@@ -122,7 +122,7 @@ python gen.py `
 bimmux render out.ir.json --compare prev.ir.json --clash --view iso --size 1600x1000 --out preview_iso.png
 bimmux clash out.ir.json --catalog catalog.json --fail-on-clash --json
 ```
-- `bimmux audit --profile bim-ready` (native Rust, zero Python) catches `FLOATING_ELEMENT`, `Z_GAP_TO_SLAB`, `WALL_CORNER_GAP`, `DUPLICATE_OVERLAP`, `CLASH_3D`, `CLEAR_HEIGHT` (`exit 2` on fail).
+- `bimmux audit --profile bim-ready` (native Rust, zero Python) catches `FLOATING_ELEMENT`, `Z_GAP_TO_SLAB`, `WALL_CORNER_GAP`, `DUPLICATE_OVERLAP`, `CLASH_3D`, `CLEAR_HEIGHT`, and on IR v0.4 `drawings` also checks 2D layout & annotation rules (`B1`: viewport sheet bounds/overlap/missing scale/uncropped plan; `B2`: opaque viewport occlusion; `B8`: long sheet titles, empty filled-region hatches, and 2D annotation overlaps) (`exit 2` on fail).
 - `bimmux render` (synchronous headless Chromium + WebGPU/Three.js, zero Python, zero Revit) renders any angle (`iso`, `top`/`plan`, `front`, `back`, `left`, `right`), orthographic vertical sections (`--section x=<mm>|y=<mm>` with optional `:+`/`:-` look direction; defaults: `x=<mm>` looks `+X` keeping `X >= mm`, `y=<mm>` looks `+Y` keeping `Y >= mm`), horizontal plan cuts (`--plan-cut <mm>`, looks `-Z` keeping `Z <= mm`), and close-up `--crop u0,v0,u1,v1` (2D in section/plan plane) or `x0,y0,z0,x1,y1,z1` (3D box), with filled material cut caps, `--compare` 3D-diff, and `--clash` overlay so you visually verify geometry before `bimmux apply`.
 
 ### Step D — Optional Opt-In Extras (`extras/*`, not installed in core by default)
@@ -168,13 +168,16 @@ Levels, grids, and Project Base Point:
 - BIMCraft: draw a curtain wall and place the door or window in it; `bimmux-bimcraft` writes the grid and cells to IR v0.3. Wall user parameters starting with `mullion__`, `panel__`, or `panel__<type>__` map to `curtain.mullion_parameters`, `curtain.panel_parameters`, and `curtain.panel_parameters_by_type` without the prefix (and round-trip back on `bimcraft write`); in `<type>` write `plus` for `+`, `minus` for `-`, and `_` for any other character except letters, digits, and spaces.
 - IR: wall `curtain` (with optional `mullion_parameters`, `panel_parameters`, and per-type `panel_parameters_by_type` overlaying `panel_parameters` on non-insert panels; `--shared-params` binds them automatically), door/window instance `cell`, family `hosting: "curtain_panel"`. The cell sets the door size.
 
-### Step E — Post-Apply Geometry Verification (`bimmux verify`) & Revit Screenshot
+### Step E — Post-Apply Geometry & Live Drawing QA Verification (`bimmux verify`) & Revit Screenshot
 ```powershell
 bimmux --target 2026 --doc MyModel verify model.ir.json --json
 bimmux --target 2026 --doc MyModel verify model.ir.json --bbox-tol-mm 1.0 --volume-tol-pct 0.5
+bimmux --target 2026 --doc MyModel verify --drawings --json
+bimmux --target 2026 --doc MyModel verify --drawings model_drawings.ir.json --origin project_base --json
 bimmux --target 2026 --doc MyModel capture --out revit_3d.png --view iso3d --width 1600
 ```
 - `bimmux verify` is read-only (works under `bimmux guard lock`). It matches live Revit elements against the IR by `sync_key` and checks project-coordinate bounding box (default `--bbox-tol-mm 1.0`, accounting for shifted Project Base Point), volume (default `--volume-tol-pct 0.5`, supporting wall joins, hosted openings, curtain walls/panels, and sum or union of joined bodies), materials (disable with `--no-materials`), and presence (missing in Revit or empty body). Non-solid kinds (`level`, `grid`, `room`, `area`) and library families whose geometry the IR does not know are listed in `skipped` and never counted as matching. Exits `2` on any mismatch.
+- `bimmux verify --drawings` invokes the live Revit `drawing_qa` RPC (rules **R1–R7**, read-only safe under `bimmux guard lock`): viewport bounds & overlap (`R1`), viewport title label bounds & overlap (`R2`), uncropped placed plan views (`R3`), 2D annotation overlaps (`R4`), crop-clipped doors/windows (`R5`), tracked tag text drift (`R6`, also checking IR `measured_text` when an IR file is passed), and door swing hinge extraction (`R7`, using `--origin` or IR `coord_system.origin`). Omit the positional IR path for fast standalone live drawing QA, or pass an IR file to combine 3D verification and live `drawing_qa`. Exits `2` whenever `errors > 0` or `passed` is `false`.
 - `bimmux capture` takes a native Revit 3D PNG screenshot; pass `--sync-keys key1,key2` to frame a tight `SectionBox` around just-modified elements.
 
 ---

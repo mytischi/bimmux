@@ -1124,3 +1124,103 @@ def test_drafting_bbox_expands_for_text_note_width_height_and_align() -> None:
     assert dbb_right is not None
     assert abs(dbb_right[2] - 500.0) < 1e-6
     assert abs(dbb_right[0] - (500.0 - expected_right_w * 10.0)) < 1e-6
+
+
+def test_live_drawings_qa_runner_revit_target_pass_and_fail(tmp_path: Path) -> None:
+    """Verify --revit-target invokes `bimmux --target ... verify --drawings --json` cleanly."""
+    import live_drawings_visual_qa as qa_runner  # type: ignore
+
+    # Fake bimmux shim script emitting a controlled drawing_qa JSON payload.
+    def _make_shim(name: str, payload: dict, exit_code: int) -> Path:
+        py_script = tmp_path / f"{name}.py"
+        py_script.write_text(
+            "import json, sys\n"
+            "args = sys.argv[1:]\n"
+            "assert '--target' in args and 'verify' in args and '--drawings' in args and '--json' in args, args\n"
+            f"print(json.dumps({payload!r}))\n"
+            f"raise SystemExit({exit_code})\n",
+            encoding="utf-8",
+        )
+        if sys.platform == "win32":
+            shim = tmp_path / f"{name}.cmd"
+            shim.write_text(f'@"{sys.executable}" "{py_script}" %*\n', encoding="utf-8")
+        else:
+            shim = tmp_path / f"{name}.sh"
+            shim.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{py_script}" "$@"\n', encoding="utf-8")
+            shim.chmod(0o755)
+        return shim
+
+    pass_shim = _make_shim(
+        "bimmux_pass",
+        {
+            "ok": True,
+            "performed": True,
+            "passed": True,
+            "document": "SampleModel",
+            "summary": {"errors": 0, "warnings": 1, "sheets_checked": 2, "views_checked": 4},
+            "findings": [
+                {
+                    "rule": "R4",
+                    "severity": "warning",
+                    "code": "DRAWING_QA_ANNOTATION_OVERLAP",
+                    "message": "Minor overlap",
+                }
+            ],
+            "door_hinges": [],
+        },
+        0,
+    )
+    out_pass = tmp_path / "pass_report.json"
+    rc_pass = qa_runner.main(
+        [
+            "--bimmux-bin",
+            str(pass_shim),
+            "--revit-target",
+            "2026",
+            "--revit-doc",
+            "SampleModel",
+            "--out-report",
+            str(out_pass),
+        ]
+    )
+    assert rc_pass == 0
+    rep_pass = json.loads(out_pass.read_text(encoding="utf-8"))
+    assert rep_pass["passed"] is True
+    assert rep_pass["checks"][0]["id"] == "R1_R7_REVIT_DRAWING_QA"
+    assert len(rep_pass["warnings"]) == 1
+
+    fail_shim = _make_shim(
+        "bimmux_fail",
+        {
+            "ok": True,
+            "performed": True,
+            "passed": False,
+            "document": "SampleModel",
+            "summary": {"errors": 1, "warnings": 0, "sheets_checked": 1, "views_checked": 2},
+            "findings": [
+                {
+                    "rule": "R1",
+                    "severity": "error",
+                    "code": "DRAWING_QA_VIEWPORT_OUT_OF_SHEET",
+                    "message": "Viewport extends outside sheet",
+                }
+            ],
+            "door_hinges": [],
+        },
+        2,
+    )
+    out_fail = tmp_path / "fail_report.json"
+    rc_fail = qa_runner.main(
+        [
+            "--bimmux-bin",
+            str(fail_shim),
+            "--revit-target",
+            "2026",
+            "--out-report",
+            str(out_fail),
+        ]
+    )
+    assert rc_fail == 1
+    rep_fail = json.loads(out_fail.read_text(encoding="utf-8"))
+    assert rep_fail["passed"] is False
+    assert any("DRAWING_QA_VIEWPORT_OUT_OF_SHEET" in f for f in rep_fail["failures"])
