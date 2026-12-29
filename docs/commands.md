@@ -51,7 +51,7 @@ bimmux --target 2026 --doc MyModel verify --drawings model_drawings.ir.json --js
 ```
 `bimmux ping` checks daemon liveness on a background thread without touching the Revit UI thread; `bimmux info` queries live open documents, active view, read-only guard state, and Project Base Point.
 
-Live Revit 2D drawing QA (`bimmux verify --drawings`): read-only safe under `bimmux guard lock`, invokes the live Revit `drawing_qa` RPC (rules **R1–R7**) to check viewport bounds and overlap on sheets (`R1`), viewport title label bounds and overlap (`R2`), uncropped placed plan views (`R3`), 2D annotation collisions (`R4`), openings clipped by view crops (`R5`), tracked tag text drift (`R6`, also using IR `measured_text` when an IR file is passed), and door swing hinge extraction (`R7`, using `--origin` or IR `coord_system.origin`). Exits with code `2` whenever `errors > 0` or `passed` is `false`. Can run standalone without an IR file (`bimmux verify --drawings`) or combined with 3D geometry verification (`bimmux verify --drawings model_drawings.ir.json`).
+Live Revit 2D drawing QA (`bimmux verify --drawings`): read-only safe under `bimmux guard lock`, invokes the live Revit `drawing_qa` RPC (rules **R1–R8**) to check viewport bounds and overlap on sheets (`R1`), viewport title label bounds and overlap (`R2`), uncropped placed plan views (`R3`), 2D annotation collisions (`R4`), openings clipped by view crops (`R5`), tracked tag text drift (`R6`, also using IR `measured_text` when an IR file is passed), door swing hinge extraction (`R7`, using `--origin` or IR `coord_system.origin`), and callout head overlaps with walls/annotations (`R8`). Exits with code `2` whenever `errors > 0` or `passed` is `false`. Can run standalone without an IR file (`bimmux verify --drawings`) or combined with 3D geometry verification (`bimmux verify --drawings model_drawings.ir.json`).
 
 #### Protecting a model from writes
 
@@ -188,7 +188,7 @@ For hosts without a shell. Exposes 4 compact tools (`bimmux_status`, `bimmux_syn
   - `inspect_6view` and `revit_capture`
   - `pull` (`catalog: true` or out-of-band IR/drawings written to `out_path` with `drawings`, `categories`, `tracked_only`, `include_links`, `quantities`, `origin`)
   - `clash` (offline `ir_path`, `set_a`/`set_b`, incremental `base_ir_path`, live `revit: true`, `gaps`, `bcf_path`/`html_path`/`csv_path`)
-  - `verify` (3D geometry verification and/or standalone live `drawing_qa` RPC R1–R7 via `drawings: true`, `origin`, `bbox_tol_mm`, `volume_tol_pct`, `no_materials`, `timeout_ms`)
+  - `verify` (3D geometry verification and/or standalone live `drawing_qa` RPC R1–R8 via `drawings: true`, `origin`, `bbox_tol_mm`, `volume_tol_pct`, `no_materials`, `timeout_ms`)
   - `metrics` (`preset`, `prev_ir_path`, `source_scope`, `only`, `no_keys`, `fail_on`)
   - `zones` (`bimmux zones derive` written out-of-band to `out_path` with `filter`, `gross_scheme`, `net_scheme`, `only_gross`, `only_net`, `above_grade_only`)
   - `guard` (read-only `bimmux guard status`)
