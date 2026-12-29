@@ -5319,3 +5319,220 @@ fn native_drafting_view_base_surgical_update_and_prune_preserves_untracked() {
     assert_eq!(untracked["guid"], untracked_guid);
     assert_eq!(untracked["name"], "User Native Drafting");
 }
+
+#[test]
+fn russian_sheet_drawn_by_priority_prefers_chertil_over_razrabotal_both_orders() {
+    // Regression: Russian Revit sheets carry BOTH `"Чертил"` (SHEET_DRAWN_BY) AND
+    // `"Разработал"` (SHEET_DESIGNED_BY, default "Проектировщик"). Because "Разработал"
+    // sorts before "Чертил" in BTreeMap, "Чертил" must win via explicit priority regardless
+    // of key insertion/sort order.
+    let build_ir = |params_a: Value, params_b: Value, params_c: Value, params_d: Value| {
+        json!({
+            "schema_version": "0.4",
+            "units": "mm",
+            "source": { "id": "revit:ru_sheet_priority" },
+            "elements": [
+                { "sync_key": "lvl/1", "kind": "level", "name": "Level 1", "elevation": 0.0 }
+            ],
+            "drawings": {
+                "views": [
+                    {
+                        "sync_key": "revit/sheet/A101",
+                        "kind": "sheet",
+                        "number": "A101",
+                        "name": "Order Razrabotal First",
+                        "width_mm": 420.0,
+                        "height_mm": 297.0,
+                        "parameters": params_a
+                    },
+                    {
+                        "sync_key": "revit/sheet/A102",
+                        "kind": "sheet",
+                        "number": "A102",
+                        "name": "Order Chertil First",
+                        "width_mm": 420.0,
+                        "height_mm": 297.0,
+                        "parameters": params_b
+                    },
+                    {
+                        "sync_key": "revit/sheet/A103",
+                        "kind": "sheet",
+                        "number": "A103",
+                        "name": "English Overrides Russian",
+                        "width_mm": 420.0,
+                        "height_mm": 297.0,
+                        "parameters": params_c
+                    },
+                    {
+                        "sync_key": "revit/sheet/A104",
+                        "kind": "sheet",
+                        "number": "A104",
+                        "name": "Fallback Only",
+                        "width_mm": 420.0,
+                        "height_mm": 297.0,
+                        "parameters": params_d
+                    }
+                ],
+                "items": []
+            }
+        })
+    };
+
+    // Order 1: "Разработал" inserted before "Чертил", "Утвердил" before "Проверил"
+    let mut map_a = serde_json::Map::new();
+    map_a.insert("Разработал".to_string(), json!("Проектировщик"));
+    map_a.insert("Чертил".to_string(), json!("QA Engineer"));
+    map_a.insert("Утвердил".to_string(), json!("Утверждающий"));
+    map_a.insert("Проверил".to_string(), json!("QA Reviewer"));
+
+    // Order 2: Reverse insertion ("Чертил" before "Разработал", "Проверил" before "Утвердил")
+    let mut map_b = serde_json::Map::new();
+    map_b.insert("Чертил".to_string(), json!("QA Engineer"));
+    map_b.insert("Разработал".to_string(), json!("Проектировщик"));
+    map_b.insert("Проверил".to_string(), json!("QA Reviewer"));
+    map_b.insert("Утвердил".to_string(), json!("Утверждающий"));
+
+    // Order 3: snake_case English beats Russian "Чертил" / "Проверил"
+    let map_c = json!({
+        "drawn_by": "Lead Author",
+        "Чертил": "QA Engineer",
+        "Разработал": "Проектировщик",
+        "checked_by": "Lead Checker",
+        "Проверил": "QA Reviewer",
+        "Утвердил": "Утверждающий"
+    });
+
+    // Order 4: Fallback only ("Разработал" and "Утвердил" when higher-priority keys absent)
+    let map_d = json!({
+        "Разработал": "Fallback Designer",
+        "Утвердил": "Fallback Approver"
+    });
+
+    let ir = build_ir(Value::Object(map_a), Value::Object(map_b), map_c, map_d);
+    let res = convert_ir_to_bimc_project_with_diagnostics(&ir, None, None).unwrap();
+    let proj = &res.project;
+    let elems = proj["elements"].as_object().unwrap();
+    let lib = proj["library"].as_object().unwrap();
+
+    let param_guid = |want_name: &str| -> String {
+        lib.values()
+            .find(|e| e["kind"] == "parameter" && e["name"] == want_name)
+            .and_then(|e| e["guid"].as_str())
+            .unwrap_or_else(|| panic!("missing library parameter entry for '{want_name}'"))
+            .to_string()
+    };
+    let drawn_guid = param_guid("Drawn By");
+    let checked_guid = param_guid("Checked By");
+
+    let sheet_by_num = |num: &str| -> &Value {
+        elems
+            .values()
+            .find(|e| e["category"] == "sheet" && e["number"] == num)
+            .unwrap_or_else(|| panic!("missing sheet {num}"))
+    };
+
+    for num in ["A101", "A102"] {
+        let sh = sheet_by_num(num);
+        assert_eq!(
+            sh["params"][&drawn_guid], "QA Engineer",
+            "sheet {num}: 'Чертил' must win over 'Разработал'"
+        );
+        assert_eq!(
+            sh["params"][&checked_guid], "QA Reviewer",
+            "sheet {num}: 'Проверил' must win over 'Утвердил'"
+        );
+    }
+
+    let sh_en = sheet_by_num("A103");
+    assert_eq!(sh_en["params"][&drawn_guid], "Lead Author");
+    assert_eq!(sh_en["params"][&checked_guid], "Lead Checker");
+
+    let sh_fb = sheet_by_num("A104");
+    assert_eq!(sh_fb["params"][&drawn_guid], "Fallback Designer");
+    assert_eq!(sh_fb["params"][&checked_guid], "Fallback Approver");
+}
+
+#[test]
+fn extract_sheet_reads_format23_native_date_fallback_into_sheet_issue_date() {
+    let proj = json!({
+        "format": 23,
+        "name": "Format23 Sheet Date Test",
+        "uid": 95400,
+        "next_id": 100100,
+        "units": "mm",
+        "materials": {},
+        "types": { "wall": {}, "floor": {}, "door": {}, "window": {}, "column": {}, "roof": {}, "ceiling": {}, "railing": {}, "toposolid": {} },
+        "families": {},
+        "library": {
+            "1": { "kind": "parameter", "name": "Sheet Issue Date", "guid": "p-issue-date" }
+        },
+        "parameters": {},
+        "elements": {
+            "100001": {
+                "guid": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1",
+                "category": "sheet",
+                "number": "A201",
+                "name": "Native Date Only",
+                "size": "A3",
+                "orientation": "landscape",
+                "date": "2026-09-15"
+            },
+            "100002": {
+                "guid": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa2",
+                "category": "sheet",
+                "number": "A202",
+                "name": "Param Wins Over Native Date",
+                "size": "A3",
+                "orientation": "landscape",
+                "date": "2026-09-15",
+                "params": {
+                    "p-issue-date": "2026-10-01"
+                }
+            },
+            "100003": {
+                "guid": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa3",
+                "category": "sheet",
+                "number": "A203",
+                "name": "Legacy Fields DATE Preserved",
+                "size": "A3",
+                "orientation": "landscape",
+                "date": "2026-09-15",
+                "fields": {
+                    "DATE": "2026-08-20"
+                }
+            }
+        }
+    });
+
+    let ir = convert_bimc_project_with_drawings(
+        &proj,
+        None,
+        None,
+        "internal",
+        None,
+        false,
+        true,
+        None,
+    )
+    .unwrap();
+    let views = ir["drawings"]["views"].as_array().unwrap();
+
+    let s201 = views.iter().find(|v| v["number"] == "A201").expect("A201");
+    assert_eq!(
+        s201["parameters"]["Sheet Issue Date"], "2026-09-15",
+        "FORMAT 23+ sheet.date must populate Sheet Issue Date when params/fields are absent"
+    );
+
+    let s202 = views.iter().find(|v| v["number"] == "A202").expect("A202");
+    assert_eq!(
+        s202["parameters"]["Sheet Issue Date"], "2026-10-01",
+        "explicit params['Sheet Issue Date'] must take precedence over sheet.date"
+    );
+
+    let s203 = views.iter().find(|v| v["number"] == "A203").expect("A203");
+    assert_eq!(s203["parameters"]["DATE"], "2026-08-20");
+    assert!(
+        s203["parameters"].get("Sheet Issue Date").is_none(),
+        "when legacy fields['DATE'] is set, sheet.date fallback should not duplicate it"
+    );
+}

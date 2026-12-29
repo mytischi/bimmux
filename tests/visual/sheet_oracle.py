@@ -978,24 +978,99 @@ def _collect_elements_xy_bbox_mm(ir_doc: Mapping[str, Any], to_mm: float) -> tup
     return (min(xs), min(ys), max(xs), max(ys))
 
 
+DEFAULT_TEXT_NOTE_SIZE_MM = 2.5
+
+
 def _collect_drafting_bbox_mm(
     view_key: str,
     items: Sequence[Mapping[str, Any]],
     to_mm: float,
+    scale: float = 1.0,
+    text_sizes_mm: Mapping[str, float] | None = None,
 ) -> tuple[float, float, float, float] | None:
     xs: list[float] = []
     ys: list[float] = []
+
+    def add_mm(x_mm: float, y_mm: float) -> None:
+        if math.isfinite(x_mm) and math.isfinite(y_mm):
+            xs.append(x_mm)
+            ys.append(y_mm)
 
     def add_p2(pt: Any) -> None:
         if isinstance(pt, list) and len(pt) == 2:
             try:
                 x = float(pt[0]) * to_mm
                 y = float(pt[1]) * to_mm
-                if math.isfinite(x) and math.isfinite(y):
-                    xs.append(x)
-                    ys.append(y)
+                add_mm(x, y)
             except (TypeError, ValueError):
                 pass
+
+    def add_text_note_extent(item: Mapping[str, Any]) -> None:
+        at = item.get("at")
+        if not (isinstance(at, list) and len(at) == 2):
+            return
+        try:
+            ax = float(at[0]) * to_mm
+            ay = float(at[1]) * to_mm
+        except (TypeError, ValueError):
+            return
+        if not (math.isfinite(ax) and math.isfinite(ay)):
+            return
+
+        raw_text = item.get("text")
+        if not isinstance(raw_text, str) or not raw_text.strip():
+            return
+        lines = raw_text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+        line_count = max(1, len(lines))
+        char_count = max((len(line) for line in lines), default=0)
+        if char_count <= 0:
+            return
+
+        size_mm = _to_positive_float(item.get("size_mm"))
+        if size_mm is None and text_sizes_mm:
+            type_name = str(item.get("type_name") or "").strip()
+            if type_name:
+                size_mm = _to_positive_float(text_sizes_mm.get(type_name))
+        if size_mm is None:
+            size_mm = DEFAULT_TEXT_NOTE_SIZE_MM
+
+        eff_scale = (
+            float(scale)
+            if isinstance(scale, (int, float)) and not isinstance(scale, bool) and math.isfinite(scale) and scale > 0.0
+            else 1.0
+        )
+        text_w_mm = char_count * 0.65 * size_mm * eff_scale
+        text_h_mm = line_count * 1.4 * size_mm * eff_scale
+
+        align_raw = str(item.get("align") or "").strip().lower()
+        if "center" in align_raw or "centre" in align_raw:
+            lx0, lx1 = -0.5 * text_w_mm, 0.5 * text_w_mm
+        elif "right" in align_raw:
+            lx0, lx1 = -text_w_mm, 0.0
+        else:
+            lx0, lx1 = 0.0, text_w_mm
+
+        if "bottom" in align_raw:
+            ly0, ly1 = 0.0, text_h_mm
+        elif "top" in align_raw:
+            ly0, ly1 = -text_h_mm, 0.0
+        else:
+            ly0, ly1 = -0.5 * text_h_mm, 0.5 * text_h_mm
+
+        raw_angle = item.get("angle_deg", 0.0)
+        try:
+            angle_deg = float(raw_angle) if raw_angle is not None else 0.0
+        except (TypeError, ValueError):
+            angle_deg = 0.0
+        if not math.isfinite(angle_deg):
+            angle_deg = 0.0
+        rad = math.radians(angle_deg)
+        cos_a, sin_a = math.cos(rad), math.sin(rad)
+
+        for dx, dy in ((lx0, ly0), (lx1, ly0), (lx1, ly1), (lx0, ly1)):
+            rx = ax + dx * cos_a - dy * sin_a
+            ry = ay + dx * sin_a + dy * cos_a
+            add_mm(rx, ry)
 
     def add_c2(c: Any) -> None:
         if not isinstance(c, dict):
@@ -1040,6 +1115,11 @@ def _collect_drafting_bbox_mm(
         add_p2(item.get("at"))
         add_p2(item.get("end"))
         add_p2(item.get("line_at"))
+        leader = item.get("leader")
+        if isinstance(leader, Mapping):
+            add_p2(leader.get("to"))
+        if str(item.get("kind", "")).lower() == "text_note":
+            add_text_note_extent(item)
         for c in item.get("curves") or []:
             add_c2(c)
         for lp in item.get("loops") or []:
@@ -1087,6 +1167,13 @@ def extract_sheet_viewports_from_ir(
     sheet_w = float(sheet["width_mm"])
     sheet_h = float(sheet["height_mm"])
     model_fallback_bb = _collect_elements_xy_bbox_mm(ir_doc, to_mm)
+    text_sizes_mm: dict[str, float] = {}
+    for ann_type in ir_doc.get("annotation_types") or []:
+        if isinstance(ann_type, Mapping) and str(ann_type.get("kind", "")).lower() == "text":
+            t_name = str(ann_type.get("name") or "").strip()
+            t_size = _to_positive_float(ann_type.get("size_mm"))
+            if t_name and t_size is not None:
+                text_sizes_mm[t_name] = t_size
 
     rois: list[ViewportROI] = []
     for item in items:
@@ -1142,7 +1229,13 @@ def extract_sheet_viewports_from_ir(
                 model_w_mm = math.hypot(float(end[0]) - float(start[0]), float(end[1]) - float(start[1])) * to_mm
                 model_h_mm = abs(float(z_range[1]) - float(z_range[0])) * to_mm
         elif kind == "drafting":
-            dbb = _collect_drafting_bbox_mm(v_key, items, to_mm)
+            dbb = _collect_drafting_bbox_mm(
+                v_key,
+                items,
+                to_mm,
+                scale=scale_f,
+                text_sizes_mm=text_sizes_mm,
+            )
             if dbb is not None:
                 model_w_mm = max(1.0, dbb[2] - dbb[0])
                 model_h_mm = max(1.0, dbb[3] - dbb[1])
