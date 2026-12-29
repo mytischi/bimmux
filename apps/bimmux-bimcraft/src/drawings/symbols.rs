@@ -1,10 +1,11 @@
 //! BIMCraft `Annotation` (`category: "annotation"`, excluding sheet title blocks) <-> IR v0.4
 //! `DrawingItem::AnnotationSymbol` conversion and surgical `--base` patching.
 //!
-//! Supports placement in plan, section/elevation, detail, and sheet views while respecting each
+//! Supports placement in plan, section/elevation, detail, drafting, and sheet views while respecting each
 //! view's coordinate frame and angle convention (Spec §3):
 //! - Plan / plan-detail: shifted & rotated by `coord_system`, scaled by document `units`
 //! - Section / elevation / section-detail: X unshifted, Y shifted by `origin.z`, angle unrotated
+//! - Drafting: 1:1 view-local mm, NEVER shifted or rotated by `coord_system`
 //! - Sheet: paper mm, NEVER shifted, rotated, or scaled by `units`
 
 use crate::drawings::identity::{resolve_export_identity, DrawingSidecar};
@@ -38,7 +39,7 @@ fn shift_point_for_export(p: [f64; 2], frame: ViewFrameKind, origin_shift: [f64;
     match frame {
         ViewFrameKind::Plan => [p[0] - origin_shift[0], p[1] - origin_shift[1]],
         ViewFrameKind::Section => [p[0], p[1] - origin_shift[2]],
-        ViewFrameKind::Sheet => p,
+        ViewFrameKind::Drafting | ViewFrameKind::Sheet => p,
     }
 }
 

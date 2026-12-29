@@ -802,7 +802,8 @@ fn ensure_title_block_family_and_type(
                 { "name": "Sheet Width", "kind": "length", "value": w },
                 { "name": "Sheet Height", "kind": "length", "value": h },
                 { "name": "Drawn By", "kind": "text", "instance": true, "value": "" },
-                { "name": "Checked By", "kind": "text", "instance": true, "value": "" }
+                { "name": "Checked By", "kind": "text", "instance": true, "value": "" },
+                { "name": "Sheet Issue Date", "kind": "text", "instance": true, "value": "" }
             ],
             "types": {
                 type_name: {
@@ -1406,11 +1407,12 @@ pub fn apply_sheet(
         };
 
         for (k, scalar) in &effective_params {
-            // BIMCraft's built-in `Sheet Issue Date` title block label reads `sheet.fields["DATE"]`
-            // (falling back to today's date when absent). Mirror non-empty dates there so exports
-            // render the sheet's actual issue date.
+            // Mirror non-empty `Sheet Issue Date` onto both native `sheet.date` (FORMAT 23+ built-in
+            // `Date` label) and FORMAT 22 `sheet.fields["DATE"]` while keeping the `Sheet Issue Date`
+            // sheet parameter for the synthesized starter title block label.
             if k == "Sheet Issue Date" {
                 if let Some(date_str) = scalar.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    rec.insert("date".to_string(), json!(date_str));
                     let fields_map = rec
                         .entry("fields".to_string())
                         .or_insert_with(|| Value::Object(Map::new()));
@@ -1824,7 +1826,7 @@ pub fn apply_viewport(
             "filter": "bimmux-bimcraft",
             "level": "warn",
             "code": "BIMCRAFT_DRAWING_UNSUPPORTED",
-            "message": format!("Skipped viewport '{sync_key}': target view '{view_key}' is unsupported in BIMCraft (e.g. drafting view)."),
+            "message": format!("Skipped viewport '{sync_key}': target view '{view_key}' is unsupported in BIMCraft."),
             "metrics": { "sync_key": sync_key, "kind": "viewport", "view_key": view_key }
         }));
         return Ok(None);
@@ -1942,10 +1944,10 @@ pub fn apply_viewport(
 
     // BIMCraft invariant: `detail_number` is ONLY valid as a positive integer (>= 1) on a `section`
     // viewport and unique per sheet. Validate both explicit IR values and any retained `--base` value
-    // when IR omits `detail_number`. For `elevation` and `detail` viewports where IR passes a
-    // positive `detail_number`, backfill the target view's `number` (when unset and unique) and
-    // format `title_text` with `{n} {View Name}` when no explicit title text was supplied, and emit
-    // a clear diagnostic noting BIMCraft's limitation on non-section callout bubbles.
+    // when IR omits `detail_number`. For `elevation`, `detail`, and `drafting` viewports where IR
+    // passes a positive `detail_number`, backfill the target view's `number` (when unset and unique)
+    // and format `title_text` with `{n} {View Name}` when no explicit title text was supplied, and
+    // emit a clear diagnostic noting BIMCraft's limitation on non-section viewports.
     let target_cat = bimc_element_category_by_guid(project, &want_view_guid).map(str::to_string);
     let target_is_section = target_cat.as_deref() == Some("section");
     let mut non_section_detail_number: Option<u64> = None;
@@ -1953,15 +1955,17 @@ pub fn apply_viewport(
     let mut validate_detail_number = |n: u64, from_ir: bool, diagnostics: &mut Vec<Value>| -> Option<u64> {
         if n == 0 || !target_is_section {
             let cat_label = target_cat.as_deref().unwrap_or("view");
-            if from_ir && n > 0 && matches!(target_cat.as_deref(), Some("elevation" | "detail")) {
+            let is_numbered_non_section =
+                matches!(target_cat.as_deref(), Some("elevation" | "detail" | "drafting"));
+            if from_ir && n > 0 && is_numbered_non_section {
                 non_section_detail_number = Some(n);
             }
-            let level = if from_ir && n > 0 && matches!(target_cat.as_deref(), Some("elevation" | "detail")) {
+            let level = if from_ir && n > 0 && is_numbered_non_section {
                 "warn"
             } else {
                 "info"
             };
-            let msg = if matches!(target_cat.as_deref(), Some("elevation" | "detail")) && n > 0 {
+            let msg = if is_numbered_non_section && n > 0 {
                 format!(
                     "Omitted viewport.detail_number={n} on {cat_label} viewport '{sync_key}': BIMCraft Model::check() permits Viewport.detail_number on section viewports only; populated {cat_label}.number and viewport title_text instead (note: BIMCraft callout/elevation marks do not render '{n}/<sheet>' inside bubbles)."
                 )
@@ -2013,9 +2017,9 @@ pub fn apply_viewport(
             .and_then(|n| validate_detail_number(n, true, diagnostics)),
     };
 
-    // When IR supplied a positive `detail_number` on an `elevation` or `detail` viewport,
-    // backfill the target view's own `number` field if currently empty (respecting BIMCraft
-    // elevation number uniqueness).
+    // When IR supplied a positive `detail_number` on an `elevation`, `detail`, or `drafting`
+    // viewport, backfill the target view's own `number` field if currently empty (respecting
+    // BIMCraft elevation number uniqueness).
     if let Some(n) = non_section_detail_number {
         let num_str = n.to_string();
         if let Some(target_id) = find_element_id_by_guid(project, &want_view_guid) {
@@ -2164,9 +2168,9 @@ pub fn apply_viewport(
         rec
     };
 
-    // Preserve the detail number in the rendered viewport title on `elevation` and `detail`
-    // viewports (matching BIMCraft's section viewport convention `{n} {View Name}`) when no
-    // explicit custom title text was supplied by IR or already set on `--base`.
+    // Preserve the detail number in the rendered viewport title on `elevation`, `detail`, and
+    // `drafting` viewports (matching BIMCraft's section viewport convention `{n} {View Name}`)
+    // when no explicit custom title text was supplied by IR or already set on `--base`.
     if let Some(n) = non_section_detail_number {
         let base_has_custom_title = existing_rec
             .and_then(|b| b.get("title_text"))

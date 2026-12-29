@@ -1319,5 +1319,211 @@ def test_bimmux_bimcraft_stream_b_visual_fidelity_fixes(tmp_path: Path):
     assert "BIMCRAFT_OPENING_DIMS_FALLBACK" not in diag_codes
 
 
+def test_bimmux_bimcraft_native_drafting_view_roundtrip_validates_schema_v04(tmp_path: Path):
+    """Native BIMCraft `category: "drafting"` view + 2D items + sheet viewport round-trip cleanly."""
+    plugin = _find_bimcraft_plugin_bin()
+    if plugin is None:
+        pytest.skip("bimmux-bimcraft binary not available in this environment")
+    jsonschema = pytest.importorskip("jsonschema")
+    schema = json.loads(SCHEMA_V04_PATH.read_text(encoding="utf-8"))
+
+    ir = {
+        "schema_version": "0.4",
+        "units": "mm",
+        "source": {"id": "revit:drafting-adapter-test"},
+        "coord_system": {
+            "origin": "project_base",
+            "offset": [1000.0, 2000.0, 300.0],
+            "rotation_deg": 90.0,
+        },
+        "extensions": {
+            "bimcraft_coordinates": {"base": [5000.0, 6000.0, 100.0], "survey": [0.0, 0.0, 0.0]}
+        },
+        "annotation_types": [
+            {"kind": "text", "name": "Note 2.5", "font": "Arial", "size_mm": 2.5},
+            {"kind": "line_style", "name": "Detail Line", "pen": 2, "color_rgb": [0, 0, 0]},
+            {"kind": "filled_region", "name": "Solid Gray", "masking": True, "foreground_color_rgb": [180, 180, 180]},
+        ],
+        "elements": [
+            {"sync_key": "lvl/1", "kind": "level", "name": "Level 1", "elevation": 0.0},
+        ],
+        "drawings": {
+            "complete": True,
+            "views": [
+                {
+                    "sync_key": "revit/drafting/D-01",
+                    "kind": "drafting",
+                    "name": "Wall Footing Detail",
+                    "scale": 10.0,
+                    "extensions": {
+                        "crop": [[-100.0, -100.0], [1100.0, 700.0]],
+                        "number": "DR-01",
+                    },
+                },
+                {
+                    "sync_key": "revit/sheet/A501",
+                    "kind": "sheet",
+                    "number": "A-501",
+                    "name": "Details",
+                    "size": "A3",
+                    "width_mm": 420.0,
+                    "height_mm": 297.0,
+                    "titleblock": {"family_name": "A3 Starter", "type_name": "A3"},
+                    "parameters": {
+                        "Drawn By": "Designer",
+                        "Checked By": "Reviewer",
+                        "Sheet Issue Date": "2026-06-15",
+                    },
+                },
+            ],
+            "items": [
+                {
+                    "sync_key": "revit/text_note/d-note",
+                    "kind": "text_note",
+                    "view_key": "revit/drafting/D-01",
+                    "at": [150.0, 520.0],
+                    "text": "Concrete footing",
+                    "type_name": "Note 2.5",
+                },
+                {
+                    "sync_key": "revit/detail_line/d-line-a",
+                    "kind": "detail_line",
+                    "view_key": "revit/drafting/D-01",
+                    "style": "Detail Line",
+                    "curves": [{"type": "line", "start": [0.0, 0.0], "end": [1000.0, 0.0]}],
+                },
+                {
+                    "sync_key": "revit/detail_line/d-line-b",
+                    "kind": "detail_line",
+                    "view_key": "revit/drafting/D-01",
+                    "style": "Detail Line",
+                    "curves": [{"type": "line", "start": [0.0, 400.0], "end": [1000.0, 400.0]}],
+                },
+                {
+                    "sync_key": "revit/filled_region/d-reg",
+                    "kind": "filled_region",
+                    "view_key": "revit/drafting/D-01",
+                    "type_name": "Solid Gray",
+                    "boundary_style": "Detail Line",
+                    "loops": [
+                        [
+                            {"type": "line", "start": [0.0, 0.0], "end": [1000.0, 0.0]},
+                            {"type": "line", "start": [1000.0, 0.0], "end": [1000.0, 400.0]},
+                            {"type": "line", "start": [1000.0, 400.0], "end": [0.0, 400.0]},
+                            {"type": "line", "start": [0.0, 400.0], "end": [0.0, 0.0]},
+                        ]
+                    ],
+                },
+                {
+                    "sync_key": "revit/sym/d-sym",
+                    "kind": "annotation_symbol",
+                    "view_key": "revit/drafting/D-01",
+                    "family_name": "North Arrow",
+                    "type_name": "Standard",
+                    "at": [850.0, 520.0],
+                    "angle_deg": 0.0,
+                },
+                {
+                    "sync_key": "revit/dim/d-dim",
+                    "kind": "dimension",
+                    "view_key": "revit/drafting/D-01",
+                    "dim_kind": "aligned",
+                    "refs": [
+                        {
+                            "target_key": "revit/detail_line/d-line-a",
+                            "anchor": {"face": "centre"},
+                            "hint": {"line": [[0.0, 0.0], [1000.0, 0.0]]},
+                        },
+                        {
+                            "target_key": "revit/detail_line/d-line-b",
+                            "anchor": {"face": "centre"},
+                            "hint": {"line": [[0.0, 400.0], [1000.0, 400.0]]},
+                        },
+                    ],
+                    "line_at": [1080.0, 200.0],
+                },
+                {
+                    "sync_key": "revit/vp/d-vp",
+                    "kind": "viewport",
+                    "sheet_key": "revit/sheet/A501",
+                    "view_key": "revit/drafting/D-01",
+                    "center_mm": [210.0, 150.0],
+                    "scale": 10.0,
+                    "detail_number": 2,
+                },
+            ],
+        },
+    }
+
+    ir_in = tmp_path / "drafting_in.ir.json"
+    ir_in.write_text(json.dumps(ir), encoding="utf-8")
+    out_bimc = tmp_path / "drafting.bimc"
+
+    w_proc = subprocess.run(
+        [str(plugin), "write", str(out_bimc), str(ir_in), "--plain-json", "--json"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+    )
+    w_meta = json.loads(w_proc.stdout.strip())
+    assert w_meta["ok"] is True
+    assert not any(d["code"] == "BIMCRAFT_DRAWING_UNSUPPORTED" for d in w_meta.get("diagnostics", []))
+
+    proj = json.loads(out_bimc.read_text(encoding="utf-8"))
+    draft_els = [e for e in proj["elements"].values() if e["category"] == "drafting"]
+    assert len(draft_els) == 1
+    draft_el = draft_els[0]
+    assert draft_el["name"] == "Wall Footing Detail"
+    assert draft_el["scale"] == pytest.approx(10.0)
+    assert draft_el["crop"] == [[-100.0, -100.0], [1100.0, 700.0]]
+    assert draft_el["number"] == "DR-01"
+
+    # Synthesized starter title block must declare Sheet Issue Date for BIMCraft FORMAT 45 Family::check()
+    tb_param_names = {p["name"] for p in proj["families"]["A3 Starter"]["parameters"]}
+    assert {"Sheet Width", "Sheet Height", "Drawn By", "Checked By", "Sheet Issue Date"} <= tb_param_names
+    sheet_el = next(e for e in proj["elements"].values() if e["category"] == "sheet")
+    assert sheet_el.get("date") == "2026-06-15"
+
+    # Read back with --drawings and validate strictly against scene-ir.v0.4.json
+    ir_out = tmp_path / "drafting_out.ir.json"
+    r_proc = subprocess.run(
+        [str(plugin), "read", str(out_bimc), "--drawings", "--out", str(ir_out), "--json"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+    )
+    r_meta = json.loads(r_proc.stdout.strip())
+    assert r_meta["ok"] is True
+    assert not any(
+        d["code"] in ("BIMCRAFT_DRAWING_UNSUPPORTED", "BIMCRAFT_UNSUPPORTED_3D_CATEGORY")
+        for d in r_meta.get("diagnostics", [])
+    )
+
+    rt = json.loads(ir_out.read_text(encoding="utf-8"))
+    jsonschema.Draft202012Validator(schema).validate(rt)
+    assert rt["drawings"]["complete"] is True
+
+    rt_draft = next(v for v in rt["drawings"]["views"] if v["kind"] == "drafting")
+    assert rt_draft["sync_key"] == "revit/drafting/D-01"
+    assert rt_draft["name"] == "Wall Footing Detail"
+    assert rt_draft["scale"] == pytest.approx(10.0)
+    assert rt_draft["extensions"]["crop"] == [[-100.0, -100.0], [1100.0, 700.0]]
+    assert rt_draft["extensions"]["number"] == "DR-01"
+
+    rt_items = rt["drawings"]["items"]
+    assert any(i["kind"] == "text_note" and i["at"] == [150.0, 520.0] for i in rt_items)
+    assert any(i["kind"] == "filled_region" and i["view_key"] == "revit/drafting/D-01" for i in rt_items)
+    assert any(i["kind"] == "annotation_symbol" and i["at"] == [850.0, 520.0] for i in rt_items)
+    rt_dim = next(i for i in rt_items if i["kind"] == "dimension")
+    assert rt_dim["view_key"] == "revit/drafting/D-01"
+    assert rt_dim["measured"][0] == pytest.approx(400.0, abs=1e-2)
+    rt_vp = next(i for i in rt_items if i["kind"] == "viewport")
+    assert rt_vp["view_key"] == "revit/drafting/D-01"
+    assert rt_vp["sheet_key"] == "revit/sheet/A501"
+
+
+
 
 
