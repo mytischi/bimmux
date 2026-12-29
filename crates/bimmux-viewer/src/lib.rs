@@ -2888,7 +2888,7 @@ mod tests {
                 section: None,
                 crop: None,
                 show_zones: false,
-                timeout: None,
+                timeout: Some(Duration::from_secs(120)),
             },
         )
         .expect("batched 1200-body render must succeed");
