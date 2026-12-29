@@ -64,8 +64,11 @@ def main(
     doc: str = "",
     family_map: str = "",
     only_selected: bool = False,
+    drawings: bool = False,
     fallback_types: bool = True,
     prune: bool = False,
+    no_annotations: bool = False,
+    colors: bool = False,
     timeout_sec: int = 120,
 ):
     """Push or inspect the current BIMCraft project via bimmux.
@@ -76,8 +79,11 @@ def main(
     doc: Optional Revit document title substring guard (--doc)
     family_map: Optional path to family-map.v1.yaml (auto-discovers .bimmux/family-map.yaml & %BIMMUX_FAMILY_MAP% when empty)
     only_selected: Export only currently selected BIMCraft elements
+    drawings: Include 2D drawing views, annotations, and annotation types (Scene/BIM IR v0.4, passes --drawings)
     fallback_types: Allow Revit fallback types when an exact type name is missing
     prune: Remove previously synced elements deleted in BIMCraft (apply mode only)
+    no_annotations: Skip writing annotations[].write_parameters into Revit parameters (plan/apply)
+    colors: Apply annotations[].color_rgb graphic overrides in the active Revit view (apply mode only)
     timeout_sec: Hard subprocess timeout in seconds (prevents orphan processes on Windows)
     """
     bimmux_exe = _find_bimmux()
@@ -109,6 +115,8 @@ def main(
             )
 
         read_cmd = [bimmux_exe, "bimcraft", "read", str(bimc_path), "--out", str(ir_path), "--json"]
+        if drawings:
+            read_cmd.append("--drawings")
         if effective_map:
             read_cmd.extend(["--map", effective_map])
         if only_selected:
@@ -124,10 +132,16 @@ def main(
             return f"bimmux bimcraft read failed ({r_read.returncode}): {(r_read.stderr or r_read.stdout).strip()}"
 
         read_meta = json.loads(r_read.stdout.strip().splitlines()[-1])
+        ir_ver = read_meta.get("schema_version") or ("0.4" if drawings else "0.3")
+        drawings_note = (
+            f", {read_meta.get('drawing_views', 0)} drawing views, {read_meta.get('drawing_items', 0)} drawing items"
+            if drawings
+            else ""
+        )
         print(
-            f"[bimmux] IR v0.3 ready: {read_meta.get('elements', 0)} elements, "
+            f"[bimmux] IR v{ir_ver} ready: {read_meta.get('elements', 0)} elements, "
             f"{read_meta.get('family_definitions', 0)} families, "
-            f"{read_meta.get('system_types', 0)} system types."
+            f"{read_meta.get('system_types', 0)} system types{drawings_note}."
         )
 
         if mode == "view":
@@ -173,8 +187,12 @@ def main(
             sync_cmd.extend(["--doc", doc.strip()])
         if fallback_types:
             sync_cmd.append("--fallback-types")
+        if no_annotations:
+            sync_cmd.append("--no-annotations")
         if mode == "apply" and prune:
             sync_cmd.append("--prune")
+        if mode == "apply" and colors:
+            sync_cmd.append("--colors")
 
         r_sync = subprocess.run(
             sync_cmd, capture_output=True, text=True, encoding="utf-8", timeout=max(30, timeout_sec)
@@ -185,12 +203,20 @@ def main(
             return f"bimmux {mode} failed ({r_sync.returncode}): {res.get('message') or r_sync.stderr.strip()}"
 
         summary = res.get("summary") or {}
+        drw_obj = res.get("drawings") or {}
+        drw_sum = drw_obj.get("summary") if isinstance(drw_obj, dict) and isinstance(drw_obj.get("summary"), dict) else drw_obj
         if mode == "plan":
+            drw_txt = ""
+            if drawings and isinstance(drw_sum, dict) and drw_sum:
+                drw_txt = (
+                    f"; drawings: +{drw_sum.get('create', 0)} ~{drw_sum.get('update', 0)} "
+                    f"-{drw_sum.get('delete', 0)} ={drw_sum.get('noop', 0)}"
+                )
             return (
                 f"Plan ({res.get('document', target)}): "
                 f"+{summary.get('create', 0)} create, ~{summary.get('update', 0)} update, "
                 f"-{summary.get('delete', 0)} delete, ={summary.get('noop', 0)} noop "
-                f"(families planned: {len(res.get('family_plan', []))})."
+                f"(families planned: {len(res.get('family_plan', []))}{drw_txt})."
             )
 
         # Highlight any failed elements directly in BIMCraft
@@ -209,10 +235,16 @@ def main(
             if bad_ids:
                 bc.select(bad_ids)
 
+        drw_txt = ""
+        if drawings and isinstance(drw_sum, dict) and drw_sum:
+            drw_txt = (
+                f" (drawings: +{drw_sum.get('created', 0)} ~{drw_sum.get('updated', 0)} "
+                f"={drw_sum.get('skipped', 0)} !{drw_sum.get('failed', 0)})"
+            )
         return (
             f"Applied to Revit ({res.get('document', target)}): "
             f"+{summary.get('created', 0)} created, ~{summary.get('updated', 0)} updated, "
-            f"={summary.get('skipped', 0)} noop, !{summary.get('failed', 0)} failed."
+            f"={summary.get('skipped', 0)} noop, !{summary.get('failed', 0)} failed{drw_txt}."
         )
     finally:
         if mode != "view":

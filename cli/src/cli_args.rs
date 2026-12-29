@@ -232,6 +232,22 @@ pub enum Commands {
         #[arg(long)]
         fallback_types: bool,
 
+        /// Include 2D drawing views, annotations, and annotation types when reading .bimc files (Scene/BIM IR v0.4)
+        #[arg(long)]
+        drawings: bool,
+
+        /// Filter to elements matching one or more sync_key glob masks (repeatable); automatically includes required dependencies
+        #[arg(long = "only")]
+        only: Vec<String>,
+
+        /// Skip writing annotations[].write_parameters into Revit parameters (and ignore them during plan)
+        #[arg(long)]
+        no_annotations: bool,
+
+        /// Apply annotations[].color_rgb graphic overrides in the active Revit view (when --apply is set)
+        #[arg(long)]
+        colors: bool,
+
         /// Poll interval in milliseconds
         #[arg(long, default_value_t = 500)]
         interval_ms: u64,
@@ -1395,5 +1411,59 @@ mod skill_command_tests {
             "Invalid `bimmux` commands in skill/SKILL.md:\n{}",
             errors.join("\n")
         );
+    }
+
+    #[test]
+    fn watch_parses_drawings_and_apply_filter_flags() {
+        use super::Commands;
+        use clap::Parser;
+
+        let cli = Cli::try_parse_from([
+            "bimmux",
+            "--target",
+            "2026",
+            "--doc",
+            "SampleModel",
+            "watch",
+            "sample.bimc",
+            "--apply",
+            "--drawings",
+            "--only",
+            "wall/*",
+            "--only",
+            "door/D*",
+            "--no-annotations",
+            "--colors",
+            "--prune",
+            "--fallback-types",
+            "--once",
+        ])
+        .expect("bimmux watch flags must parse");
+
+        match cli.command {
+            Commands::Watch {
+                path,
+                apply,
+                prune,
+                fallback_types,
+                drawings,
+                only,
+                no_annotations,
+                colors,
+                once,
+                ..
+            } => {
+                assert_eq!(path, std::path::PathBuf::from("sample.bimc"));
+                assert!(apply);
+                assert!(prune);
+                assert!(fallback_types);
+                assert!(drawings);
+                assert_eq!(only, vec!["wall/*", "door/D*"]);
+                assert!(no_annotations);
+                assert!(colors);
+                assert!(once);
+            }
+            _ => panic!("expected Commands::Watch"),
+        }
     }
 }

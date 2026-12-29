@@ -39,6 +39,8 @@ def main(
     doc: str = "",
     categories: str = "Levels,Grids,Walls,Floors,Columns,Beams,FamilyInstances",
     tracked_only: bool = False,
+    drawings: bool = False,
+    prune_drawings: bool = False,
     merge_with_active: bool = True,
     output_path: str = "",
     timeout_sec: int = 120,
@@ -47,6 +49,7 @@ def main(
 
     Preserves bimmux_sync_key, revit_unique_id, and existing native BIMCraft families/views/sheets
     when merge_with_active=True (creates a .bak backup before overwriting an active file).
+    Set drawings=True to include 2D drawing views, annotations, and annotation types (Scene/BIM IR v0.4).
     """
     bimmux_exe = _find_bimmux()
     active_path = _active_bimc_path()
@@ -79,6 +82,8 @@ def main(
             pull_cmd.extend(["--categories", categories.strip()])
         if tracked_only:
             pull_cmd.append("--tracked-only")
+        if drawings:
+            pull_cmd.append("--drawings")
         if doc.strip():
             pull_cmd.extend(["--doc", doc.strip()])
 
@@ -96,6 +101,8 @@ def main(
         write_cmd = [bimmux_exe, "bimcraft", "write", str(out_bimc), str(ir_path), "--json"]
         if merge_with_active and active_path is not None and active_path.is_file():
             write_cmd.extend(["--base", str(active_path)])
+        if drawings and prune_drawings:
+            write_cmd.append("--prune-drawings")
 
         r_write = subprocess.run(
             write_cmd, capture_output=True, text=True, encoding="utf-8", timeout=max(30, timeout_sec)

@@ -4,8 +4,8 @@ use crate::apply_batches;
 use crate::cli_args::{Cli, DocAction, ExportArgs, GuardAction};
 use crate::cmd_sync::{
     call_plan, check_rpc_ok, enforce_guards_for_target, enforce_guards_preflight,
-    enforce_project_write_mode, output_rpc, pipe_err, print_apply_human, print_plan_human,
-    resolve_and_validate_shared_params,
+    enforce_project_write_mode, filter_ir_by_only, output_rpc, pipe_err, print_apply_human,
+    print_plan_human, resolve_and_validate_shared_params, OnlyFilterOutcome,
 };
 use crate::errors::{CliError, EXIT_INTERNAL, EXIT_OK};
 use crate::{export, family_map, ir, launch, logs, paths, pipe, plugin, update};
@@ -263,23 +263,104 @@ fn write_ir_atomic(out_path: &Path, doc: &Value) -> Result<(), String> {
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn run_watch(
-    cli: &Cli,
-    path: &Path,
-    cmd: Option<&str>,
-    apply: bool,
-    prune: bool,
-    fallback_types: bool,
-    interval_ms: u64,
-    maps: &[PathBuf],
-    no_auto_map: bool,
-    emit_ir: Option<&Path>,
-    emit_only: bool,
-    also: &[PathBuf],
-    once: bool,
-    shared_params: Option<&Path>,
-) -> Result<u8, CliError> {
+pub struct WatchOptions<'a> {
+    pub path: &'a Path,
+    pub cmd: Option<&'a str>,
+    pub apply: bool,
+    pub prune: bool,
+    pub fallback_types: bool,
+    pub drawings: bool,
+    pub only: &'a [String],
+    pub no_annotations: bool,
+    pub colors: bool,
+    pub interval_ms: u64,
+    pub maps: &'a [PathBuf],
+    pub no_auto_map: bool,
+    pub emit_ir: Option<&'a Path>,
+    pub emit_only: bool,
+    pub also: &'a [PathBuf],
+    pub once: bool,
+    pub shared_params: Option<&'a Path>,
+}
+
+#[cfg(test)]
+impl<'a> WatchOptions<'a> {
+    pub fn new(path: &'a Path) -> Self {
+        Self {
+            path,
+            cmd: None,
+            apply: false,
+            prune: false,
+            fallback_types: false,
+            drawings: false,
+            only: &[],
+            no_annotations: false,
+            colors: false,
+            interval_ms: 500,
+            maps: &[],
+            no_auto_map: false,
+            emit_ir: None,
+            emit_only: false,
+            also: &[],
+            once: false,
+            shared_params: None,
+        }
+    }
+}
+
+pub(crate) fn build_watch_rpc_params(
+    opts: &WatchOptions<'_>,
+    base_dir: String,
+    expected_doc: Option<&str>,
+    resolved_shared_params: Option<&str>,
+    only_outcome: Option<&OnlyFilterOutcome>,
+) -> Map<String, Value> {
+    let mut base_params = Map::new();
+    base_params.insert("prune".into(), Value::Bool(opts.prune));
+    base_params.insert("fallback_types".into(), Value::Bool(opts.fallback_types));
+    base_params.insert(
+        "apply_annotations".into(),
+        Value::Bool(!opts.no_annotations),
+    );
+    if opts.apply {
+        base_params.insert("apply_colors".into(), Value::Bool(opts.colors));
+    }
+    base_params.insert("base_dir".into(), Value::String(base_dir));
+    base_params.insert(
+        "expected_doc".into(),
+        Value::String(expected_doc.unwrap_or("").to_string()),
+    );
+    if let Some(sp) = resolved_shared_params {
+        base_params.insert("shared_params".into(), Value::String(sp.to_string()));
+    }
+    if let Some(outcome) = only_outcome {
+        base_params.insert("only_patterns".into(), json!(outcome.patterns));
+        if !outcome.unmatched_patterns.is_empty() {
+            base_params.insert(
+                "unmatched_ir_only_patterns".into(),
+                json!(outcome.unmatched_patterns),
+            );
+        }
+    }
+    base_params
+}
+
+pub fn run_watch(cli: &Cli, opts: &WatchOptions<'_>) -> Result<u8, CliError> {
+    let path = opts.path;
+    let cmd = opts.cmd;
+    let apply = opts.apply;
+    let prune = opts.prune;
+    let drawings = opts.drawings;
+    let only = opts.only;
+    let interval_ms = opts.interval_ms;
+    let maps = opts.maps;
+    let no_auto_map = opts.no_auto_map;
+    let emit_ir = opts.emit_ir;
+    let emit_only = opts.emit_only;
+    let also = opts.also;
+    let once = opts.once;
+    let shared_params = opts.shared_params;
+
     if !path.exists() {
         return Err(CliError::validation(
             "WATCH_PATH_NOT_FOUND",
@@ -295,7 +376,7 @@ pub fn run_watch(
     };
     let is_bimc = cmd.is_none() && is_bimc_file(path);
     eprintln!(
-        "Watching '{}' (input={}, mode={}, interval={}ms{}, +{} extra).{}",
+        "Watching '{}' (input={}, mode={}, interval={}ms{}{}, +{} extra).{}",
         path.display(),
         if is_bimc {
             "bimcraft"
@@ -312,6 +393,7 @@ pub fn run_watch(
             "plan"
         },
         interval_ms,
+        if drawings { ", drawings" } else { "" },
         if once { ", once" } else { "" },
         also.len(),
         if once { "" } else { " Press Ctrl+C to stop." }
@@ -405,16 +487,20 @@ pub fn run_watch(
                         }
                     }
                 }
-                None if is_bimc => plugin::read_bimcraft_via_plugin(path).and_then(|mut doc| {
-                    ir::validate_and_enrich_ir(&mut doc)?;
-                    Ok(ir::LoadedIr {
-                        doc,
-                        base_dir: path
-                            .parent()
-                            .map(|p| p.to_string_lossy().to_string())
-                            .unwrap_or_default(),
-                    })
-                }),
+                None if is_bimc => {
+                    plugin::read_bimcraft_via_plugin_with_options(path, drawings).and_then(
+                        |mut doc| {
+                            ir::validate_and_enrich_ir(&mut doc)?;
+                            Ok(ir::LoadedIr {
+                                doc,
+                                base_dir: path
+                                    .parent()
+                                    .map(|p| p.to_string_lossy().to_string())
+                                    .unwrap_or_default(),
+                            })
+                        },
+                    )
+                }
                 None => ir::load_ir(Some(path)),
             };
 
@@ -472,76 +558,118 @@ pub fn run_watch(
                 }
             } else {
             match ir_res {
-                Ok(loaded) => match pipe::resolve_target(cli.target.as_deref()) {
-                    Ok(target) => {
-                        let mut base_params = Map::new();
-                        base_params.insert("prune".into(), Value::Bool(prune));
-                        base_params.insert("fallback_types".into(), Value::Bool(fallback_types));
-                        base_params.insert("base_dir".into(), Value::String(loaded.base_dir));
-                        base_params.insert(
-                            "expected_doc".into(),
-                            Value::String(cli.doc.as_deref().unwrap_or("").to_string()),
-                        );
-                        if let Some(ref sp) = resolved_shared_params {
-                            base_params.insert("shared_params".into(), Value::String(sp.clone()));
-                        }
-                        let sync_res = if apply {
-                            match enforce_guards_for_target(
-                                &target,
-                                cli.doc.as_deref(),
-                                "watch --apply",
-                            ) {
-                                Ok(()) => apply_batches::call_apply(
-                                    &target.meta.pipe_name,
-                                    &loaded.doc,
-                                    base_params,
-                                    120_000,
-                                    apply_batches::DEFAULT_BATCH_SECONDS,
-                                    |batch| {
-                                        eprintln!("[watch] {}", apply_batches::progress_line(batch))
-                                    },
-                                ),
-                                Err(e) => Err(e),
+                Ok(mut loaded) => {
+                    let only_outcome_res = if !only.is_empty() {
+                        filter_ir_by_only(&loaded.doc, only, prune).map(|outcome| {
+                            loaded.doc = outcome.filtered_ir.clone();
+                            Some(outcome)
+                        })
+                    } else {
+                        Ok(None)
+                    };
+                    match only_outcome_res {
+                        Err(e) => {
+                            eprintln!("[watch] Filter error [{}]: {}", e.code, e.message);
+                            if let Some(h) = &e.hint {
+                                eprintln!("  hint: {}", h);
                             }
-                        } else {
-                            call_plan(&target.meta.pipe_name, &loaded.doc, base_params, 125_000)
-                        };
-                        match sync_res {
-                            Ok(resp) => {
-                                let latency_ms = resp["latency_ms"].as_f64().unwrap_or(0.0);
-                                if apply {
-                                    print_apply_human(&resp["result"], &resp["warnings"], latency_ms);
+                            once_err = Some(e);
+                        }
+                        Ok(only_outcome) => match pipe::resolve_target(cli.target.as_deref()) {
+                            Ok(target) => {
+                                let base_params = build_watch_rpc_params(
+                                    opts,
+                                    loaded.base_dir,
+                                    cli.doc.as_deref(),
+                                    resolved_shared_params.as_deref(),
+                                    only_outcome.as_ref(),
+                                );
+                                let sync_res = if apply {
+                                    match enforce_guards_for_target(
+                                        &target,
+                                        cli.doc.as_deref(),
+                                        "watch --apply",
+                                    ) {
+                                        Ok(()) => apply_batches::call_apply(
+                                            &target.meta.pipe_name,
+                                            &loaded.doc,
+                                            base_params,
+                                            120_000,
+                                            apply_batches::DEFAULT_BATCH_SECONDS,
+                                            |batch| {
+                                                eprintln!(
+                                                    "[watch] {}",
+                                                    apply_batches::progress_line(batch)
+                                                )
+                                            },
+                                        ),
+                                        Err(e) => Err(e),
+                                    }
                                 } else {
-                                    print_plan_human(&resp["result"], latency_ms);
+                                    call_plan(
+                                        &target.meta.pipe_name,
+                                        &loaded.doc,
+                                        base_params,
+                                        125_000,
+                                    )
+                                };
+                                match sync_res {
+                                    Ok(mut resp) => {
+                                        if let Some(ref outcome) = only_outcome {
+                                            if let Some(res_obj) = resp
+                                                .get_mut("result")
+                                                .and_then(Value::as_object_mut)
+                                            {
+                                                res_obj.insert(
+                                                    "only_filter".into(),
+                                                    outcome.summary_json.clone(),
+                                                );
+                                            }
+                                        }
+                                        let latency_ms =
+                                            resp["latency_ms"].as_f64().unwrap_or(0.0);
+                                        if apply {
+                                            print_apply_human(
+                                                &resp["result"],
+                                                &resp["warnings"],
+                                                latency_ms,
+                                            );
+                                        } else {
+                                            print_plan_human(&resp["result"], latency_ms);
+                                        }
+                                    }
+                                    Err(e) => {
+                                        let label = if matches!(
+                                            e.code.as_str(),
+                                            "READ_ONLY_GUARD"
+                                                | "GUARDS_FILE_CORRUPT"
+                                                | "GUARDS_FILE_UNREADABLE"
+                                        ) {
+                                            "Apply blocked"
+                                        } else {
+                                            "Sync error"
+                                        };
+                                        eprintln!("[watch] {} [{}]: {}", label, e.code, e.message);
+                                        if let Some(h) = &e.hint {
+                                            eprintln!("  hint: {}", h);
+                                        }
+                                        once_err = Some(e);
+                                    }
                                 }
                             }
                             Err(e) => {
-                                let label = if matches!(
-                                    e.code.as_str(),
-                                    "READ_ONLY_GUARD"
-                                        | "GUARDS_FILE_CORRUPT"
-                                        | "GUARDS_FILE_UNREADABLE"
-                                ) {
-                                    "Apply blocked"
-                                } else {
-                                    "Sync error"
-                                };
-                                eprintln!("[watch] {} [{}]: {}", label, e.code, e.message);
+                                eprintln!(
+                                    "[watch] Target unavailable [{}]: {}",
+                                    e.code, e.message
+                                );
                                 if let Some(h) = &e.hint {
                                     eprintln!("  hint: {}", h);
                                 }
                                 once_err = Some(e);
                             }
-                        }
+                        },
                     }
-                    Err(e) => {
-                        eprintln!("[watch] Target unavailable [{}]: {}", e.code, e.message);
-                        if let Some(h) = &e.hint {
-                            eprintln!("  hint: {}", h);
-                        }
-                        once_err = Some(e);
-                    }
-                },
+                }
                 Err(e) => {
                     let label = if matches!(
                         e.code.as_str(),
@@ -679,4 +807,97 @@ fn file_signature(p: &Path) -> Option<(u64, u64)> {
         .ok()?
         .as_millis() as u64;
     Some((mtime, meta.len()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn watch_rpc_params_forward_only_no_annotations_and_colors() {
+        let ir = json!({
+            "schema_version": "0.4",
+            "units": "mm",
+            "elements": [
+                { "sync_key": "level/L1", "kind": "level", "name": "Level 1", "elevation": 0.0 },
+                { "sync_key": "wall/W1", "kind": "wall", "level": "Level 1", "start": [0, 0], "end": [4000, 0], "height": 3000.0 },
+                { "sync_key": "wall/W2", "kind": "wall", "level": "Level 1", "start": [4000, 0], "end": [4000, 3000], "height": 3000.0 }
+            ]
+        });
+        let only_masks = vec!["wall/W1".to_string()];
+        let outcome = filter_ir_by_only(&ir, &only_masks, false).expect("valid only filter");
+
+        let p = Path::new("sample.bimc");
+        let mut opts = WatchOptions::new(p);
+        opts.apply = true;
+        opts.prune = true;
+        opts.fallback_types = true;
+        opts.drawings = true;
+        opts.only = &only_masks;
+        opts.no_annotations = true;
+        opts.colors = true;
+
+        let apply_params = build_watch_rpc_params(
+            &opts,
+            "/work".to_string(),
+            Some("SampleDoc"),
+            Some("/work/sp.txt"),
+            Some(&outcome),
+        );
+        assert_eq!(apply_params.get("prune"), Some(&Value::Bool(true)));
+        assert_eq!(apply_params.get("fallback_types"), Some(&Value::Bool(true)));
+        assert_eq!(
+            apply_params.get("apply_annotations"),
+            Some(&Value::Bool(false))
+        );
+        assert_eq!(apply_params.get("apply_colors"), Some(&Value::Bool(true)));
+        assert_eq!(
+            apply_params.get("only_patterns"),
+            Some(&json!(["wall/W1"]))
+        );
+        assert_eq!(
+            apply_params.get("shared_params"),
+            Some(&json!("/work/sp.txt"))
+        );
+
+        // In plan mode, apply_colors is omitted while apply_annotations still respects --no-annotations.
+        opts.apply = false;
+        opts.no_annotations = false;
+        let plan_params = build_watch_rpc_params(&opts, "/work".to_string(), None, None, None);
+        assert_eq!(
+            plan_params.get("apply_annotations"),
+            Some(&Value::Bool(true))
+        );
+        assert!(plan_params.get("apply_colors").is_none());
+        assert!(plan_params.get("only_patterns").is_none());
+    }
+
+    #[test]
+    fn watch_once_with_unmatched_only_fails_before_target_lookup() {
+        let dir = std::env::temp_dir().join(format!(
+            "bimmux_watch_only_{}_{}",
+            std::process::id(),
+            crate::errors::now_ms()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let ir_path = dir.join("sample.ir.json");
+        fs::write(
+            &ir_path,
+            r#"{"schema_version":"0.1","units":"mm","elements":[{"sync_key":"level/L1","kind":"level","name":"L1","elevation":0}]}"#,
+        )
+        .unwrap();
+
+        let cli = Cli::try_parse_from(["bimmux", "--target", "pid:0", "ping"]).unwrap();
+        let only = vec!["wall/missing_*".to_string()];
+        let mut opts = WatchOptions::new(&ir_path);
+        opts.only = &only;
+        opts.no_auto_map = true;
+        opts.once = true;
+
+        let err = run_watch(&cli, &opts).unwrap_err();
+        assert_eq!(err.code, "ONLY_NO_MATCHES");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

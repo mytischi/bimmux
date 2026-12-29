@@ -143,8 +143,26 @@ pub fn run_external_plugin(raw_args: &[String], parent_json: bool) -> Result<u8,
     Ok(status.code().unwrap_or(1).clamp(0, 255) as u8)
 }
 
-/// Convert a `.bimc`/`.bimcraft` file to Scene/BIM IR v0.3 JSON via the external `bimmux-bimcraft` plugin.
-pub fn read_bimcraft_via_plugin(path: &Path) -> Result<Value, CliError> {
+/// Build argv for `bimmux-bimcraft read <path> ...`.
+pub fn build_bimcraft_read_args(path: &Path, include_drawings: bool) -> Vec<String> {
+    let mut args = vec![
+        "read".to_string(),
+        path.to_string_lossy().to_string(),
+        "--no-auto-map".to_string(),
+        "--origin".to_string(),
+        "internal".to_string(),
+    ];
+    if include_drawings {
+        args.push("--drawings".to_string());
+    }
+    args
+}
+
+/// Convert a `.bimc`/`.bimcraft` file to Scene/BIM IR v0.3/v0.4 JSON via the external `bimmux-bimcraft` plugin.
+pub fn read_bimcraft_via_plugin_with_options(
+    path: &Path,
+    include_drawings: bool,
+) -> Result<Value, CliError> {
     let Some(plugin_path) = find_external_plugin("bimcraft") else {
         return Err(CliError::new(
             EXIT_INTERNAL,
@@ -153,22 +171,28 @@ pub fn read_bimcraft_via_plugin(path: &Path) -> Result<Value, CliError> {
         )
         .with_hint("Install or build 'bimmux-bimcraft' into the same bin directory as 'bimmux' or onto PATH."));
     };
-    let out = Command::new(&plugin_path)
-        .args([
-            "read",
-            &path.to_string_lossy(),
-            "--no-auto-map",
-            "--origin",
-            "internal",
-        ])
-        .output()
-        .map_err(|e| {
-            CliError::new(
-                EXIT_INTERNAL,
-                "PLUGIN_EXEC_FAILED",
-                format!("Failed executing '{}': {}", plugin_path.display(), e),
-            )
-        })?;
+    let args = build_bimcraft_read_args(path, include_drawings);
+    let mut cmd = if cfg!(windows)
+        && plugin_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"))
+    {
+        let mut c = Command::new("cmd.exe");
+        c.arg("/C").arg(&plugin_path).args(&args);
+        c
+    } else {
+        let mut c = Command::new(&plugin_path);
+        c.args(&args);
+        c
+    };
+    let out = cmd.output().map_err(|e| {
+        CliError::new(
+            EXIT_INTERNAL,
+            "PLUGIN_EXEC_FAILED",
+            format!("Failed executing '{}': {}", plugin_path.display(), e),
+        )
+    })?;
     if !out.status.success() {
         let err_txt = String::from_utf8_lossy(&out.stderr).trim().to_string();
         let out_txt = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -189,6 +213,11 @@ pub fn read_bimcraft_via_plugin(path: &Path) -> Result<Value, CliError> {
             format!("bimmux-bimcraft emitted invalid JSON: {}", e),
         )
     })
+}
+
+/// Convert a `.bimc`/`.bimcraft` file to Scene/BIM IR v0.3 JSON via the external `bimmux-bimcraft` plugin.
+pub fn read_bimcraft_via_plugin(path: &Path) -> Result<Value, CliError> {
+    read_bimcraft_via_plugin_with_options(path, false)
 }
 
 #[cfg(test)]
@@ -221,5 +250,35 @@ mod tests {
         assert!(find_external_plugin_in("nonexistent_xyz", &[dir_a, dir_b]).is_none());
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn bimcraft_read_args_forward_drawings_flag_when_enabled() {
+        let p = Path::new("sample_house.bimc");
+        let without = build_bimcraft_read_args(p, false);
+        assert_eq!(
+            without,
+            vec![
+                "read",
+                "sample_house.bimc",
+                "--no-auto-map",
+                "--origin",
+                "internal"
+            ]
+        );
+        assert!(!without.contains(&"--drawings".to_string()));
+
+        let with = build_bimcraft_read_args(p, true);
+        assert_eq!(
+            with,
+            vec![
+                "read",
+                "sample_house.bimc",
+                "--no-auto-map",
+                "--origin",
+                "internal",
+                "--drawings"
+            ]
+        );
     }
 }
