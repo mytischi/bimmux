@@ -739,6 +739,23 @@ fn compile_scene_element(
                     let h = crate::property_line::property_line_height_mm(el, scale);
                     dimensions.insert("height_mm".into(), json!((h * 10.0).round() / 10.0));
                 }
+                "room_separator" => {
+                    let (segs_mm, len_opt) =
+                        crate::room_separator::room_separator_centerline_segments_mm(
+                            el, scale, level_z,
+                        );
+                    for (a, b) in segs_mm {
+                        lines_m.push(json!([
+                            [r4(a[0] * 0.001), r4(a[1] * 0.001), r4(a[2] * 0.001)],
+                            [r4(b[0] * 0.001), r4(b[1] * 0.001), r4(b[2] * 0.001)],
+                        ]));
+                    }
+                    if let Some(len) = len_opt {
+                        dimensions.insert("length_mm".into(), json!((len * 10.0).round() / 10.0));
+                    }
+                    let h = crate::room_separator::room_separator_height_mm(el, scale);
+                    dimensions.insert("height_mm".into(), json!((h * 10.0).round() / 10.0));
+                }
                 "column" => {
                     let (w, d) = resolve_column_dims_mm(el, scale, None);
                     dimensions.insert("width_mm".into(), json!((w * 10.0).round() / 10.0));
@@ -926,6 +943,55 @@ fn compile_scene_element(
             }
         }
         parts = clipped_parts;
+        // Clip line segments (e.g. room_separator centerlines) against the active section plane
+        let mut clipped_lines = Vec::with_capacity(lines_m.len());
+        for seg in lines_m {
+            let pts_mm = seg.as_array().and_then(|arr| {
+                if arr.len() < 2 {
+                    return None;
+                }
+                let p0 = arr.first()?.as_array()?;
+                let p1 = arr.get(1)?.as_array()?;
+                if p0.len() < 3 || p1.len() < 3 {
+                    return None;
+                }
+                Some((
+                    [
+                        p0.first()?.as_f64()? * 1000.0,
+                        p0.get(1)?.as_f64()? * 1000.0,
+                        p0.get(2)?.as_f64()? * 1000.0,
+                    ],
+                    [
+                        p1.first()?.as_f64()? * 1000.0,
+                        p1.get(1)?.as_f64()? * 1000.0,
+                        p1.get(2)?.as_f64()? * 1000.0,
+                    ],
+                ))
+            });
+            let Some((a, b)) = pts_mm else {
+                continue;
+            };
+            let da = plane.signed_distance_mm(a);
+            let db = plane.signed_distance_mm(b);
+            if da <= 1.0 && db <= 1.0 {
+                clipped_lines.push(seg);
+            } else if da > 1.0 && db > 1.0 {
+                continue;
+            } else if (da - db).abs() > 1e-9 {
+                let t = (da / (da - db)).clamp(0.0, 1.0);
+                let mid = [
+                    a[0] + (b[0] - a[0]) * t,
+                    a[1] + (b[1] - a[1]) * t,
+                    a[2] + (b[2] - a[2]) * t,
+                ];
+                let (p0, p1) = if da <= 1.0 { (a, mid) } else { (mid, b) };
+                clipped_lines.push(json!([
+                    [r4(p0[0] * 0.001), r4(p0[1] * 0.001), r4(p0[2] * 0.001)],
+                    [r4(p1[0] * 0.001), r4(p1[1] * 0.001), r4(p1[2] * 0.001)],
+                ]));
+            }
+        }
+        lines_m = clipped_lines;
         // Hide 2D plan symbols that lie on the clipped (front) side of the plane
         symbols_2d_world.retain(|sym| {
             let Some(pts) = sym.get("points").and_then(Value::as_array) else {

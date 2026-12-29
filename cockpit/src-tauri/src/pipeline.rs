@@ -5,9 +5,10 @@ pub use bimmux_ir::paths::clean_windows_path;
 use crate::issues;
 use crate::state::{
     bimmux_data_dir, compute_script_trust_hash, is_script_trusted, now_ms, sha256_hex, AppState,
-    CachedSourceFacts, MetricHistorySample, ProjectSourceRuntime, ProjectSourceSummary,
-    ProjectTabRuntime, ProjectTabSummary, SavedSourceEntry, SavedWorkspaceEntry,
-    UntrustedScriptInfo, MAX_SPARKLINE_SAMPLES,
+    CachedSourceFacts, DrawingDefectSummary, DrawingSheetSummary, DrawingsSummary,
+    MetricHistorySample, ProjectSourceRuntime, ProjectSourceSummary, ProjectTabRuntime,
+    ProjectTabSummary, SavedSourceEntry, SavedWorkspaceEntry, UntrustedScriptInfo,
+    MAX_SPARKLINE_SAMPLES,
 };
 use bimmux_geom::bpv1::{has_rigid_transform, transform_point_mm, AUTO_REBASE_THRESHOLD_M};
 use bimmux_workspace::config::{
@@ -493,6 +494,8 @@ async fn open_project_tab_internal(
         elements_count: 0,
         clashes_total: 0,
         clashes_errors: 0,
+        drawings_sheets_count: 0,
+        drawings_defects_count: 0,
         issues_open,
         updated_at_ms: now_ms(),
         scene_ready: false,
@@ -512,6 +515,7 @@ async fn open_project_tab_internal(
         metrics_cache: HashMap::new(),
         clash_report: None,
         map_check_report: None,
+        drawings_summary: None,
         dashboard_yaml,
         config_sig,
         config_dependencies: Vec::new(),
@@ -1640,6 +1644,26 @@ async fn refresh_project_with_target(
     } else {
         (None, "none".to_string())
     };
+
+    // Compute IR v0.4 drawings summary & 2D layout audit defects across loaded sources.
+    let drawings_summary = {
+        let sources_for_drawings = sources_snapshot.clone();
+        tokio::task::spawn_blocking(move || extract_project_drawings_summary(&sources_for_drawings))
+            .await
+            .map_err(|e| e.to_string())?
+    };
+    {
+        let mut map = state.projects.write().await;
+        if let Some(rt) = map.get_mut(project_id) {
+            rt.summary.drawings_sheets_count = drawings_summary
+                .as_ref()
+                .map_or(0, |d| d.sheets_count);
+            rt.summary.drawings_defects_count = drawings_summary
+                .as_ref()
+                .map_or(0, |d| d.defects.len());
+            rt.drawings_summary = drawings_summary;
+        }
+    }
 
     // Compute project-level ETags (single-source with identity transform preserves exact legacy ETags!)
     let (project_geom_etag, project_meta_etag) = compute_project_etags(&sources_snapshot);
@@ -4461,6 +4485,228 @@ struct IngestSourceOutput {
     fast_geom_etag: Option<String>,
 }
 
+pub(crate) fn bimcraft_read_args(source_path: &Path, include_drawings: bool) -> Vec<String> {
+    let mut args = vec!["bimcraft".to_string(), "read".to_string()];
+    if include_drawings {
+        args.push("--drawings".to_string());
+    }
+    args.push(source_path.to_string_lossy().into_owned());
+    args
+}
+
+fn stderr_rejects_drawings_flag(stderr: &str) -> bool {
+    let low = stderr.to_ascii_lowercase();
+    low.contains("--drawings")
+        && (low.contains("unexpected") || low.contains("unknown") || low.contains("unrecognized"))
+}
+
+fn format_sheet_paper_size(sheet: &Value) -> String {
+    if let Some(size) = sheet
+        .get("size")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return size.to_string();
+    }
+    if let (Some(w), Some(h)) = (
+        sheet
+            .get("width_mm")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v > 0.0),
+        sheet
+            .get("height_mm")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v > 0.0),
+    ) {
+        return format!("{:.0}x{:.0} mm", w, h);
+    }
+    String::new()
+}
+
+/// Extract an IR v0.4 `DrawingsSummary` (sheets, views by kind, item count, and `DRAWING_*` audit
+/// defects) from a single IR document. Returns `None` when the document has no `drawings` object.
+pub(crate) fn extract_drawings_summary_from_ir(ir_doc: &Value) -> Option<DrawingsSummary> {
+    let drawings = ir_doc.get("drawings").and_then(Value::as_object)?;
+    let views = drawings
+        .get("views")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let items = drawings
+        .get("items")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+
+    let mut viewports_per_sheet: HashMap<String, usize> = HashMap::new();
+    for item in items {
+        if item.get("kind").and_then(Value::as_str) == Some("viewport") {
+            if let Some(sheet_key) = item
+                .get("sheet_key")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                *viewports_per_sheet.entry(sheet_key.to_string()).or_insert(0) += 1;
+            }
+        }
+    }
+
+    let mut sheets: Vec<DrawingSheetSummary> = Vec::new();
+    let mut views_by_kind: BTreeMap<String, usize> = BTreeMap::new();
+    let mut views_count = 0usize;
+
+    for view in views {
+        let kind = view
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("other")
+            .trim()
+            .to_ascii_lowercase();
+        if kind == "sheet" {
+            let sync_key = view
+                .get("sync_key")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let number = view
+                .get("number")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let name = view
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let paper_size = format_sheet_paper_size(view);
+            let viewport_count = viewports_per_sheet.get(&sync_key).copied().unwrap_or(0);
+            sheets.push(DrawingSheetSummary {
+                sync_key,
+                number,
+                name,
+                paper_size,
+                viewport_count,
+            });
+        } else {
+            views_count += 1;
+            let key = if kind.is_empty() {
+                "other".to_string()
+            } else {
+                kind
+            };
+            *views_by_kind.entry(key).or_insert(0) += 1;
+        }
+    }
+
+    sheets.sort_by(|a, b| {
+        a.number
+            .cmp(&b.number)
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.sync_key.cmp(&b.sync_key))
+    });
+
+    let mut defects: Vec<DrawingDefectSummary> = Vec::new();
+    let mut defects_errors = 0usize;
+    let mut defects_warnings = 0usize;
+    for raw in bimmux_audit::audit_drawings(ir_doc) {
+        let code = raw
+            .get("code")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        if !code.starts_with("DRAWING_") {
+            continue;
+        }
+        let status = raw
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("warn")
+            .to_ascii_lowercase();
+        if matches!(status.as_str(), "fail" | "error" | "critical") {
+            defects_errors += 1;
+        } else {
+            defects_warnings += 1;
+        }
+        defects.push(DrawingDefectSummary {
+            sync_key: raw
+                .get("sync_key")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            kind: raw
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            code,
+            status,
+            message: raw
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            hint: raw
+                .get("hint")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            path: raw
+                .get("path")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+        });
+    }
+
+    Some(DrawingsSummary {
+        sheets_count: sheets.len(),
+        views_count,
+        items_count: items.len(),
+        sheets,
+        views_by_kind,
+        defects,
+        defects_errors,
+        defects_warnings,
+    })
+}
+
+pub(crate) fn extract_project_drawings_summary(
+    sources: &[ProjectSourceRuntime],
+) -> Option<DrawingsSummary> {
+    let mut merged: Option<DrawingsSummary> = None;
+    for src in sources {
+        let Some(ref ir) = src.ir_doc else { continue };
+        let Some(sub) = extract_drawings_summary_from_ir(ir) else {
+            continue;
+        };
+        match &mut merged {
+            None => merged = Some(sub),
+            Some(acc) => {
+                acc.sheets_count += sub.sheets_count;
+                acc.views_count += sub.views_count;
+                acc.items_count += sub.items_count;
+                acc.sheets.extend(sub.sheets);
+                for (k, v) in sub.views_by_kind {
+                    *acc.views_by_kind.entry(k).or_insert(0) += v;
+                }
+                acc.defects_errors += sub.defects_errors;
+                acc.defects_warnings += sub.defects_warnings;
+                acc.defects.extend(sub.defects);
+            }
+        }
+    }
+    if let Some(ref mut acc) = merged {
+        acc.sheets.sort_by(|a, b| {
+            a.number
+                .cmp(&b.number)
+                .then_with(|| a.name.cmp(&b.name))
+                .then_with(|| a.sync_key.cmp(&b.sync_key))
+        });
+    }
+    merged
+}
+
 fn ingest_source_to_ir(
     bimmux_bin: &Path,
     repo_root: &Path,
@@ -4485,10 +4731,22 @@ fn ingest_source_to_ir(
             })
         }
         "bimcraft" => {
+            let args_v04 = bimcraft_read_args(source_path, true);
             let out = make_cmd(bimmux_bin)
-                .args(["bimcraft", "read", &source_path.to_string_lossy()])
+                .args(&args_v04)
                 .output()
                 .map_err(|e| format!("Failed spawning bimmux bimcraft read: {}", e))?;
+            let out = if !out.status.success()
+                && stderr_rejects_drawings_flag(&String::from_utf8_lossy(&out.stderr))
+            {
+                let args_legacy = bimcraft_read_args(source_path, false);
+                make_cmd(bimmux_bin)
+                    .args(&args_legacy)
+                    .output()
+                    .map_err(|e| format!("Failed spawning bimmux bimcraft read: {}", e))?
+            } else {
+                out
+            };
             if !out.status.success() {
                 return Err(format!(
                     "bimmux bimcraft read failed: {}",
@@ -5749,5 +6007,235 @@ metrics:
 
         let _ = close_project_tab(state.clone(), &opened.id).await;
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn bimcraft_read_args_includes_drawings_flag_and_fallback_detection() {
+        let path = Path::new("model_sample.bimc");
+        assert_eq!(
+            bimcraft_read_args(path, true),
+            vec!["bimcraft", "read", "--drawings", "model_sample.bimc"]
+        );
+        assert_eq!(
+            bimcraft_read_args(path, false),
+            vec!["bimcraft", "read", "model_sample.bimc"]
+        );
+        assert!(stderr_rejects_drawings_flag(
+            "error: unexpected argument '--drawings' found"
+        ));
+        assert!(stderr_rejects_drawings_flag(
+            "error: unknown option --drawings"
+        ));
+        assert!(!stderr_rejects_drawings_flag(
+            "error: failed to open archive model_sample.bimc"
+        ));
+    }
+
+    #[test]
+    fn extract_drawings_summary_counts_sheets_views_items_and_audit_defects() {
+        let v03_doc = json!({
+            "schema_version": "0.3",
+            "units": "mm",
+            "elements": []
+        });
+        assert!(extract_drawings_summary_from_ir(&v03_doc).is_none());
+
+        let v04_doc = json!({
+            "schema_version": "0.4",
+            "units": "mm",
+            "elements": [
+                { "sync_key": "lvl/1", "kind": "level", "name": "Level 1", "elevation": 0.0 }
+            ],
+            "drawings": {
+                "complete": true,
+                "views": [
+                    {
+                        "kind": "floor_plan",
+                        "sync_key": "view/plan_l1",
+                        "name": "Level 1 Plan",
+                        "level": "Level 1",
+                        "scale": 50,
+                        "crop": [[0.0, 0.0], [10000.0, 8000.0]]
+                    },
+                    {
+                        "kind": "section",
+                        "sync_key": "view/sec_a",
+                        "name": "Section A-A",
+                        "line": { "start": [0.0, 4000.0], "end": [10000.0, 4000.0] },
+                        "near": 0.0,
+                        "far": 2000.0,
+                        "z_range": [0.0, 4000.0],
+                        "scale": 50
+                    },
+                    {
+                        "kind": "drafting",
+                        "sync_key": "view/draft_1",
+                        "name": "Wall Detail",
+                        "scale": 10
+                    },
+                    {
+                        "kind": "sheet",
+                        "sync_key": "sheet/a102",
+                        "number": "A-102",
+                        "name": "Details",
+                        "width_mm": 594.0,
+                        "height_mm": 420.0
+                    },
+                    {
+                        "kind": "sheet",
+                        "sync_key": "sheet/a101",
+                        "number": "A-101",
+                        "name": "Very Long Architectural Floor Plans and Sections Title That Overflows Cell",
+                        "size": "A1",
+                        "width_mm": 841.0,
+                        "height_mm": 594.0
+                    }
+                ],
+                "items": [
+                    {
+                        "kind": "viewport",
+                        "sync_key": "vp/plan_l1",
+                        "sheet_key": "sheet/a101",
+                        "view_key": "view/plan_l1",
+                        "center_mm": [200.0, 300.0],
+                        "scale": 50
+                    },
+                    {
+                        "kind": "viewport",
+                        "sync_key": "vp/sec_a_offsheet",
+                        "sheet_key": "sheet/a101",
+                        "view_key": "view/sec_a",
+                        "center_mm": [900.0, 300.0],
+                        "scale": 50
+                    },
+                    {
+                        "kind": "text_note",
+                        "sync_key": "note/1",
+                        "view_key": "view/plan_l1",
+                        "position": [1000.0, 1000.0],
+                        "text": "Sample Note"
+                    }
+                ]
+            }
+        });
+
+        let summary =
+            extract_drawings_summary_from_ir(&v04_doc).expect("v0.4 drawings summary");
+        assert_eq!(summary.sheets_count, 2);
+        assert_eq!(summary.views_count, 3);
+        assert_eq!(summary.items_count, 3);
+        assert_eq!(summary.views_by_kind.get("floor_plan"), Some(&1));
+        assert_eq!(summary.views_by_kind.get("section"), Some(&1));
+        assert_eq!(summary.views_by_kind.get("drafting"), Some(&1));
+        assert_eq!(summary.sheets[0].number, "A-101");
+        assert_eq!(summary.sheets[0].paper_size, "A1");
+        assert_eq!(summary.sheets[0].viewport_count, 2);
+        assert_eq!(summary.sheets[1].number, "A-102");
+        assert_eq!(summary.sheets[1].paper_size, "594x420 mm");
+        assert_eq!(summary.sheets[1].viewport_count, 0);
+        assert!(
+            summary
+                .defects
+                .iter()
+                .any(|d| d.code == "DRAWING_SHEET_TITLE_LONG"),
+            "expected DRAWING_SHEET_TITLE_LONG, got {:?}",
+            summary.defects
+        );
+        assert!(
+            summary
+                .defects
+                .iter()
+                .any(|d| d.code == "DRAWING_VIEWPORT_OUT_OF_SHEET"),
+            "expected DRAWING_VIEWPORT_OUT_OF_SHEET, got {:?}",
+            summary.defects
+        );
+        assert!(summary.defects_errors >= 1);
+        assert!(summary.defects_warnings >= 1);
+    }
+
+    #[tokio::test]
+    async fn refresh_project_populates_v04_drawings_summary() {
+        let dir = std::env::temp_dir().join(format!(
+            "bimmux_cockpit_v04_drawings_{}_{}",
+            std::process::id(),
+            now_ms()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let ir_path = dir.join("sample_v04.ir.json");
+        fs::write(
+            &ir_path,
+            serde_json::to_string(&json!({
+                "schema_version": "0.4",
+                "units": "mm",
+                "elements": [
+                    { "sync_key": "lvl/1", "kind": "level", "name": "Level 1", "elevation": 0.0 }
+                ],
+                "drawings": {
+                    "complete": true,
+                    "views": [
+                        {
+                            "kind": "floor_plan",
+                            "sync_key": "view/l1",
+                            "name": "Level 1",
+                            "level": "Level 1",
+                            "scale": 100,
+                            "crop": [[0.0, 0.0], [5000.0, 5000.0]]
+                        },
+                        {
+                            "kind": "sheet",
+                            "sync_key": "sheet/s1",
+                            "number": "A-001",
+                            "name": "Ground Floor",
+                            "size": "A2",
+                            "width_mm": 594.0,
+                            "height_mm": 420.0
+                        }
+                    ],
+                    "items": [
+                        {
+                            "kind": "viewport",
+                            "sync_key": "vp/l1",
+                            "sheet_key": "sheet/s1",
+                            "view_key": "view/l1",
+                            "center_mm": [200.0, 200.0],
+                            "scale": 100
+                        }
+                    ]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let state = AppState::new("t".to_string(), None);
+        let opened = open_project_tab(
+            state.clone(),
+            ir_path.to_string_lossy().into(),
+            None,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        let refreshed = refresh_project(state.clone(), &opened.id, false)
+            .await
+            .unwrap();
+        assert_eq!(refreshed.drawings_sheets_count, 1);
+        assert_eq!(refreshed.drawings_defects_count, 0);
+
+        let map = state.projects.read().await;
+        let drawings = map[&opened.id]
+            .drawings_summary
+            .as_ref()
+            .expect("drawings_summary populated");
+        assert_eq!(drawings.sheets_count, 1);
+        assert_eq!(drawings.views_count, 1);
+        assert_eq!(drawings.items_count, 1);
+        assert_eq!(drawings.sheets[0].number, "A-001");
+        assert_eq!(drawings.sheets[0].viewport_count, 1);
+        drop(map);
+
+        let _ = close_project_tab(state.clone(), &opened.id).await;
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -2,22 +2,36 @@ import { useEffect, useMemo, useState } from "react";
 import { Camera, Download, Lock, MessageSquarePlus, RefreshCw, ShieldAlert, Unlock } from "lucide-react";
 import type { ClashRunOptions } from "../api";
 import type {
+  DrawingsSummary,
   ProjectTabSummary,
   RevitTargetItem,
   SceneElement,
   UntrustedScriptInfo,
 } from "../types";
 import { readClashReport, readMapCheck, type ClashView } from "../checks";
-import { tSplit, useI18n } from "../i18n";
+import { tSplit, useI18n, type MsgKey } from "../i18n";
 import { Dropdown, Field, Stat } from "./ui";
 
 const CLASH_PAGE_SIZE = 60;
+const DRAWING_DEFECT_PAGE_SIZE = 30;
+
+const VIEW_KIND_KEYS: Record<string, MsgKey> = {
+  floor_plan: "c.viewKind.floor_plan",
+  ceiling_plan: "c.viewKind.ceiling_plan",
+  section: "c.viewKind.section",
+  elevation: "c.viewKind.elevation",
+  detail: "c.viewKind.detail",
+  drafting: "c.viewKind.drafting",
+  view_3d: "c.viewKind.view_3d",
+  other: "c.viewKind.other",
+};
 
 interface ChecksProps {
   project: ProjectTabSummary;
   elements: SceneElement[] | null;
   clashReport: Record<string, unknown> | null;
   mapCheckReport: Record<string, unknown> | null;
+  drawings: DrawingsSummary | null;
   untrustedScripts: UntrustedScriptInfo[];
   readOnly: boolean;
   onRunClash: (opts?: ClashRunOptions) => Promise<void>;
@@ -32,6 +46,7 @@ export function ChecksPanel({
   elements,
   clashReport,
   mapCheckReport,
+  drawings,
   untrustedScripts,
   readOnly,
   onRunClash,
@@ -44,6 +59,7 @@ export function ChecksPanel({
   const [mapBefore, mapAfter] = tSplit("c.mapIdle", "file");
   const [busyClash, setBusyClash] = useState(false);
   const [busyMap, setBusyMap] = useState(false);
+  const [defectLimit, setDefectLimit] = useState(DRAWING_DEFECT_PAGE_SIZE);
 
   const sources = project.sources || [];
   const isMulti = sources.length > 1;
@@ -67,6 +83,10 @@ export function ChecksPanel({
   useEffect(() => {
     setVisibleLimit(CLASH_PAGE_SIZE);
   }, [clashReport]);
+
+  useEffect(() => {
+    setDefectLimit(DRAWING_DEFECT_PAGE_SIZE);
+  }, [drawings]);
 
   const elMap = useMemo(() => {
     const m = new Map<string, SceneElement>();
@@ -308,6 +328,131 @@ export function ChecksPanel({
           </div>
         ) : null}
       </section>
+
+      {drawings ? (
+        <section className="card drawings-card">
+          <div className="card-head">
+            <h2>{t("c.drawings")}</h2>
+            {drawings.defects.length > 0 ? (
+              <span
+                className={`prop-badge num ${drawings.defects_errors > 0 ? "txt-fail" : "txt-warn"}`}
+              >
+                {drawings.defects.length}
+              </span>
+            ) : null}
+          </div>
+
+          <div className="stats">
+            <Stat value={drawings.sheets_count} label={t("c.sheets")} />
+            <Stat value={drawings.views_count} label={t("c.views")} />
+            <Stat value={drawings.items_count} label={t("c.items")} />
+          </div>
+
+          {Object.keys(drawings.views_by_kind).length > 0 ? (
+            <div className="drawings-block">
+              <div className="drawings-subhead">{t("c.viewsByKind")}</div>
+              <div className="drawings-kind-chips">
+                {Object.entries(drawings.views_by_kind).map(([kind, count]) => {
+                  const labelKey = VIEW_KIND_KEYS[kind];
+                  const label = labelKey ? t(labelKey) : kind.replace(/_/g, " ");
+                  return (
+                    <span key={kind} className="drawings-kind-chip">
+                      <span>{label}</span>
+                      <span className="num muted">{count}</span>
+                    </span>
+                  );
+                })}
+              </div>
+            </div>
+          ) : null}
+
+          {drawings.sheets.length > 0 ? (
+            <div className="drawings-block">
+              <div className="drawings-subhead">{t("c.sheetList")}</div>
+              <div className="drawings-sheet-list">
+                {drawings.sheets.map((s) => (
+                  <div
+                    key={s.sync_key || `${s.number}-${s.name}`}
+                    className="drawings-sheet-row"
+                    title={s.sync_key || undefined}
+                  >
+                    {s.number ? <span className="drawings-sheet-num mono">{s.number}</span> : null}
+                    <span className="drawings-sheet-name ellipsis">
+                      {s.name || s.sync_key}
+                    </span>
+                    <span className="drawings-sheet-meta num muted">
+                      {s.paper_size ? `${s.paper_size} ` : ""}
+                      {t("c.viewports", { n: s.viewport_count })}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          ) : null}
+
+          <div className="drawings-block">
+            <div className="drawings-subhead">
+              <span>{t("c.drawingDefects")}</span>
+              {drawings.defects.length > 0 ? (
+                <span className="num muted">
+                  {drawings.defects_errors > 0
+                    ? `${t("c.errors")}: ${drawings.defects_errors}`
+                    : ""}
+                  {drawings.defects_errors > 0 && drawings.defects_warnings > 0 ? ", " : ""}
+                  {drawings.defects_warnings > 0
+                    ? `${t("c.warnings")}: ${drawings.defects_warnings}`
+                    : ""}
+                </span>
+              ) : null}
+            </div>
+            {drawings.defects.length === 0 ? (
+              <p className="muted drawings-clean">{t("c.drawingClean")}</p>
+            ) : (
+              <div className="drawings-defect-list">
+                {drawings.defects.slice(0, defectLimit).map((d, idx) => {
+                  const isErr =
+                    d.status === "fail" || d.status === "error" || d.status === "critical";
+                  return (
+                    <div
+                      key={`${d.code}-${d.sync_key}-${idx}`}
+                      className="drawings-defect-row"
+                      title={d.hint || d.message}
+                    >
+                      <span
+                        className={`dot ${isErr ? "prio-critical" : "prio-high"}`}
+                        aria-hidden="true"
+                      />
+                      <div className="drawings-defect-body">
+                        <div className="drawings-defect-head">
+                          <span className="drawings-defect-code mono">{d.code}</span>
+                          {d.sync_key ? (
+                            <span className="drawings-defect-key mono muted ellipsis">
+                              {d.sync_key}
+                            </span>
+                          ) : null}
+                        </div>
+                        <div className="drawings-defect-msg">{d.message}</div>
+                      </div>
+                    </div>
+                  );
+                })}
+                {drawings.defects.length > defectLimit ? (
+                  <button
+                    type="button"
+                    className="btn quiet wide clash-more-btn"
+                    onClick={() => setDefectLimit((v) => v + DRAWING_DEFECT_PAGE_SIZE)}
+                  >
+                    {t("c.drawingShowMore", {
+                      shown: Math.min(defectLimit, drawings.defects.length),
+                      total: drawings.defects.length,
+                    })}
+                  </button>
+                ) : null}
+              </div>
+            )}
+          </div>
+        </section>
+      ) : null}
 
       <section className="card">
         <div className="card-head">

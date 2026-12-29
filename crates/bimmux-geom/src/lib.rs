@@ -9,6 +9,7 @@ pub mod prebuilt;
 pub mod primitives;
 pub mod property_line;
 pub mod railings;
+pub mod room_separator;
 pub mod scene;
 pub mod section;
 pub mod toposolid;
@@ -54,6 +55,10 @@ pub use scene::{
 pub use property_line::{
     build_property_line_mesh, drape_property_lines, drop_collinear_xy, parse_property_line_ring,
     property_line_height_mm, PROPERTY_LINE_DEFAULT_HEIGHT_MM,
+};
+pub use room_separator::{
+    build_room_separator_mesh, room_separator_centerline_segments_mm, room_separator_height_mm,
+    ROOM_SEPARATOR_DEFAULT_HEIGHT_MM, ROOM_SEPARATOR_THICKNESS_MM,
 };
 pub use section::{
     clip_and_cap_mesh, section_cap_rgba, ClippedMeshResult, SectionAxis, SectionCutPlane,

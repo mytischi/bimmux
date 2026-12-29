@@ -11,7 +11,7 @@ import {
 } from "lucide-react";
 import { readClashReport } from "../checks";
 import { useI18n, type MsgKey } from "../i18n";
-import type { ProjectTabSummary, SceneElement } from "../types";
+import type { DrawingsSummary, ProjectTabSummary, SceneElement } from "../types";
 import { Stat } from "./ui";
 
 const FORMAT_LABEL: Record<string, string> = {
@@ -28,6 +28,7 @@ interface Props {
   storeysCount: number;
   selectedKeys: string[];
   clashReport: Record<string, unknown> | null;
+  drawings?: DrawingsSummary | null;
   onFocusElement: (syncKey: string) => void;
   onFocusClash: (a: string, b: string) => void;
   onDeselectKey: (syncKey: string) => void;
@@ -167,6 +168,7 @@ export function PropertiesPanel({
   storeysCount,
   selectedKeys,
   clashReport,
+  drawings,
   onFocusElement,
   onFocusClash,
   onDeselectKey,
@@ -227,6 +229,7 @@ export function PropertiesPanel({
           <div className="stats">
             <Stat value={modelElCount} label={t("p.elements")} />
             <Stat value={storeysCount} label={t("p.storeys")} />
+            {drawings ? <Stat value={drawings.sheets_count} label={t("c.sheets")} /> : null}
           </div>
           <p className="muted">{t("p.emptyHint")}</p>
         </section>

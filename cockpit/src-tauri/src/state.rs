@@ -93,6 +93,40 @@ pub struct ProjectSourceRuntime {
     pub run_argv: Vec<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DrawingSheetSummary {
+    pub sync_key: String,
+    pub number: String,
+    pub name: String,
+    pub paper_size: String,
+    pub viewport_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DrawingDefectSummary {
+    pub sync_key: String,
+    pub kind: String,
+    pub code: String,
+    pub status: String,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub hint: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DrawingsSummary {
+    pub sheets_count: usize,
+    pub views_count: usize,
+    pub items_count: usize,
+    pub sheets: Vec<DrawingSheetSummary>,
+    pub views_by_kind: BTreeMap<String, usize>,
+    pub defects: Vec<DrawingDefectSummary>,
+    pub defects_errors: usize,
+    pub defects_warnings: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProjectTabSummary {
     pub id: String,
@@ -140,6 +174,10 @@ pub struct ProjectTabSummary {
     pub elements_count: usize,
     pub clashes_total: usize,
     pub clashes_errors: usize,
+    #[serde(default)]
+    pub drawings_sheets_count: usize,
+    #[serde(default)]
+    pub drawings_defects_count: usize,
     pub issues_open: usize,
     pub updated_at_ms: u64,
     /// `true` once `scene_json` is populated, i.e. `GET /scene` can actually serve geometry.
@@ -165,6 +203,7 @@ pub struct ProjectTabRuntime {
     pub metrics_cache: HashMap<String, Value>,
     pub clash_report: Option<Value>,
     pub map_check_report: Option<Value>,
+    pub drawings_summary: Option<DrawingsSummary>,
     pub dashboard_yaml: Value,
     /// Hash of on-disk `.bimmux/dashboard.yaml` + `.bimmux/project.yaml` + preset dependencies.
     pub config_sig: String,

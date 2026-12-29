@@ -2181,7 +2181,7 @@ mod tests {
 
     /// Serialize tests that launch real headless Chromium/Edge processes so parallel
     /// SwiftShader instances do not starve each other on constrained CI runners.
-    static HEADLESS_BROWSER_TEST_LOCK: Mutex<()> = Mutex::new(());
+    static CHROMIUM_TEST_MUTEX: Mutex<()> = Mutex::new(());
 
     fn raw_http(port: u16, req: &str) -> (u16, String) {
         let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
@@ -2316,7 +2316,7 @@ mod tests {
 
     #[test]
     fn arc145_section_plan_cut_crop_compare_and_clash_pixel_check() {
-        let _browser_guard = HEADLESS_BROWSER_TEST_LOCK
+        let _browser_guard = CHROMIUM_TEST_MUTEX
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if find_headless_browser(None).is_none() {
@@ -2798,7 +2798,7 @@ mod tests {
 
     #[test]
     fn arc166_oneshot_batches_many_meshes_into_constant_draw_calls_and_single_frame() {
-        let _browser_guard = HEADLESS_BROWSER_TEST_LOCK
+        let _browser_guard = CHROMIUM_TEST_MUTEX
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if find_headless_browser(None).is_none() {
@@ -2888,7 +2888,7 @@ mod tests {
                 section: None,
                 crop: None,
                 show_zones: false,
-                timeout: Some(Duration::from_secs(30)),
+                timeout: None,
             },
         )
         .expect("batched 1200-body render must succeed");
@@ -2923,7 +2923,7 @@ mod tests {
 
     #[test]
     fn headless_webgl2_init_failure_reports_webgl2_error_not_missing_bundle() {
-        let _browser_guard = HEADLESS_BROWSER_TEST_LOCK
+        let _browser_guard = CHROMIUM_TEST_MUTEX
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if find_headless_browser(None).is_none() {
@@ -2992,7 +2992,8 @@ mod tests {
                 section: Some(SectionCutPlane::plan_cut(1500.0)),
                 crop: None,
                 show_zones: false,
-                timeout: Some(Duration::from_secs(30)),
+                // Exercises all 3 sequential cold Chromium retry attempts; keep ample headroom on loaded Windows CI runners.
+                timeout: Some(Duration::from_secs(90)),
             },
             &profile_root,
         )

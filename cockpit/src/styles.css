@@ -3746,3 +3746,122 @@ input[type="range"]::-webkit-slider-thumb {
   padding-left: 22px;
   font-size: 11px;
 }
+
+/* ----------------------------------------------------------------------------
+   Drawings summary & 2D audit defects (IR v0.4)
+   ---------------------------------------------------------------------------- */
+
+.drawings-block {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.drawings-subhead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  color: var(--fg-2);
+  font-size: 11.5px;
+  font-weight: 500;
+}
+.drawings-kind-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.drawings-kind-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 7px;
+  border-radius: var(--r-in);
+  background: var(--well);
+  font-size: 11.5px;
+  color: var(--fg-1);
+}
+.drawings-sheet-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 180px;
+  overflow-y: auto;
+  margin: 0 -6px;
+}
+.drawings-sheet-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 6px;
+  border-radius: 5px;
+  font-size: 12px;
+}
+.drawings-sheet-row:hover {
+  background: var(--hover);
+}
+.drawings-sheet-num {
+  flex-shrink: 0;
+  color: var(--fg-0);
+  font-weight: 500;
+}
+.drawings-sheet-name {
+  flex: 1;
+  min-width: 0;
+  color: var(--fg-1);
+}
+.drawings-sheet-meta {
+  flex-shrink: 0;
+  font-size: 11px;
+}
+.drawings-clean {
+  font-size: 12px;
+}
+.drawings-defect-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 240px;
+  overflow-y: auto;
+  margin: 0 -6px -4px;
+}
+.drawings-defect-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 6px;
+  border-radius: 6px;
+  background: var(--well);
+}
+.drawings-defect-row .dot {
+  margin-top: 4px;
+  flex-shrink: 0;
+}
+.drawings-defect-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.drawings-defect-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.drawings-defect-code {
+  flex-shrink: 0;
+  font-size: 11px;
+  color: var(--fg-0);
+}
+.drawings-defect-key {
+  flex: 1;
+  min-width: 0;
+  font-size: 10.5px;
+}
+.drawings-defect-msg {
+  color: var(--fg-2);
+  font-size: 11.5px;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
