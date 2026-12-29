@@ -1,0 +1,246 @@
+{
+  "schema_version": "0.4",
+  "units": "mm",
+  "coord_system": {
+    "origin": "project_base",
+    "offset": [0, 0, 0],
+    "rotation_deg": 0
+  },
+  "source": {
+    "id": "example:drawings-sheet-v04",
+    "tool": "bimmux-py",
+    "generated_at": "2026-12-29T00:00:00Z"
+  },
+  "annotation_types": [
+    {
+      "kind": "text",
+      "name": "Note 2.5mm",
+      "font": "Arial",
+      "size_mm": 2.5,
+      "bold": false,
+      "italic": false,
+      "underline": false,
+      "width_factor": 1.0,
+      "letter_spacing_mm": 0.0,
+      "color_rgb": [0, 0, 0],
+      "border": false,
+      "border_offset_mm": 1.0,
+      "border_pen": 1
+    },
+    {
+      "kind": "line_pattern",
+      "name": "Center Dash",
+      "segments": [
+        { "dash": 6.0 },
+        { "space": 2.0 },
+        "dot",
+        { "space": 2.0 }
+      ]
+    },
+    {
+      "kind": "line_style",
+      "name": "Thin Center",
+      "pen": 1,
+      "color_rgb": [60, 60, 60],
+      "pattern": "Center Dash"
+    },
+    {
+      "kind": "fill_pattern",
+      "name": "Diagonal 45",
+      "target": "drafting",
+      "lines": [
+        {
+          "angle_deg": 45,
+          "origin": [0, 0],
+          "shift": 0,
+          "spacing": 2.0,
+          "dashes": []
+        }
+      ]
+    },
+    {
+      "kind": "filled_region",
+      "name": "Masonry Cut",
+      "foreground": "Diagonal 45",
+      "foreground_color_rgb": [0, 0, 0],
+      "background": null,
+      "background_color_rgb": [255, 255, 255],
+      "masking": false
+    }
+  ],
+  "elements": [
+    {
+      "sync_key": "level/L01",
+      "kind": "level",
+      "name": "Level 1",
+      "elevation": 0
+    },
+    {
+      "sync_key": "level/L02",
+      "kind": "level",
+      "name": "Level 2",
+      "elevation": 3200
+    },
+    {
+      "sync_key": "wall/south",
+      "kind": "wall",
+      "name": "Wall South",
+      "level": "Level 1",
+      "top_level": "Level 2",
+      "type_name": "Generic - 200mm",
+      "curve": { "type": "line", "start": [0, 0, 0], "end": [8000, 0, 0] },
+      "parameters": { "Mark": "W-01" }
+    },
+    {
+      "sync_key": "wall/north",
+      "kind": "wall",
+      "name": "Wall North",
+      "level": "Level 1",
+      "top_level": "Level 2",
+      "type_name": "Generic - 200mm",
+      "curve": { "type": "line", "start": [0, 6000, 0], "end": [8000, 6000, 0] },
+      "parameters": { "Mark": "W-02" }
+    },
+    {
+      "sync_key": "door/D01",
+      "kind": "family_instance",
+      "name": "Entry Door",
+      "level": "Level 1",
+      "host_sync_key": "wall/south",
+      "family_name": "Single-Flush",
+      "type_name": "900 x 2100mm",
+      "category": "OST_Doors",
+      "location": [4000, 0, 0],
+      "parameters": { "Mark": "D-01" }
+    }
+  ],
+  "drawings": {
+    "complete": true,
+    "views": [
+      {
+        "sync_key": "view/floor_plan/L01",
+        "kind": "floor_plan",
+        "name": "Level 1",
+        "level": "Level 1",
+        "primary": true,
+        "parent_view_key": null,
+        "scale": 100,
+        "crop": [[-1000, -1000], [9000, 7000]],
+        "crop_visible": true
+      },
+      {
+        "sync_key": "view/section/AA",
+        "kind": "section",
+        "name": "Section A-A",
+        "number": "1",
+        "line": { "start": [-1000, 3000], "end": [9000, 3000] },
+        "near": 0,
+        "far": 4000,
+        "z_range": [-500, 4500],
+        "scale": 100,
+        "crop_visible": true
+      },
+      {
+        "sync_key": "view/sheet/A101",
+        "kind": "sheet",
+        "number": "A-101",
+        "name": "Floor Plan and Section",
+        "size": "A2",
+        "orientation": "landscape",
+        "width_mm": 594,
+        "height_mm": 420,
+        "titleblock": {
+          "family_name": "Standard Title Block",
+          "type_name": "A2 Landscape"
+        },
+        "parameters": {
+          "Drawn By": "Design Team",
+          "Sheet Issue Date": "2026-12-29"
+        }
+      }
+    ],
+    "items": [
+      {
+        "sync_key": "item/viewport/L01_on_A101",
+        "kind": "viewport",
+        "sheet_key": "view/sheet/A101",
+        "view_key": "view/floor_plan/L01",
+        "center_mm": [160, 220],
+        "rotation_deg": 0,
+        "scale": 100,
+        "detail_number": 1,
+        "title": {
+          "visible": true,
+          "offset_mm": [0, -10],
+          "text": "Level 1 Plan"
+        }
+      },
+      {
+        "sync_key": "item/viewport/AA_on_A101",
+        "kind": "viewport",
+        "sheet_key": "view/sheet/A101",
+        "view_key": "view/section/AA",
+        "center_mm": [380, 220],
+        "rotation_deg": 0,
+        "scale": 100,
+        "detail_number": 2,
+        "title": {
+          "visible": true,
+          "offset_mm": [0, -10],
+          "text": "Section A-A"
+        }
+      },
+      {
+        "sync_key": "item/dim/south_wall",
+        "kind": "dimension",
+        "view_key": "view/floor_plan/L01",
+        "dim_kind": "aligned",
+        "orient": "horizontal",
+        "line_at": [4000, -700],
+        "type_name": "Linear 2.5mm",
+        "refs": [
+          {
+            "target_key": "wall/south",
+            "link_key": null,
+            "anchor": { "face": "start", "index": null, "point": "start" },
+            "hint": { "line": [[0, -200], [0, 200]] }
+          },
+          {
+            "target_key": "wall/south",
+            "link_key": null,
+            "anchor": { "face": "end", "index": null, "point": "end" },
+            "hint": { "line": [[8000, -200], [8000, 200]] }
+          }
+        ],
+        "measured": [8000.0]
+      },
+      {
+        "sync_key": "item/tag/door_D01",
+        "kind": "tag",
+        "view_key": "view/floor_plan/L01",
+        "target_key": "door/D01",
+        "at": [4000, 900],
+        "field": "Mark",
+        "measured_text": "D-01",
+        "tag_type": {
+          "family_name": "Door Tag",
+          "type_name": "Standard"
+        },
+        "leader": true
+      },
+      {
+        "sync_key": "item/note/plan_callout",
+        "kind": "text_note",
+        "view_key": "view/floor_plan/L01",
+        "at": [1500, 4200],
+        "text": "TYP. 200mm WALL",
+        "type_name": "Note 2.5mm",
+        "angle_deg": 0,
+        "leader": {
+          "to": [1500, 5900],
+          "style": "straight"
+        }
+      }
+    ]
+  }
+}

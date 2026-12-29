@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Deterministic Live Drawings Visual & Geometric QA Runner (B1/B2/B7/B8 + I1-I7).
+"""Deterministic Live Drawings Visual & Geometric QA Runner (B1/B2/B7/B8 + R1-R7 + I1-I7).
 
 Orchestrates:
   1. `bimmux audit` (optional, when --bimmux-bin is provided) on --ir and/or --pulled-ir
-  2. `tests/visual/sheet_oracle.py` checks (PRECONDITION_RESOLUTION, I1-I7, B7)
-  3. Crisp ASCII summary table + structured JSON report (--out-report)
+  2. Live Revit `bimmux verify --drawings --json` (optional, when --bimmux-bin and --revit-target are provided)
+  3. `tests/visual/sheet_oracle.py` checks (PRECONDITION_RESOLUTION, I1-I7, B7)
+  4. Crisp ASCII summary table + structured JSON report (--out-report)
 
 Exits 0 if ALL checks pass, 1 if ANY check fails.
 """
@@ -86,6 +87,82 @@ def run_bimmux_audit(bimmux_bin: Path, ir_path: Path, label: str) -> dict[str, A
     }
 
 
+def run_bimmux_drawing_qa(
+    bimmux_bin: Path,
+    revit_target: str,
+    revit_doc: str | None = None,
+) -> dict[str, Any]:
+    """Run live Revit `bimmux verify --drawings --json` (R1-R7) and convert to a QA check entry."""
+    cmd = [str(bimmux_bin), "--target", revit_target]
+    if revit_doc:
+        cmd.extend(["--doc", revit_doc])
+    cmd.extend(["verify", "--drawings", "--json"])
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+
+    label = f"revit:{revit_target}" + (f"/{revit_doc}" if revit_doc else "")
+    failures: list[str] = []
+    warnings: list[str] = []
+    report_data: dict[str, Any] = {}
+
+    if proc.stdout.strip():
+        try:
+            report_data = json.loads(proc.stdout)
+        except json.JSONDecodeError as exc:
+            failures.append(f"DRAWING_QA '{label}': invalid JSON from bimmux verify --drawings: {exc}")
+    else:
+        failures.append(
+            f"DRAWING_QA '{label}': bimmux verify --drawings produced empty stdout "
+            f"(rc={proc.returncode}, stderr={proc.stderr.strip()[:200]})."
+        )
+
+    if report_data and report_data.get("ok") is False:
+        err = report_data.get("error") or {}
+        failures.append(
+            f"DRAWING_QA '{label}' [{err.get('code', 'RPC_ERROR')}]: {err.get('message', 'RPC failed')}"
+        )
+
+    summary = report_data.get("summary") or {}
+    findings = report_data.get("findings") or []
+    for f in findings:
+        if not isinstance(f, dict):
+            continue
+        sev = str(f.get("severity", "warning")).strip().lower()
+        rule = f.get("rule", "?")
+        code = f.get("code", "FINDING")
+        msg = f.get("message", "")
+        entry = f"DRAWING_QA '{label}' [{rule}/{code}]: {msg}"
+        if sev == "error":
+            failures.append(entry)
+        else:
+            warnings.append(entry)
+
+    err_count = int(summary.get("errors", 0))
+    warn_count = int(summary.get("warnings", 0))
+    if (err_count > 0 or report_data.get("passed") is False) and not failures:
+        failures.append(
+            f"DRAWING_QA '{label}': live drawing_qa reported passed={report_data.get('passed')} errors={err_count}."
+        )
+    if proc.returncode not in (0, 2) and not failures:
+        failures.append(
+            f"DRAWING_QA '{label}': bimmux verify --drawings exited unexpectedly with code {proc.returncode}."
+        )
+
+    return {
+        "id": "R1_R7_REVIT_DRAWING_QA",
+        "label": label,
+        "document": str(report_data.get("document", "")),
+        "passed": len(failures) == 0,
+        "errors": err_count,
+        "warnings_count": warn_count,
+        "sheets_checked": int(summary.get("sheets_checked", 0)),
+        "views_checked": int(summary.get("views_checked", 0)),
+        "door_hinges_count": len(report_data.get("door_hinges") or []),
+        "findings": findings,
+        "warnings": warnings,
+        "failures": failures,
+    }
+
+
 def _check_metric_summary(chk: dict[str, Any]) -> str:
     cid = chk.get("id", "")
     if cid == "PRECONDITION_RESOLUTION":
@@ -135,6 +212,11 @@ def _check_metric_summary(chk: dict[str, Any]) -> str:
         return (
             f"fail={chk.get('fail_count', 0)}, warn={chk.get('warn_count', 0)}, "
             f"drawing_defects={chk.get('drawing_defect_count', 0)}"
+        )
+    if cid == "R1_R7_REVIT_DRAWING_QA":
+        return (
+            f"sheets={chk.get('sheets_checked', 0)}, views={chk.get('views_checked', 0)}, "
+            f"err={chk.get('errors', 0)}, warn={chk.get('warnings_count', 0)}"
         )
     return ""
 
@@ -203,7 +285,9 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         type=Path,
         help="JSON manifest of standalone views (border_views, view_pairs, color_diffs, bimcraft_logs).",
     )
-    p.add_argument("--bimmux-bin", type=Path, help="Optional path to bimmux CLI binary for `bimmux audit`.")
+    p.add_argument("--bimmux-bin", type=Path, help="Optional path to bimmux CLI binary for `bimmux audit` and `bimmux verify --drawings`.")
+    p.add_argument("--revit-target", help="Optional Revit daemon target (e.g. '2026' or 'pid:1234') to run live `bimmux verify --drawings` (R1-R7).")
+    p.add_argument("--revit-doc", help="Optional Revit document title/path filter passed as `--doc` to live `bimmux verify --drawings`.")
     p.add_argument("--sheet-key", help="Optional sheet sync_key or number (defaults to first sheet).")
     p.add_argument(
         "--accept-unsupported-view-kind",
@@ -261,6 +345,19 @@ def main(argv: Sequence[str] | None = None) -> int:
                     args.bimmux_bin, args.pulled_ir, label=f"pulled_ir:{args.pulled_ir.name}"
                 )
             )
+
+    # 1a. Optional live Revit `bimmux verify --drawings` (R1-R7)
+    if args.revit_target:
+        if not args.bimmux_bin:
+            print("ERROR: --bimmux-bin is required when using --revit-target.", file=sys.stderr)
+            return 2
+        checks.append(
+            run_bimmux_drawing_qa(
+                args.bimmux_bin,
+                args.revit_target,
+                revit_doc=args.revit_doc,
+            )
+        )
 
     ir_for_checks_path = args.pulled_ir or args.ir
     ir_doc: dict[str, Any] | None = None

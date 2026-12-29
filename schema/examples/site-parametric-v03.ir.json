@@ -1,0 +1,190 @@
+{
+  "schema_version": "0.3",
+  "units": "mm",
+  "coord_system": {
+    "origin": "project_base",
+    "offset": [0, 0, 0],
+    "rotation_deg": 0
+  },
+  "source": {
+    "id": "example:site-parametric-v03",
+    "tool": "bimmux-py",
+    "generated_at": "2026-12-29T00:00:00Z"
+  },
+  "materials": [
+    {
+      "name": "Concrete - Cast-in-Place",
+      "rgb": [185, 185, 185]
+    },
+    {
+      "name": "Soil - Site",
+      "rgb": [146, 128, 102]
+    },
+    {
+      "name": "Steel - Painted",
+      "rgb": [90, 96, 104]
+    },
+    {
+      "name": "Timber - Oak",
+      "rgb": [178, 134, 88]
+    }
+  ],
+  "system_types": [
+    {
+      "kind": "toposolid",
+      "name": "Site Soil - 400mm",
+      "layers": [
+        {
+          "material": "Soil - Site",
+          "thickness_mm": 400,
+          "function": "structure"
+        }
+      ]
+    },
+    {
+      "kind": "railing",
+      "name": "Terrace Guardrail 1100mm",
+      "height_mm": 1100,
+      "railing": {
+        "height_mm": 1100,
+        "spacing_mm": 120,
+        "rails": [
+          {
+            "name": "Top Rail",
+            "elevation_mm": 1100,
+            "width_mm": 50,
+            "height_mm": 40,
+            "material": "Steel - Painted"
+          }
+        ],
+        "posts": [
+          {
+            "name": "Main Post",
+            "kind": "post",
+            "spacing_mm": 1500,
+            "width_mm": 40,
+            "depth_mm": 40,
+            "material": "Steel - Painted"
+          }
+        ]
+      }
+    }
+  ],
+  "family_definitions": [
+    {
+      "key": "fam/bench_parametric",
+      "name": "Bench_Parametric",
+      "category": "OST_Furniture",
+      "parameters": [
+        { "name": "Width", "spec": "length", "scope": "type", "default": 1800 },
+        { "name": "Depth", "spec": "length", "scope": "type", "default": 500 },
+        { "name": "Height", "spec": "length", "scope": "type", "default": 450 }
+      ],
+      "types": [
+        {
+          "name": "1800x500",
+          "values": { "Width": 1800, "Depth": 500, "Height": 450 }
+        }
+      ],
+      "parametric": {
+        "forms": [
+          {
+            "id": "seat",
+            "kind": "box_extrusion",
+            "x0": "-Width / 2",
+            "x1": "Width / 2",
+            "y0": "-Depth / 2",
+            "y1": "Depth / 2",
+            "z0": "Height - 50",
+            "z1": "Height",
+            "material": "Timber - Oak"
+          }
+        ],
+        "symbols_2d": [
+          {
+            "type": "line",
+            "x0": "-Width / 2",
+            "y0": "0",
+            "x1": "Width / 2",
+            "y1": "0"
+          }
+        ]
+      }
+    }
+  ],
+  "elements": [
+    {
+      "sync_key": "level/L01",
+      "kind": "level",
+      "name": "Level 1",
+      "elevation": 0
+    },
+    {
+      "sync_key": "site/terrain_01",
+      "kind": "toposolid",
+      "name": "Main Site Terrain",
+      "level": "Level 1",
+      "type_name": "Site Soil - 400mm",
+      "thickness_mm": 400,
+      "boundary": [
+        { "type": "line", "start": [-2000, -2000, 0], "end": [12000, -2000, 0] },
+        { "type": "line", "start": [12000, -2000, 0], "end": [12000, 10000, 0] },
+        { "type": "line", "start": [12000, 10000, 0], "end": [-2000, 10000, 0] },
+        { "type": "line", "start": [-2000, 10000, 0], "end": [-2000, -2000, 0] }
+      ],
+      "points": [
+        [-2000, -2000, -100],
+        [12000, -2000, -50],
+        [12000, 10000, 150],
+        [-2000, 10000, 100]
+      ]
+    },
+    {
+      "sync_key": "site/boundary_01",
+      "kind": "property_line",
+      "name": "Plot Boundary",
+      "level": "Level 1",
+      "height": 1000,
+      "boundary": [
+        [-2000, -2000, -100],
+        [12000, -2000, -50],
+        [12000, 10000, 150],
+        [-2000, 10000, 100]
+      ]
+    },
+    {
+      "sync_key": "arch/railing/terrace_south",
+      "kind": "railing",
+      "name": "Terrace Guardrail South",
+      "level": "Level 1",
+      "type_name": "Terrace Guardrail 1100mm",
+      "height": 1100,
+      "path": [
+        { "type": "line", "start": [0, 0, 0], "end": [8000, 0, 0] }
+      ]
+    },
+    {
+      "sync_key": "arch/room_sep/lobby_split",
+      "kind": "room_separator",
+      "name": "Lobby Zone Divider",
+      "level": "Level 1",
+      "curve": {
+        "type": "line",
+        "start": [4000, 0, 0],
+        "end": [4000, 6000, 0]
+      }
+    },
+    {
+      "sync_key": "furn/bench_01",
+      "kind": "family_instance",
+      "name": "Terrace Bench 01",
+      "level": "Level 1",
+      "family_def_key": "fam/bench_parametric",
+      "family_name": "Bench_Parametric",
+      "type_name": "1800x500",
+      "category": "OST_Furniture",
+      "location": [2500, 1200, 0],
+      "rotation_deg": 0
+    }
+  ]
+}

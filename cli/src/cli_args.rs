@@ -169,7 +169,7 @@ pub enum Commands {
         shared_params: Option<PathBuf>,
     },
 
-    /// Verify live Revit geometry, volumes, materials, and presence against a Scene/BIM IR file (read-only)
+    /// Verify live Revit geometry, volumes, materials, presence, and (--drawings) 2D drawing QA against Revit (read-only)
     Verify(VerifyArgs),
 
     /// Capture a PNG screenshot of a Revit 3D inspection view or the active view
@@ -354,8 +354,16 @@ pub struct PullArgs {
 
 #[derive(Args)]
 pub struct VerifyArgs {
-    /// Scene/BIM IR file path or '-' for stdin
+    /// Scene/BIM IR file path or '-' for stdin (optional when --drawings is set for standalone live drawing QA)
     pub input: Option<PathBuf>,
+
+    /// Run live Revit 2D drawing QA (R1-R7 via drawing_qa RPC: viewport/label bounds & overlap, uncropped plans, annotation collisions, crop-clipped openings, tag text drift, and door hinges)
+    #[arg(long)]
+    pub drawings: bool,
+
+    /// Coordinate origin for live --drawings door hinge reporting (project_base, internal, survey)
+    #[arg(long)]
+    pub origin: Option<String>,
 
     /// Maximum allowed bounding-box coordinate difference in millimeters (default: 1.0)
     #[arg(long, default_value_t = crate::cmd_verify::DEFAULT_BBOX_TOL_MM)]
@@ -1144,7 +1152,13 @@ pub fn command_name(cmd: &Commands) -> &'static str {
         }
         Commands::Plan { .. } => "plan",
         Commands::Apply { .. } => "apply",
-        Commands::Verify(_) => "verify",
+        Commands::Verify(v) => {
+            if v.drawings && v.input.is_none() {
+                "drawing_qa"
+            } else {
+                "verify"
+            }
+        }
         Commands::Capture(_) => "capture_views",
         Commands::Export(e) => {
             if e.list {

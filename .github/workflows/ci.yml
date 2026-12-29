@@ -19,6 +19,32 @@ jobs:
         if: ${{ !env.ACT && runner.environment != 'self-hosted' }}
         with:
           key: rust-cli
+      - name: Prepare isolated sccache server (self-hosted)
+        if: ${{ !env.ACT && runner.environment == 'self-hosted' }}
+        shell: powershell
+        run: |
+          if ($env:RUSTC_WRAPPER -and ($env:RUSTC_WRAPPER -match '(?i)sccache(\.exe)?$')) {
+            $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+            $started = $false
+            for ($attempt = 1; $attempt -le 3; $attempt++) {
+              $listener = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, 0)
+              $listener.Start()
+              $port = $listener.LocalEndpoint.Port
+              $listener.Stop()
+              $env:SCCACHE_SERVER_PORT = "$port"
+              & $env:RUSTC_WRAPPER --start-server 2>&1 | Out-Host
+              if ($LASTEXITCODE -eq 0) {
+                [System.IO.File]::AppendAllText($env:GITHUB_ENV, "SCCACHE_SERVER_PORT=$port`n", $utf8NoBom)
+                Write-Host "Started isolated sccache server on 127.0.0.1:$port"
+                $started = $true
+                break
+              }
+            }
+            if (-not $started) {
+              Write-Warning "sccache --start-server failed after 3 attempts; disabling RUSTC_WRAPPER for this job."
+              [System.IO.File]::AppendAllText($env:GITHUB_ENV, "RUSTC_WRAPPER=`n", $utf8NoBom)
+            }
+          }
       - name: Clippy (-D warnings)
         run: cargo clippy --workspace --exclude bimmux-cockpit --all-targets -- -D warnings
       - uses: actions/setup-node@v4
@@ -39,13 +65,12 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Run native Rust viewer, audit, AGR, plugin & MCP integration tests
+      - name: Run full Python unit, viewer, audit, AGR, plugin & MCP test suite
         env:
           BIMMUX_REQUIRE_BIN: "1"
         run: |
-          pip install pytest jsonschema pyyaml
-          pytest tests/unit/test_bimmux_view.py tests/unit/test_viewer_mesh_winding.py tests/unit/test_adapters_and_security.py tests/unit/test_bimcraft_adapter.py tests/unit/test_bim_ready_guideline.py tests/unit/test_m8_decomposition_and_paths.py -v
-          pytest tests/unit/test_filters.py -k "audit or agr or struct_source or missing_dep" -v
+          pip install pytest jsonschema pyyaml pillow numpy matplotlib shapely trimesh mapbox-earcut
+          pytest tests/unit -v
       - name: Upload native Rust CLI & plugin artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -54,6 +79,13 @@ jobs:
             target/release/bimmux.exe
             target/release/bimmux-bimcraft.exe
             target/release/bimmux-import.exe
+      - name: Stop isolated sccache server (self-hosted)
+        if: ${{ always() && !env.ACT && runner.environment == 'self-hosted' && env.SCCACHE_SERVER_PORT != '' }}
+        shell: powershell
+        run: |
+          if ($env:RUSTC_WRAPPER -and ($env:RUSTC_WRAPPER -match '(?i)sccache(\.exe)?$')) {
+            & $env:RUSTC_WRAPPER --stop-server 2>$null | Out-Null
+          }
 
   cockpit:
     name: bimmux Cockpit (React + Tauri 2)
@@ -67,6 +99,32 @@ jobs:
         if: ${{ !env.ACT && runner.environment != 'self-hosted' }}
         with:
           key: cockpit
+      - name: Prepare isolated sccache server (self-hosted)
+        if: ${{ !env.ACT && runner.environment == 'self-hosted' }}
+        shell: powershell
+        run: |
+          if ($env:RUSTC_WRAPPER -and ($env:RUSTC_WRAPPER -match '(?i)sccache(\.exe)?$')) {
+            $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+            $started = $false
+            for ($attempt = 1; $attempt -le 3; $attempt++) {
+              $listener = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, 0)
+              $listener.Start()
+              $port = $listener.LocalEndpoint.Port
+              $listener.Stop()
+              $env:SCCACHE_SERVER_PORT = "$port"
+              & $env:RUSTC_WRAPPER --start-server 2>&1 | Out-Host
+              if ($LASTEXITCODE -eq 0) {
+                [System.IO.File]::AppendAllText($env:GITHUB_ENV, "SCCACHE_SERVER_PORT=$port`n", $utf8NoBom)
+                Write-Host "Started isolated sccache server on 127.0.0.1:$port"
+                $started = $true
+                break
+              }
+            }
+            if (-not $started) {
+              Write-Warning "sccache --start-server failed after 3 attempts; disabling RUSTC_WRAPPER for this job."
+              [System.IO.File]::AppendAllText($env:GITHUB_ENV, "RUSTC_WRAPPER=`n", $utf8NoBom)
+            }
+          }
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
@@ -81,6 +139,13 @@ jobs:
         run: |
           cargo clippy -p bimmux-cockpit --all-targets -- -D warnings
           cargo test -p bimmux-cockpit
+      - name: Stop isolated sccache server (self-hosted)
+        if: ${{ always() && !env.ACT && runner.environment == 'self-hosted' && env.SCCACHE_SERVER_PORT != '' }}
+        shell: powershell
+        run: |
+          if ($env:RUSTC_WRAPPER -and ($env:RUSTC_WRAPPER -match '(?i)sccache(\.exe)?$')) {
+            & $env:RUSTC_WRAPPER --stop-server 2>$null | Out-Null
+          }
 
   revit-daemon:
     name: C# Revit Daemon (Revit 2024/2025/2026)
@@ -107,10 +172,10 @@ jobs:
           python-version: "3.12"
       - name: Install test deps
         run: pip install pytest jsonschema pyyaml numpy shapely matplotlib trimesh mapbox-earcut pillow
-      - name: Validate Scene/BIM IR v0.1 & v0.2 schemas, export preset & examples
+      - name: Validate Scene/BIM IR v0.1..v0.4 schemas, export preset, family-map & examples
         run: |
           python tests/validate_schema.py
-          python -c "import json, jsonschema, pathlib; [jsonschema.Draft202012Validator.check_schema(json.loads(pathlib.Path(p).read_text(encoding='utf-8'))) for p in ('schema/scene-ir.v0.1.json', 'schema/scene-ir.v0.2.json', 'schema/export-preset.v0.1.json')]"
+          python -c "import json, jsonschema, pathlib; [jsonschema.Draft202012Validator.check_schema(json.loads(pathlib.Path(p).read_text(encoding='utf-8'))) for p in ('schema/scene-ir.v0.1.json', 'schema/scene-ir.v0.2.json', 'schema/scene-ir.v0.3.json', 'schema/scene-ir.v0.4.json', 'schema/export-preset.v0.1.json', 'schema/family-map.v1.json')]"
       - name: Check UI and scene sources for forbidden middot separators
         run: python tests/validate_ui_copy.py
       - name: Run Python headless pytest suite
