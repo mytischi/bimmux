@@ -1291,8 +1291,12 @@ export function App() {
 
   const latestActivity = activities[activities.length - 1] || null;
   const openTicketsCount = activeProject?.issues_open ?? 0;
+  const drawingDefectsCount =
+    activeDetail?.drawings?.defects.length ?? activeProject?.drawings_defects_count ?? 0;
   const checksCount =
-    clashErrors + (activeProject?.has_untrusted_scripts ? 1 : 0);
+    clashErrors +
+    drawingDefectsCount +
+    (activeProject?.has_untrusted_scripts ? 1 : 0);
 
   const submitManualPath = async () => {
     const rawLines = manualPath
@@ -1953,6 +1957,7 @@ export function App() {
                     }
                     selectedKeys={selectedKeys}
                     clashReport={activeDetail?.clash || null}
+                    drawings={activeDetail?.drawings || null}
                     onFocusElement={handleSearchPick}
                     onFocusClash={handleFocusClash}
                     onDeselectKey={handleDeselectKey}
@@ -2030,6 +2035,7 @@ export function App() {
                     elements={sceneIndex?.id === activeProject.id ? sceneIndex.elements : null}
                     clashReport={activeDetail?.clash || null}
                     mapCheckReport={activeDetail?.map_check || null}
+                    drawings={activeDetail?.drawings || null}
                     untrustedScripts={activeDetail?.untrusted_scripts || []}
                     readOnly={boot.readOnly}
                     onRunClash={async (opts) => {

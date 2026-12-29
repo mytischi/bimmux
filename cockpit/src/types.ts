@@ -57,6 +57,8 @@ export interface ProjectTabSummary {
   elements_count: number;
   clashes_total: number;
   clashes_errors: number;
+  drawings_sheets_count?: number;
+  drawings_defects_count?: number;
   issues_open: number;
   updated_at_ms: number;
   /** The compiled 3D scene can be fetched. Absent on older backends. */
@@ -358,12 +360,42 @@ export interface UntrustedScriptInfo {
   trusted: boolean;
 }
 
+export interface DrawingSheetSummary {
+  sync_key: string;
+  number: string;
+  name: string;
+  paper_size: string;
+  viewport_count: number;
+}
+
+export interface DrawingDefectSummary {
+  sync_key: string;
+  kind: string;
+  code: string;
+  status: "fail" | "error" | "warn" | string;
+  message: string;
+  hint?: string;
+  path?: string;
+}
+
+export interface DrawingsSummary {
+  sheets_count: number;
+  views_count: number;
+  items_count: number;
+  sheets: DrawingSheetSummary[];
+  views_by_kind: Record<string, number>;
+  defects: DrawingDefectSummary[];
+  defects_errors: number;
+  defects_warnings: number;
+}
+
 export interface ProjectDetail {
   summary: ProjectTabSummary;
   metrics: MetricsReport | null;
   history: MetricHistorySample[];
   clash: Record<string, unknown> | null;
   map_check: Record<string, unknown> | null;
+  drawings?: DrawingsSummary | null;
   dashboard: Record<string, unknown>;
   controls_schema: Record<string, unknown> | null;
   untrusted_scripts: UntrustedScriptInfo[];
