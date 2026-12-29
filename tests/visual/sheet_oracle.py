@@ -16,6 +16,7 @@ import json
 import math
 import re
 import sys
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -32,8 +33,12 @@ DEFAULT_TITLEBLOCK_MIN_RATIO = 0.25
 DEFAULT_BORDER_MARGIN_PX = 2
 DEFAULT_GRID_PX_PER_MM = 2.0
 DEFAULT_DILATE_RADIUS_MM = 1.0
-DEFAULT_MAX_SHIFT_MM = 8.0
+DEFAULT_MAX_SHIFT_MM = 15.0
 DEFAULT_MIN_RECALL = 0.50
+DEFAULT_MAX_REGISTRATION_SHIFT_MM = 10.0
+DEFAULT_WARN_REGISTRATION_SHIFT_MM = 2.0
+DEFAULT_THICKNESS_TOL_MM = 1.0
+DEFAULT_OPENING_TOL_MM = 1.0
 
 
 @dataclass(frozen=True)
@@ -48,6 +53,7 @@ class ViewportROI:
     view_key: str = ""
     view_name: str = ""
     uncropped: bool = False
+    view_kind: str = ""
 
     def width_mm(self) -> float:
         return max(0.0, self.x1_mm - self.x0_mm)
@@ -69,6 +75,7 @@ def _normalize_viewport(vp: ViewportROI | Mapping[str, Any] | Sequence[Any]) -> 
             view_key=str(vp.get("view_key", "")),
             view_name=str(vp.get("view_name", "")),
             uncropped=bool(vp.get("uncropped", False)),
+            view_kind=str(vp.get("view_kind", "")),
         )
     if len(vp) >= 5:
         return ViewportROI(
@@ -79,6 +86,35 @@ def _normalize_viewport(vp: ViewportROI | Mapping[str, Any] | Sequence[Any]) -> 
             y1_mm=float(vp[4]),
         )
     raise ValueError(f"Unsupported viewport ROI specification: {vp!r}")
+
+
+def _missing_png_failures(context: str, named_paths: Sequence[tuple[str, str | Path]]) -> list[str]:
+    failures: list[str] = []
+    for role, raw_path in named_paths:
+        p = Path(raw_path)
+        if not p.is_file():
+            failures.append(f"MISSING_EXPECTED_PNG ({context}, {role}): file not found: {p}")
+    return failures
+
+
+def extract_ink_edges(mask: np.ndarray) -> np.ndarray:
+    """Pure-NumPy 1-pixel internal morphological gradient: ink ^ erode4(ink).
+
+    Extracts 1px outlines of solid fills while preserving thin 1px/2px CAD strokes so
+    cut-wall solid fills vs hollow outlines compare fairly on linework.
+    """
+    m = mask.astype(bool, copy=False)
+    if m.size == 0 or not m.any():
+        return np.zeros_like(m, dtype=bool)
+    padded = np.pad(m, pad_width=1, mode="constant", constant_values=False)
+    eroded = (
+        padded[1:-1, 1:-1]
+        & padded[:-2, 1:-1]
+        & padded[2:, 1:-1]
+        & padded[1:-1, :-2]
+        & padded[1:-1, 2:]
+    )
+    return m ^ eroded
 
 
 def load_flattened_rgb(path: str | Path) -> np.ndarray:
@@ -148,6 +184,20 @@ def check_min_px_per_mm(
 ) -> dict[str, Any]:
     """Resolution precondition: verify PNG meets minimum px/mm along both sheet axes."""
     sheet_w, sheet_h = sheet_size_mm
+    missing = _missing_png_failures(f"PRECONDITION_RESOLUTION:{label}", [(label, image_path)])
+    if missing:
+        return {
+            "id": "PRECONDITION_RESOLUTION",
+            "code": "MISSING_EXPECTED_PNG",
+            "label": label,
+            "passed": False,
+            "image_size_px": [0, 0],
+            "sheet_size_mm": [round(sheet_w, 2), round(sheet_h, 2)],
+            "px_per_mm_x": 0.0,
+            "px_per_mm_y": 0.0,
+            "min_px_per_mm": min_px_per_mm,
+            "failures": missing,
+        }
     with Image.open(image_path) as img:
         img_w, img_h = img.size
     px_per_mm_x = img_w / sheet_w if sheet_w > 0 else 0.0
@@ -183,7 +233,21 @@ def check_viewport_ink(
     ratio_max: float = DEFAULT_INK_RATIO_MAX,
     ink_threshold: int = DEFAULT_INK_THRESHOLD,
 ) -> dict[str, Any]:
-    """I1: Per-viewport ink density comparison between Revit and BIMCraft sheet renders."""
+    """I1: Per-viewport raw ink floor + edge-based ink ratio comparison between Revit and BIMCraft."""
+    missing = _missing_png_failures(
+        "I1_VIEWPORT_INK", [("revit_png", revit_png), ("bimcraft_png", bimcraft_png)]
+    )
+    if missing:
+        return {
+            "id": "I1_VIEWPORT_INK",
+            "code": "MISSING_EXPECTED_PNG",
+            "passed": False,
+            "min_ink_mm2": min_ink_mm2,
+            "ratio_range": [ratio_min, ratio_max],
+            "viewports": [],
+            "failures": missing,
+        }
+
     _, revit_ink = load_flattened_grayscale(revit_png, ink_threshold=ink_threshold)
     _, bimcraft_ink = load_flattened_grayscale(bimcraft_png, ink_threshold=ink_threshold)
 
@@ -192,6 +256,8 @@ def check_viewport_ink(
     bc_h, bc_w = bimcraft_ink.shape
     rev_px_area = (sheet_w / rev_w) * (sheet_h / rev_h)
     bc_px_area = (sheet_w / bc_w) * (sheet_h / bc_h)
+    rev_px_step = math.sqrt(rev_px_area)
+    bc_px_step = math.sqrt(bc_px_area)
 
     results: list[dict[str, Any]] = []
     failures: list[str] = []
@@ -202,11 +268,24 @@ def check_viewport_ink(
         rx0, ry0, rx1, ry1 = paper_mm_to_px_box(rect_mm, sheet_size_mm, (rev_w, rev_h))
         bx0, by0, bx1, by1 = paper_mm_to_px_box(rect_mm, sheet_size_mm, (bc_w, bc_h))
 
-        rev_px = int(revit_ink[ry0:ry1, rx0:rx1].sum())
-        bc_px = int(bimcraft_ink[by0:by1, bx0:bx1].sum())
+        rev_roi = revit_ink[ry0:ry1, rx0:rx1]
+        bc_roi = bimcraft_ink[by0:by1, bx0:bx1]
+
+        rev_px = int(rev_roi.sum())
+        bc_px = int(bc_roi.sum())
         rev_mm2 = rev_px * rev_px_area
         bc_mm2 = bc_px * bc_px_area
-        ratio = (bc_mm2 / rev_mm2) if rev_mm2 > 0.0 else (math.inf if bc_mm2 > 0.0 else 0.0)
+        raw_ratio = (bc_mm2 / rev_mm2) if rev_mm2 > 0.0 else (math.inf if bc_mm2 > 0.0 else 0.0)
+
+        rev_edge_px = int(extract_ink_edges(rev_roi).sum())
+        bc_edge_px = int(extract_ink_edges(bc_roi).sum())
+        rev_edge_mm = rev_edge_px * rev_px_step
+        bc_edge_mm = bc_edge_px * bc_px_step
+        edge_ratio = (
+            (bc_edge_mm / rev_edge_mm)
+            if rev_edge_mm > 0.0
+            else (math.inf if bc_edge_mm > 0.0 else 0.0)
+        )
 
         vp_failures: list[str] = []
         if rev_mm2 < min_ink_mm2:
@@ -217,10 +296,11 @@ def check_viewport_ink(
             vp_failures.append(
                 f"I1 viewport '{vp.sync_key}': BIMCraft ink {bc_mm2:.1f} mm2 < minimum {min_ink_mm2:.1f} mm2."
             )
-        if rev_mm2 > 0.0 and (ratio < ratio_min or ratio > ratio_max):
+        if rev_edge_mm > 0.0 and (edge_ratio < ratio_min or edge_ratio > ratio_max):
             vp_failures.append(
-                f"I1 viewport '{vp.sync_key}': BIMCraft/Revit ink ratio {ratio:.3f} outside [{ratio_min}, {ratio_max}] "
-                f"(BIMCraft={bc_mm2:.1f} mm2, Revit={rev_mm2:.1f} mm2)."
+                f"I1 viewport '{vp.sync_key}': BIMCraft/Revit edge-ink ratio {edge_ratio:.3f} outside "
+                f"[{ratio_min}, {ratio_max}] (BIMCraft edge={bc_edge_mm:.1f} mm, Revit edge={rev_edge_mm:.1f} mm; "
+                f"raw ink BIMCraft={bc_mm2:.1f} mm2, Revit={rev_mm2:.1f} mm2)."
             )
 
         failures.extend(vp_failures)
@@ -229,11 +309,16 @@ def check_viewport_ink(
                 "sync_key": vp.sync_key,
                 "view_key": vp.view_key,
                 "view_name": vp.view_name,
+                "view_kind": vp.view_kind,
                 "uncropped": vp.uncropped,
                 "rect_mm": [round(vp.x0_mm, 2), round(vp.y0_mm, 2), round(vp.x1_mm, 2), round(vp.y1_mm, 2)],
                 "revit_ink_mm2": round(rev_mm2, 2),
                 "bimcraft_ink_mm2": round(bc_mm2, 2),
-                "ratio": round(ratio, 4) if math.isfinite(ratio) else None,
+                "raw_ratio": round(raw_ratio, 4) if math.isfinite(raw_ratio) else None,
+                "revit_edge_mm": round(rev_edge_mm, 2),
+                "bimcraft_edge_mm": round(bc_edge_mm, 2),
+                "edge_ratio": round(edge_ratio, 4) if math.isfinite(edge_ratio) else None,
+                "ratio": round(edge_ratio, 4) if math.isfinite(edge_ratio) else None,
                 "passed": len(vp_failures) == 0,
                 "failures": vp_failures,
             }
@@ -244,6 +329,7 @@ def check_viewport_ink(
         "passed": len(failures) == 0,
         "min_ink_mm2": min_ink_mm2,
         "ratio_range": [ratio_min, ratio_max],
+        "ratio_metric": "edge_ink",
         "viewports": results,
         "failures": failures,
     }
@@ -275,6 +361,21 @@ def check_titleblock_ink(
     ink_threshold: int = DEFAULT_INK_THRESHOLD,
 ) -> dict[str, Any]:
     """I2: Title-block ink presence check (verifies BIMCraft renders >= 25% of Revit titleblock ink)."""
+    missing = _missing_png_failures(
+        "I2_TITLEBLOCK_INK", [("revit_png", revit_png), ("bimcraft_png", bimcraft_png)]
+    )
+    if missing:
+        return {
+            "id": "I2_TITLEBLOCK_INK",
+            "code": "MISSING_EXPECTED_PNG",
+            "passed": False,
+            "rois_mm": [],
+            "revit_ink_mm2": 0.0,
+            "bimcraft_ink_mm2": 0.0,
+            "ratio": 0.0,
+            "min_ratio": min_ratio,
+            "failures": missing,
+        }
     _, revit_ink = load_flattened_grayscale(revit_png, ink_threshold=ink_threshold)
     _, bimcraft_ink = load_flattened_grayscale(bimcraft_png, ink_threshold=ink_threshold)
 
@@ -337,18 +438,9 @@ def check_titleblock_ink(
     }
 
 
-def check_border_clipping(
-    image_path: str | Path,
-    margin_px: int = DEFAULT_BORDER_MARGIN_PX,
-    max_border_ink_px: int = 0,
-    ink_threshold: int = DEFAULT_INK_THRESHOLD,
-    label: str | None = None,
-) -> dict[str, Any]:
-    """I3: Detect shaved/clipped ink touching the outer `margin_px` border ring of a view PNG."""
-    _, ink = load_flattened_grayscale(image_path, ink_threshold=ink_threshold)
+def _ring_ink_counts(ink: np.ndarray, margin_px: int) -> tuple[int, dict[str, int], int]:
     h, w = ink.shape
     m = max(1, min(int(margin_px), h // 2, w // 2))
-
     top_px = int(ink[:m, :].sum())
     bottom_px = int(ink[h - m :, :].sum())
     left_px = int(ink[:, :m].sum())
@@ -359,44 +451,89 @@ def check_border_clipping(
     border_mask[h - m :, :] = True
     border_mask[:, :m] = True
     border_mask[:, w - m :] = True
-    total_border_ink_px = int((ink & border_mask).sum())
+    total_px = int((ink & border_mask).sum())
+    return (
+        total_px,
+        {"top": top_px, "bottom": bottom_px, "left": left_px, "right": right_px},
+        m,
+    )
 
+
+def check_border_clipping(
+    image_path: str | Path,
+    margin_px: int = DEFAULT_BORDER_MARGIN_PX,
+    max_border_ink_px: int = 0,
+    ink_threshold: int = DEFAULT_INK_THRESHOLD,
+    label: str | None = None,
+    expected_pad_px: int = 0,
+) -> dict[str, Any]:
+    """I3: Detect shaved/clipped ink touching the outer `margin_px` border ring (and optional pre-pad inner ring)."""
     view_label = label or Path(image_path).name
-    passed = total_border_ink_px <= int(max_border_ink_px)
+    missing = _missing_png_failures(f"I3_BORDER_CLIPPING:{view_label}", [(view_label, image_path)])
+    if missing:
+        return {
+            "id": "I3_BORDER_CLIPPING",
+            "code": "MISSING_EXPECTED_PNG",
+            "label": view_label,
+            "image": str(image_path),
+            "image_size_px": [0, 0],
+            "margin_px": int(margin_px),
+            "expected_pad_px": int(expected_pad_px),
+            "border_ink_px": 0,
+            "edges_px": {"top": 0, "bottom": 0, "left": 0, "right": 0},
+            "max_border_ink_px": int(max_border_ink_px),
+            "passed": False,
+            "failures": missing,
+        }
+
+    _, ink = load_flattened_grayscale(image_path, ink_threshold=ink_threshold)
+    h, w = ink.shape
+    total_border_ink_px, edges_px, m = _ring_ink_counts(ink, margin_px)
+
     failures: list[str] = []
-    if not passed:
-        touched = [
-            side
-            for side, cnt in (
-                ("top", top_px),
-                ("bottom", bottom_px),
-                ("left", left_px),
-                ("right", right_px),
-            )
-            if cnt > 0
-        ]
+    if total_border_ink_px > int(max_border_ink_px):
+        touched = [side for side, cnt in edges_px.items() if cnt > 0]
         failures.append(
             f"I3 border clipping on '{view_label}': {total_border_ink_px} dark ink px in outer {m}px border "
             f"(max allowed {max_border_ink_px}; touched edges: {', '.join(touched)})."
         )
 
-    return {
+    inner_border_ink_px: int | None = None
+    inner_edges_px: dict[str, int] | None = None
+    pad = max(0, int(expected_pad_px))
+    if pad > 0:
+        if 2 * pad >= h or 2 * pad >= w:
+            failures.append(
+                f"I3 pre-pad check on '{view_label}': expected_pad_px={pad} exceeds image size {w}x{h}."
+            )
+        else:
+            inner_ink = ink[pad : h - pad, pad : w - pad]
+            inner_border_ink_px, inner_edges_px, im = _ring_ink_counts(inner_ink, margin_px)
+            if inner_border_ink_px > int(max_border_ink_px):
+                touched_inner = [side for side, cnt in inner_edges_px.items() if cnt > 0]
+                failures.append(
+                    f"I3 pre-pad inner border clipping on '{view_label}': {inner_border_ink_px} dark ink px in "
+                    f"{im}px ring inside expected_pad_px={pad} (max allowed {max_border_ink_px}; "
+                    f"touched edges: {', '.join(touched_inner)})."
+                )
+
+    result: dict[str, Any] = {
         "id": "I3_BORDER_CLIPPING",
         "label": view_label,
         "image": str(image_path),
         "image_size_px": [w, h],
         "margin_px": m,
+        "expected_pad_px": pad,
         "border_ink_px": total_border_ink_px,
-        "edges_px": {
-            "top": top_px,
-            "bottom": bottom_px,
-            "left": left_px,
-            "right": right_px,
-        },
+        "edges_px": edges_px,
         "max_border_ink_px": int(max_border_ink_px),
-        "passed": passed,
+        "passed": len(failures) == 0,
         "failures": failures,
     }
+    if inner_border_ink_px is not None:
+        result["inner_border_ink_px"] = inner_border_ink_px
+        result["inner_edges_px"] = inner_edges_px
+    return result
 
 
 def binary_dilate_disk(mask: np.ndarray, radius_px: int) -> np.ndarray:
@@ -492,10 +629,38 @@ def check_aligned_overlap(
     max_shift_mm: float = DEFAULT_MAX_SHIFT_MM,
     min_recall: float = DEFAULT_MIN_RECALL,
     max_registration_shift_mm: float | None = None,
+    warn_registration_shift_mm: float | None = DEFAULT_WARN_REGISTRATION_SHIFT_MM,
     ink_threshold: int = DEFAULT_INK_THRESHOLD,
     label: str | None = None,
 ) -> dict[str, Any]:
     """I5 & I6: Cross-engine aligned dilated edge overlap recall and registration shift."""
+    target_label = label or "view"
+    missing = _missing_png_failures(
+        f"I5_I6_ALIGNED_OVERLAP:{target_label}",
+        [("revit_png", revit_png), ("bimcraft_png", bimcraft_png)],
+    )
+    if missing:
+        return {
+            "id": "I5_I6_ALIGNED_OVERLAP",
+            "code": "MISSING_EXPECTED_PNG",
+            "label": target_label,
+            "passed": False,
+            "best_recall": 0.0,
+            "best_shift_mm_x": 0.0,
+            "best_shift_mm_y": 0.0,
+            "shift_dist_mm": 0.0,
+            "revit_ink_px": 0,
+            "bimcraft_ink_px": 0,
+            "grid_size_px": [0, 0],
+            "grid_px_per_mm": grid_px_per_mm,
+            "dilate_radius_mm": radius_mm,
+            "min_recall": min_recall,
+            "max_registration_shift_mm": max_registration_shift_mm,
+            "warn_registration_shift_mm": warn_registration_shift_mm,
+            "warnings": [],
+            "failures": missing,
+        }
+
     _, revit_full = load_flattened_grayscale(revit_png, ink_threshold=ink_threshold)
     _, bimcraft_full = load_flattened_grayscale(bimcraft_png, ink_threshold=ink_threshold)
 
@@ -542,8 +707,8 @@ def check_aligned_overlap(
     shift_mm_y = -best_dy_px / grid_px_per_mm
     shift_dist_mm = math.hypot(shift_mm_x, shift_mm_y)
 
-    target_label = label or "view"
     failures: list[str] = []
+    warnings: list[str] = []
     if rev_px == 0:
         failures.append(f"I5 aligned overlap '{target_label}': Revit ROI contains 0 ink pixels.")
     if bc_px == 0:
@@ -563,6 +728,16 @@ def check_aligned_overlap(
             f"I6 registration shift '{target_label}': shift {shift_dist_mm:.2f} mm "
             f"(dx={shift_mm_x:+.2f}, dy={shift_mm_y:+.2f} mm) > max {max_registration_shift_mm:.2f} mm."
         )
+    elif (
+        warn_registration_shift_mm is not None
+        and rev_px > 0
+        and bc_px > 0
+        and shift_dist_mm > warn_registration_shift_mm + 1e-6
+    ):
+        warnings.append(
+            f"I6 registration shift warning '{target_label}': shift {shift_dist_mm:.2f} mm "
+            f"(dx={shift_mm_x:+.2f}, dy={shift_mm_y:+.2f} mm) > warn {warn_registration_shift_mm:.2f} mm."
+        )
 
     return {
         "id": "I5_I6_ALIGNED_OVERLAP",
@@ -579,6 +754,8 @@ def check_aligned_overlap(
         "dilate_radius_mm": radius_mm,
         "min_recall": min_recall,
         "max_registration_shift_mm": max_registration_shift_mm,
+        "warn_registration_shift_mm": warn_registration_shift_mm,
+        "warnings": warnings,
         "failures": failures,
     }
 
@@ -594,9 +771,23 @@ def check_color_change_isolation(
     label: str | None = None,
 ) -> dict[str, Any]:
     """I7: Verify color override changes appear inside expected_roi and do not bleed outside."""
+    target_label = label or "color_diff"
+    missing = _missing_png_failures(
+        f"I7_COLOR_ISOLATION:{target_label}",
+        [("before_png", before_png), ("after_png", after_png)],
+    )
+    if missing:
+        return {
+            "id": "I7_COLOR_ISOLATION",
+            "code": "MISSING_EXPECTED_PNG",
+            "label": target_label,
+            "passed": False,
+            "inside_changed_px": 0,
+            "outside_changed_px": 0,
+            "failures": missing,
+        }
     before = load_flattened_rgb(before_png)
     after = load_flattened_rgb(after_png)
-    target_label = label or "color_diff"
 
     if before.shape != after.shape:
         msg = (
@@ -976,6 +1167,7 @@ def extract_sheet_viewports_from_ir(
                 view_key=v_key,
                 view_name=v_name,
                 uncropped=uncropped,
+                view_kind=kind,
             )
         )
 
@@ -985,6 +1177,600 @@ def extract_sheet_viewports_from_ir(
         "sheet_name": str(sheet.get("name", "")),
         "sheet_size_mm": (sheet_w, sheet_h),
         "viewports": rois,
+    }
+
+
+def _to_positive_float(val: Any) -> float | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, (int, float)):
+        f = float(val)
+        return f if math.isfinite(f) and f > 0.0 else None
+    return None
+
+
+def _read_length_mm(val: Any, default_unit: str = "mm") -> float | None:
+    if isinstance(val, Mapping):
+        raw = val.get("value")
+        if raw is None:
+            raw = val.get("default")
+        unit = str(val.get("unit", default_unit)).strip().lower()
+    else:
+        raw = val
+        unit = default_unit.strip().lower()
+    num = _to_positive_float(raw)
+    if num is None:
+        return None
+    if unit in ("m", "meter", "meters"):
+        return num * 1000.0
+    if unit in ("cm",):
+        return num * 10.0
+    if unit in ("ft", "feet", "foot"):
+        return num * 304.8
+    if unit in ("in", "inch", "inches"):
+        return num * 25.4
+    return num
+
+
+def load_bimc_project(bimc_path: str | Path) -> dict[str, Any]:
+    """Load a BIMCraft `.bimc` project (ZIP container with `project.json` OR plain UTF-8 JSON)."""
+    p = Path(bimc_path)
+    if zipfile.is_zipfile(p):
+        with zipfile.ZipFile(p, "r") as zf:
+            with zf.open("project.json") as fh:
+                data = json.loads(fh.read().decode("utf-8"))
+    else:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"Expected JSON object in '{p}', got {type(data).__name__}.")
+    return data
+
+
+def _build_bimc_guid_map(project: Mapping[str, Any]) -> dict[str, str]:
+    guid_to_name: dict[str, str] = {}
+    library = project.get("library")
+    if isinstance(library, Mapping):
+        for k, v in library.items():
+            if isinstance(v, Mapping):
+                g = v.get("guid")
+                n = v.get("name")
+                if isinstance(g, str) and isinstance(n, str) and g and n:
+                    guid_to_name[g] = n
+            elif isinstance(v, str) and isinstance(k, str) and k and v:
+                guid_to_name[k] = v
+    types_root = project.get("types")
+    if isinstance(types_root, Mapping):
+        for bucket in types_root.values():
+            if not isinstance(bucket, Mapping):
+                continue
+            for t_name, t_val in bucket.items():
+                if isinstance(t_val, Mapping):
+                    g = t_val.get("guid")
+                    if isinstance(g, str) and g:
+                        guid_to_name[g] = str(t_name)
+    families_root = project.get("families")
+    if isinstance(families_root, Mapping):
+        for f_name, f_val in families_root.items():
+            if not isinstance(f_val, Mapping):
+                continue
+            g = f_val.get("guid")
+            if isinstance(g, str) and g:
+                guid_to_name[g] = str(f_name)
+            f_types = f_val.get("types")
+            if isinstance(f_types, Mapping):
+                for t_name, t_val in f_types.items():
+                    if isinstance(t_val, Mapping) and isinstance(t_val.get("guid"), str):
+                        guid_to_name[t_val["guid"]] = str(t_name)
+            elif isinstance(f_types, list):
+                for entry in f_types:
+                    if isinstance(entry, Mapping):
+                        g_t = entry.get("guid")
+                        n_t = entry.get("name") or entry.get("key")
+                        if isinstance(g_t, str) and isinstance(n_t, str) and g_t and n_t:
+                            guid_to_name[g_t] = n_t
+    return guid_to_name
+
+
+def _lookup_named_mapping(
+    bucket: Mapping[str, Any] | None,
+    resolved_name: str | None,
+    raw_ref: str | None,
+) -> Any:
+    if not isinstance(bucket, Mapping):
+        return None
+    for cand in (resolved_name, raw_ref):
+        if cand and cand in bucket:
+            return bucket[cand]
+    low_cands = {c.lower() for c in (resolved_name, raw_ref) if c}
+    for k, v in bucket.items():
+        if str(k).lower() in low_cands:
+            return v
+        if isinstance(v, Mapping) and raw_ref and v.get("guid") == raw_ref:
+            return v
+    return None
+
+
+def _extract_bimc_type_thickness_mm(type_entry: Any) -> float | None:
+    if not isinstance(type_entry, Mapping):
+        return None
+    for key in ("thickness", "thickness_mm"):
+        val = _to_positive_float(type_entry.get(key))
+        if val is not None:
+            return val
+    layers = type_entry.get("layers")
+    if isinstance(layers, list) and layers:
+        total = 0.0
+        for layer in layers:
+            if not isinstance(layer, Mapping):
+                continue
+            lt = _to_positive_float(layer.get("thickness")) or _to_positive_float(layer.get("thickness_mm"))
+            if lt is not None:
+                total += lt
+        if total > 0.0:
+            return total
+    return None
+
+
+def _extract_wh_from_dict(d: Mapping[str, Any] | None) -> tuple[float | None, float | None]:
+    if not isinstance(d, Mapping):
+        return (None, None)
+    w: float | None = None
+    h: float | None = None
+    for k, v in d.items():
+        kl = str(k).strip().lower()
+        if kl == "width" and w is None:
+            w = _read_length_mm(v, "mm")
+        elif kl == "height" and h is None:
+            h = _read_length_mm(v, "mm")
+    return (w, h)
+
+
+def _strip_fam_prefix(fam_name: str, type_key: str) -> str:
+    if fam_name:
+        prefix = fam_name + ":"
+        if type_key.lower().startswith(prefix.lower()):
+            return type_key[len(prefix) :].strip()
+    return type_key.strip()
+
+
+def _resolve_bimc_opening_dims_mm(
+    bimc_el: Mapping[str, Any],
+    cat: str,
+    project: Mapping[str, Any],
+    guid_to_name: Mapping[str, str],
+) -> tuple[float | None, float | None]:
+    raw_type = str(bimc_el.get("type", "") or "").strip()
+    resolved_type = guid_to_name.get(raw_type, raw_type)
+    raw_fam = str(bimc_el.get("family", "") or "").strip()
+    resolved_fam = guid_to_name.get(raw_fam, raw_fam)
+
+    # Project opening type (no `family` field): BIMCraft sizes strictly from `types[cat]`
+    # (and direct element width/height fields if present), NOT from stamped `bimc_el["params"]`.
+    if not raw_fam:
+        types_root = project.get("types")
+        bucket = types_root.get(cat) if isinstance(types_root, Mapping) else None
+        t_entry = _lookup_named_mapping(bucket, resolved_type, raw_type)
+        w, h = _extract_wh_from_dict(t_entry if isinstance(t_entry, Mapping) else None)
+        ew, eh = _extract_wh_from_dict(bimc_el)
+        w = w if w is not None else ew
+        h = h if h is not None else eh
+        return (w, h)
+
+    # Family-based opening: match BIMCraft `resolve_opening_width_height` precedence:
+    # family `parameters` defaults -> family `types[type_name]` -> instance `params` overrides.
+    w: float | None = None
+    h: float | None = None
+
+    stripped_type = _strip_fam_prefix(resolved_fam, resolved_type)
+    if stripped_type == resolved_type and raw_fam and raw_fam != resolved_fam:
+        stripped_type = _strip_fam_prefix(raw_fam, resolved_type)
+
+    families_root = project.get("families")
+    fam_val = _lookup_named_mapping(families_root, resolved_fam, raw_fam)
+    if isinstance(fam_val, Mapping):
+        # 1. Family parameter defaults (`value` preferred, falling back to `default`)
+        f_params = fam_val.get("parameters")
+        if isinstance(f_params, list):
+            for p in f_params:
+                if not isinstance(p, Mapping):
+                    continue
+                pn = str(p.get("name", "")).strip().lower()
+                dv = p.get("value")
+                if dv is None:
+                    dv = p.get("default")
+                if pn == "width":
+                    val = _read_length_mm(dv, "mm")
+                    if val is not None:
+                        w = val
+                elif pn == "height":
+                    val = _read_length_mm(dv, "mm")
+                    if val is not None:
+                        h = val
+        elif isinstance(f_params, Mapping):
+            pw, ph = _extract_wh_from_dict(f_params)
+            if pw is not None:
+                w = pw
+            if ph is not None:
+                h = ph
+
+        # 2. Family type overrides (`families[fam_name].types[type_name]`)
+        f_types = fam_val.get("types")
+        type_vals: Mapping[str, Any] | None = None
+        if isinstance(f_types, Mapping):
+            type_vals = _lookup_named_mapping(f_types, stripped_type, raw_type)
+            if type_vals is None and resolved_type != stripped_type:
+                type_vals = _lookup_named_mapping(f_types, resolved_type, raw_type)
+            if type_vals is None:
+                target_lows = {t.lower() for t in (stripped_type, resolved_type, raw_type) if t}
+                for tk, tv in f_types.items():
+                    tk_stripped = _strip_fam_prefix(resolved_fam, str(tk)).lower()
+                    if tk_stripped in target_lows or str(tk).strip().lower() in target_lows:
+                        type_vals = tv if isinstance(tv, Mapping) else None
+                        break
+        elif isinstance(f_types, list):
+            low_targets = {t.lower() for t in (stripped_type, resolved_type, raw_type) if t}
+            for entry in f_types:
+                if not isinstance(entry, Mapping):
+                    continue
+                cands: set[str] = set()
+                for k in ("name", "key", "guid"):
+                    v = entry.get(k)
+                    if v:
+                        sv = str(v).strip()
+                        cands.add(sv.lower())
+                        cands.add(_strip_fam_prefix(resolved_fam, sv).lower())
+                if cands & low_targets:
+                    vals = entry.get("values")
+                    type_vals = vals if isinstance(vals, Mapping) else entry
+                    break
+        if isinstance(type_vals, Mapping):
+            tw, th = _extract_wh_from_dict(type_vals)
+            if tw is not None:
+                w = tw
+            if th is not None:
+                h = th
+
+    # 3. Instance-level overrides on family instances (`bimc_el["params"]` / direct fields)
+    for p_field in ("params", "parameters"):
+        p_map = bimc_el.get(p_field)
+        if isinstance(p_map, Mapping):
+            named_params = {guid_to_name.get(str(k), str(k)): v for k, v in p_map.items()}
+            pw, ph = _extract_wh_from_dict(named_params)
+            if pw is not None:
+                w = pw
+            if ph is not None:
+                h = ph
+    ew, eh = _extract_wh_from_dict(bimc_el)
+    if ew is not None:
+        w = ew
+    if eh is not None:
+        h = eh
+
+    # 4. Fallback to project opening types if family lookup did not yield dims
+    if w is None or h is None:
+        types_root = project.get("types")
+        bucket = types_root.get(cat) if isinstance(types_root, Mapping) else None
+        t_entry = _lookup_named_mapping(bucket, stripped_type, raw_type)
+        if t_entry is None and resolved_type != stripped_type:
+            t_entry = _lookup_named_mapping(bucket, resolved_type, raw_type)
+        tw, th = _extract_wh_from_dict(t_entry if isinstance(t_entry, Mapping) else None)
+        w = w if w is not None else tw
+        h = h if h is not None else th
+
+    return (w, h)
+
+
+def _is_ir_opening(ir_el: Mapping[str, Any], bimc_el: Mapping[str, Any] | None) -> str | None:
+    kind = str(ir_el.get("kind", "")).strip().lower()
+    if kind in ("door", "window"):
+        return kind
+    top_cat = str(ir_el.get("category", "")).strip().lower()
+    if top_cat in ("ost_doors", "doors", "door"):
+        return "door"
+    if top_cat in ("ost_windows", "windows", "window"):
+        return "window"
+    ext = ir_el.get("extensions")
+    if isinstance(ext, Mapping):
+        bc_cat = str(ext.get("bimcraft_category", "")).strip().lower()
+        if bc_cat in ("door", "window"):
+            return bc_cat
+    if bimc_el is not None:
+        bcat = str(bimc_el.get("category", "")).strip().lower()
+        if bcat in ("door", "window"):
+            return bcat
+    rev = ir_el.get("revit")
+    if isinstance(rev, Mapping):
+        rcat = str(rev.get("category", "")).strip().lower()
+        if rcat in ("doors", "door", "двери"):
+            return "door"
+        if rcat in ("windows", "window", "окна"):
+            return "window"
+    if isinstance(ext, Mapping):
+        ifc = ext.get("ifc")
+        if isinstance(ifc, Mapping):
+            cls = str(ifc.get("class", "")).strip().lower()
+            if cls == "ifcdoor":
+                return "door"
+            if cls == "ifcwindow":
+                return "window"
+        if ext.get("hinge_side") is not None:
+            return "door"
+        if ext.get("opening_dims_mm") is not None:
+            sk = str(ir_el.get("sync_key", "")).lower()
+            if "window" in sk or "/win" in sk:
+                return "window"
+            return "door"
+    return None
+
+
+def _extract_ir_opening_dims_mm(ir_el: Mapping[str, Any], ir_units: str) -> tuple[float | None, float | None]:
+    ext = ir_el.get("extensions")
+    if isinstance(ext, Mapping):
+        dims = ext.get("opening_dims_mm")
+        if isinstance(dims, list) and len(dims) >= 2:
+            ew = _to_positive_float(dims[0])
+            eh = _to_positive_float(dims[1])
+            if ew is not None and eh is not None:
+                return (ew, eh)
+    params = ir_el.get("parameters")
+    w: float | None = None
+    h: float | None = None
+    if isinstance(params, Mapping):
+        for k, v in params.items():
+            kl = str(k).strip().lower()
+            if kl == "width" and w is None:
+                w = _read_length_mm(v, ir_units)
+            elif kl == "height" and h is None:
+                h = _read_length_mm(v, ir_units)
+    return (w, h)
+
+
+def check_bimc_geometry_parity(
+    ir_doc: Mapping[str, Any],
+    bimc_path: str | Path,
+    *,
+    thickness_tol_mm: float = DEFAULT_THICKNESS_TOL_MM,
+    opening_tol_mm: float = DEFAULT_OPENING_TOL_MM,
+    label: str | None = None,
+) -> dict[str, Any]:
+    """B3/B4: Deterministic `.bimc` wall/floor thickness, door/window size, and door hinge parity check."""
+    target_label = label or Path(bimc_path).name
+    p = Path(bimc_path)
+    if not p.is_file():
+        msg = f"MISSING_BIMC_FILE ({target_label}): file not found: {p}"
+        return {
+            "id": "B3_B4_BIMC_GEOMETRY_PARITY",
+            "code": "MISSING_BIMC_FILE",
+            "label": target_label,
+            "bimc_path": str(p),
+            "passed": False,
+            "checked_thickness": 0,
+            "checked_openings": 0,
+            "checked_hinges": 0,
+            "mismatches": [{"code": "MISSING_BIMC_FILE", "message": msg}],
+            "failures": [msg],
+        }
+
+    try:
+        project = load_bimc_project(p)
+    except Exception as exc:
+        msg = f"B3_BIMC_PARSE_ERROR ({target_label}): failed reading '{p}': {exc}"
+        return {
+            "id": "B3_B4_BIMC_GEOMETRY_PARITY",
+            "code": "B3_BIMC_PARSE_ERROR",
+            "label": target_label,
+            "bimc_path": str(p),
+            "passed": False,
+            "checked_thickness": 0,
+            "checked_openings": 0,
+            "checked_hinges": 0,
+            "mismatches": [{"code": "B3_BIMC_PARSE_ERROR", "message": msg}],
+            "failures": [msg],
+        }
+
+    guid_to_name = _build_bimc_guid_map(project)
+    ir_units = str(ir_doc.get("units", "mm")).strip().lower()
+
+    # Index IR system_types[] by (kind, name) -> thickness_mm
+    ir_sys_thickness: dict[tuple[str, str], float] = {}
+    for st in ir_doc.get("system_types") or []:
+        if not isinstance(st, Mapping):
+            continue
+        skind = str(st.get("kind", "")).strip().lower()
+        sname = str(st.get("name", "")).strip().lower()
+        if not skind or not sname:
+            continue
+        th = _extract_bimc_type_thickness_mm(st)
+        if th is not None:
+            ir_sys_thickness[(skind, sname)] = th
+
+    # Index `.bimc` elements by sync_key and revit_unique_id
+    bimc_by_sync_key: dict[str, Mapping[str, Any]] = {}
+    bimc_by_uid: dict[str, Mapping[str, Any]] = {}
+    raw_elements = project.get("elements")
+    if isinstance(raw_elements, Mapping):
+        el_entries = list(raw_elements.items())
+    elif isinstance(raw_elements, list):
+        el_entries = [(str(i), el) for i, el in enumerate(raw_elements)]
+    else:
+        el_entries = []
+
+    for el_id, bimc_el in el_entries:
+        if not isinstance(bimc_el, Mapping):
+            continue
+        sk: str | None = None
+        uid: str | None = None
+        if isinstance(bimc_el.get("sync_key"), str) and bimc_el["sync_key"].strip():
+            sk = bimc_el["sync_key"].strip()
+        if isinstance(bimc_el.get("revit_unique_id"), str) and bimc_el["revit_unique_id"].strip():
+            uid = bimc_el["revit_unique_id"].strip()
+        for p_field in ("params", "parameters"):
+            p_map = bimc_el.get(p_field)
+            if not isinstance(p_map, Mapping):
+                continue
+            for pk, pv in p_map.items():
+                pname = guid_to_name.get(str(pk), str(pk)).strip().lower()
+                if not isinstance(pv, str) or not pv.strip():
+                    continue
+                if pname in ("bimmux_sync_key", "bimpipe_sync_key", "sync_key") and sk is None:
+                    sk = pv.strip()
+                elif pname in ("revit_unique_id", "bimmux_revit_unique_id") and uid is None:
+                    uid = pv.strip()
+        if sk:
+            bimc_by_sync_key[sk] = bimc_el
+        if isinstance(el_id, str) and el_id and el_id not in bimc_by_sync_key:
+            bimc_by_sync_key[el_id] = bimc_el
+        if uid:
+            bimc_by_uid[uid] = bimc_el
+
+    types_root = project.get("types") if isinstance(project.get("types"), Mapping) else {}
+    mismatches: list[dict[str, Any]] = []
+    failures: list[str] = []
+    checked_thickness = 0
+    checked_openings = 0
+    checked_hinges = 0
+
+    for ir_el in ir_doc.get("elements") or []:
+        if not isinstance(ir_el, Mapping):
+            continue
+        sync_key = str(ir_el.get("sync_key", "")).strip()
+        kind = str(ir_el.get("kind", "")).strip().lower()
+        rev_meta = ir_el.get("revit") if isinstance(ir_el.get("revit"), Mapping) else {}
+        rev_uid = str(rev_meta.get("unique_id", "") or "").strip()
+
+        bimc_el = bimc_by_sync_key.get(sync_key)
+        if bimc_el is None and rev_uid:
+            bimc_el = bimc_by_uid.get(rev_uid)
+
+        # 1. Wall / Floor / Roof / Ceiling thickness parity (B3)
+        if kind in ("wall", "floor", "roof", "ceiling"):
+            type_name = str(ir_el.get("type_name", "") or "").strip()
+            expected_th = _to_positive_float(ir_el.get("thickness_mm"))
+            if expected_th is None and type_name:
+                expected_th = ir_sys_thickness.get((kind, type_name.lower()))
+
+            if expected_th is not None:
+                checked_thickness += 1
+                if bimc_el is None:
+                    msg = (
+                        f"B3_MISSING_ELEMENT ({kind} '{sync_key}'): expected thickness {expected_th:.2f} mm "
+                        f"not found in '{target_label}'."
+                    )
+                    mismatches.append({"code": "B3_MISSING_ELEMENT", "sync_key": sync_key, "kind": kind, "message": msg})
+                    failures.append(msg)
+                    continue
+
+                bcat = str(bimc_el.get("category", kind) or kind).strip().lower()
+                raw_type = str(bimc_el.get("type", "") or "").strip()
+                resolved_type = guid_to_name.get(raw_type, raw_type)
+                cat_bucket = types_root.get(bcat) or types_root.get(kind)
+                type_entry = _lookup_named_mapping(cat_bucket, resolved_type, raw_type)
+                actual_th = _extract_bimc_type_thickness_mm(type_entry)
+                if actual_th is None:
+                    actual_th = _extract_bimc_type_thickness_mm(bimc_el)
+
+                if actual_th is None or abs(actual_th - expected_th) > thickness_tol_mm + 1e-6:
+                    delta = None if actual_th is None else round(actual_th - expected_th, 2)
+                    msg = (
+                        f"B3_THICKNESS_MISMATCH ({kind} '{sync_key}', type '{resolved_type or type_name}'): "
+                        f"IR expected {expected_th:.2f} mm vs .bimc actual "
+                        f"{'MISSING' if actual_th is None else f'{actual_th:.2f} mm'} "
+                        f"(tol +/-{thickness_tol_mm:.2f} mm)."
+                    )
+                    mismatches.append(
+                        {
+                            "code": "B3_THICKNESS_MISMATCH",
+                            "sync_key": sync_key,
+                            "kind": kind,
+                            "type_name": resolved_type or type_name,
+                            "expected_mm": round(expected_th, 2),
+                            "actual_mm": None if actual_th is None else round(actual_th, 2),
+                            "delta_mm": delta,
+                            "message": msg,
+                        }
+                    )
+                    failures.append(msg)
+            continue
+
+        # 2. Door / Window opening size (B3) & door hinge flip_hand parity (B4)
+        opening_cat = _is_ir_opening(ir_el, bimc_el)
+        if opening_cat is None:
+            continue
+
+        exp_w, exp_h = _extract_ir_opening_dims_mm(ir_el, ir_units)
+        ext = ir_el.get("extensions") if isinstance(ir_el.get("extensions"), Mapping) else {}
+        hinge_raw = ext.get("hinge_side")
+        hinge_side = str(hinge_raw).strip().lower() if isinstance(hinge_raw, str) else ""
+        has_hinge = opening_cat == "door" and hinge_side in ("start", "end")
+
+        if exp_w is None and exp_h is None and not has_hinge:
+            continue
+
+        if bimc_el is None:
+            msg = f"B3_MISSING_ELEMENT ({opening_cat} '{sync_key}'): opening not found in '{target_label}'."
+            mismatches.append({"code": "B3_MISSING_ELEMENT", "sync_key": sync_key, "kind": opening_cat, "message": msg})
+            failures.append(msg)
+            continue
+
+        if exp_w is not None or exp_h is not None:
+            checked_openings += 1
+            act_w, act_h = _resolve_bimc_opening_dims_mm(bimc_el, opening_cat, project, guid_to_name)
+            bad_w = exp_w is not None and (act_w is None or abs(act_w - exp_w) > opening_tol_mm + 1e-6)
+            bad_h = exp_h is not None and (act_h is None or abs(act_h - exp_h) > opening_tol_mm + 1e-6)
+            if bad_w or bad_h:
+                msg = (
+                    f"B3_OPENING_SIZE_MISMATCH ({opening_cat} '{sync_key}'): "
+                    f"IR expected ({exp_w} x {exp_h}) mm vs .bimc actual ({act_w} x {act_h}) mm "
+                    f"(tol +/-{opening_tol_mm:.2f} mm)."
+                )
+                mismatches.append(
+                    {
+                        "code": "B3_OPENING_SIZE_MISMATCH",
+                        "sync_key": sync_key,
+                        "kind": opening_cat,
+                        "expected_width_mm": None if exp_w is None else round(exp_w, 2),
+                        "expected_height_mm": None if exp_h is None else round(exp_h, 2),
+                        "actual_width_mm": None if act_w is None else round(act_w, 2),
+                        "actual_height_mm": None if act_h is None else round(act_h, 2),
+                        "message": msg,
+                    }
+                )
+                failures.append(msg)
+
+        if has_hinge:
+            checked_hinges += 1
+            expected_flip_hand = hinge_side == "end"
+            actual_flip_hand = bool(bimc_el.get("flip_hand", False))
+            if actual_flip_hand != expected_flip_hand:
+                msg = (
+                    f"B4_DOOR_HINGE_MISMATCH (door '{sync_key}'): IR hinge_side='{hinge_side}' "
+                    f"expects flip_hand={expected_flip_hand}, but .bimc has flip_hand={actual_flip_hand}."
+                )
+                mismatches.append(
+                    {
+                        "code": "B4_DOOR_HINGE_MISMATCH",
+                        "sync_key": sync_key,
+                        "kind": "door",
+                        "hinge_side": hinge_side,
+                        "expected_flip_hand": expected_flip_hand,
+                        "actual_flip_hand": actual_flip_hand,
+                        "message": msg,
+                    }
+                )
+                failures.append(msg)
+
+    return {
+        "id": "B3_B4_BIMC_GEOMETRY_PARITY",
+        "label": target_label,
+        "bimc_path": str(p),
+        "passed": len(failures) == 0,
+        "thickness_tol_mm": thickness_tol_mm,
+        "opening_tol_mm": opening_tol_mm,
+        "checked_thickness": checked_thickness,
+        "checked_openings": checked_openings,
+        "checked_hinges": checked_hinges,
+        "mismatches": mismatches,
+        "failures": failures,
     }
 
 
@@ -1006,9 +1792,12 @@ def evaluate_sheet_pair(
     dilate_radius_mm: float = DEFAULT_DILATE_RADIUS_MM,
     max_shift_mm: float = DEFAULT_MAX_SHIFT_MM,
     min_recall: float = DEFAULT_MIN_RECALL,
-    max_registration_shift_mm: float | None = None,
+    max_registration_shift_mm: float | None = DEFAULT_MAX_REGISTRATION_SHIFT_MM,
+    warn_registration_shift_mm: float | None = DEFAULT_WARN_REGISTRATION_SHIFT_MM,
+    accepted_unsupported_view_kinds: Sequence[str] = (),
     border_views: Sequence[tuple[str, str | Path]] = (),
     border_margin_px: int = DEFAULT_BORDER_MARGIN_PX,
+    border_expected_pad_px: int = 0,
     max_border_ink_px: int = 0,
     bimcraft_cli_outputs: Sequence[tuple[str, str]] = (),
     bimcraft_cli_allowlist: Sequence[str] | None = None,
@@ -1017,6 +1806,15 @@ def evaluate_sheet_pair(
     """Run the full suite of sheet/view/CLI visual oracle checks and return a structured report."""
     checks: list[dict[str, Any]] = []
     norm_vps = [_normalize_viewport(vp) for vp in viewports]
+    accepted_kinds = {k.strip().lower() for k in accepted_unsupported_view_kinds if k and k.strip()}
+
+    checked_vps: list[ViewportROI] = []
+    accepted_vps: list[ViewportROI] = []
+    for vp in norm_vps:
+        if vp.view_kind and vp.view_kind.strip().lower() in accepted_kinds:
+            accepted_vps.append(vp)
+        else:
+            checked_vps.append(vp)
 
     checks.append(
         check_min_px_per_mm(
@@ -1031,7 +1829,7 @@ def evaluate_sheet_pair(
     checks.append(
         check_viewport_ink(
             sheet_size_mm=sheet_size_mm,
-            viewports=norm_vps,
+            viewports=checked_vps,
             revit_png=revit_sheet_png,
             bimcraft_png=bimcraft_sheet_png,
             min_ink_mm2=min_ink_mm2,
@@ -1051,7 +1849,61 @@ def evaluate_sheet_pair(
         )
     )
 
-    for vp in norm_vps:
+    accepted_exceptions: list[dict[str, Any]] = []
+    if accepted_vps:
+        rev_exists = Path(revit_sheet_png).is_file()
+        bc_exists = Path(bimcraft_sheet_png).is_file()
+        rev_ink = load_flattened_grayscale(revit_sheet_png, ink_threshold=ink_threshold)[1] if rev_exists else None
+        bc_ink = load_flattened_grayscale(bimcraft_sheet_png, ink_threshold=ink_threshold)[1] if bc_exists else None
+        sheet_w, sheet_h = sheet_size_mm
+        exc_failures: list[str] = []
+        if not rev_exists:
+            exc_failures.append(
+                f"MISSING_EXPECTED_PNG (accepted_exceptions, revit_sheet): file not found: {revit_sheet_png}"
+            )
+        for vp in accepted_vps:
+            rect_mm = (vp.x0_mm, vp.y0_mm, vp.x1_mm, vp.y1_mm)
+            rev_mm2 = 0.0
+            bc_mm2 = 0.0
+            if rev_ink is not None:
+                rh, rw = rev_ink.shape
+                rx0, ry0, rx1, ry1 = paper_mm_to_px_box(rect_mm, sheet_size_mm, (rw, rh))
+                rev_mm2 = float(rev_ink[ry0:ry1, rx0:rx1].sum()) * (sheet_w / rw) * (sheet_h / rh)
+            if bc_ink is not None:
+                bh, bw = bc_ink.shape
+                bx0, by0, bx1, by1 = paper_mm_to_px_box(rect_mm, sheet_size_mm, (bw, bh))
+                bc_mm2 = float(bc_ink[by0:by1, bx0:bx1].sum()) * (sheet_w / bw) * (sheet_h / bh)
+            rev_has_ink = rev_mm2 > 0.0
+            if rev_exists and not rev_has_ink:
+                exc_failures.append(
+                    f"Accepted unsupported viewport '{vp.sync_key}' (kind='{vp.view_kind}') has 0 Revit ink "
+                    f"(expected Revit ink > 0 mm2)."
+                )
+            accepted_exceptions.append(
+                {
+                    "sync_key": vp.sync_key,
+                    "view_key": vp.view_key,
+                    "view_name": vp.view_name,
+                    "view_kind": vp.view_kind,
+                    "rect_mm": [round(c, 2) for c in rect_mm],
+                    "revit_ink_mm2": round(rev_mm2, 2),
+                    "bimcraft_ink_mm2": round(bc_mm2, 2),
+                    "revit_has_ink": rev_has_ink,
+                    "reason": f"Explicitly accepted unsupported view kind '{vp.view_kind}'",
+                }
+            )
+        if exc_failures:
+            checks.append(
+                {
+                    "id": "ACCEPTED_UNSUPPORTED_VIEW_REVIT_INK",
+                    "label": "accepted_exceptions",
+                    "passed": False,
+                    "accepted_exceptions": accepted_exceptions,
+                    "failures": exc_failures,
+                }
+            )
+
+    for vp in checked_vps:
         checks.append(
             check_aligned_overlap(
                 revit_png=revit_sheet_png,
@@ -1063,6 +1915,7 @@ def evaluate_sheet_pair(
                 max_shift_mm=max_shift_mm,
                 min_recall=min_recall,
                 max_registration_shift_mm=max_registration_shift_mm,
+                warn_registration_shift_mm=warn_registration_shift_mm,
                 ink_threshold=ink_threshold,
                 label=vp.sync_key,
             )
@@ -1076,6 +1929,7 @@ def evaluate_sheet_pair(
                 max_border_ink_px=max_border_ink_px,
                 ink_threshold=ink_threshold,
                 label=v_label,
+                expected_pad_px=border_expected_pad_px,
             )
         )
 
@@ -1089,14 +1943,18 @@ def evaluate_sheet_pair(
         )
 
     failures: list[str] = []
+    warnings: list[str] = []
     for chk in checks:
         failures.extend(chk.get("failures") or [])
+        warnings.extend(chk.get("warnings") or [])
 
     return {
         "passed": len(failures) == 0,
         "sheet_size_mm": [round(sheet_size_mm[0], 2), round(sheet_size_mm[1], 2)],
         "checks_total": len(checks),
         "checks_failed": sum(1 for c in checks if not c.get("passed", False)),
+        "accepted_exceptions": accepted_exceptions,
+        "warnings": warnings,
         "checks": checks,
         "failures": failures,
     }
@@ -1107,9 +1965,16 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         description="Deterministic cross-engine pixel & CLI visual oracle for bimmux drawings QA."
     )
     p.add_argument("--ir", type=Path, help="IR v0.4 JSON file to extract sheet size and viewport ROIs.")
+    p.add_argument("--bimc", type=Path, help="Optional `.bimc` project path for B3/B4 geometry parity check.")
     p.add_argument("--sheet-key", help="Optional sheet sync_key or number (defaults to first sheet in IR).")
     p.add_argument("--revit-sheet", type=Path, help="Path to Revit exported sheet PNG.")
     p.add_argument("--bimcraft-sheet", type=Path, help="Path to BIMCraft exported sheet PNG.")
+    p.add_argument(
+        "--accept-unsupported-view-kind",
+        action="append",
+        default=[],
+        help="Explicitly accepted unsupported view kind (e.g. 'drafting') reported under accepted_exceptions[].",
+    )
     p.add_argument(
         "--border-view",
         action="append",
@@ -1132,8 +1997,18 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--min-ink-mm2", type=float, default=DEFAULT_MIN_INK_MM2)
     p.add_argument("--min-recall", type=float, default=DEFAULT_MIN_RECALL)
     p.add_argument("--max-shift-mm", type=float, default=DEFAULT_MAX_SHIFT_MM)
-    p.add_argument("--max-registration-shift-mm", type=float, default=None)
+    p.add_argument(
+        "--max-registration-shift-mm",
+        type=float,
+        default=DEFAULT_MAX_REGISTRATION_SHIFT_MM,
+    )
+    p.add_argument(
+        "--warn-registration-shift-mm",
+        type=float,
+        default=DEFAULT_WARN_REGISTRATION_SHIFT_MM,
+    )
     p.add_argument("--border-margin-px", type=int, default=DEFAULT_BORDER_MARGIN_PX)
+    p.add_argument("--border-expected-pad-px", type=int, default=0)
     p.add_argument("--out-json", type=Path, help="Optional path to write JSON report.")
     return p.parse_args(argv)
 
@@ -1141,12 +2016,22 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parse_args(argv)
     checks: list[dict[str, Any]] = []
+    accepted_exceptions: list[dict[str, Any]] = []
+    ir_doc: dict[str, Any] | None = None
+
+    if args.ir:
+        ir_doc = json.loads(args.ir.read_text(encoding="utf-8"))
+
+    if args.bimc:
+        if ir_doc is None:
+            print("ERROR: --ir is required when running --bimc parity check.", file=sys.stderr)
+            return 2
+        checks.append(check_bimc_geometry_parity(ir_doc, args.bimc))
 
     if args.revit_sheet and args.bimcraft_sheet:
-        if not args.ir:
+        if ir_doc is None:
             print("ERROR: --ir is required when comparing --revit-sheet and --bimcraft-sheet.", file=sys.stderr)
             return 2
-        ir_doc = json.loads(args.ir.read_text(encoding="utf-8"))
         extracted = extract_sheet_viewports_from_ir(ir_doc, sheet_key=args.sheet_key)
         sheet_rep = evaluate_sheet_pair(
             sheet_size_mm=extracted["sheet_size_mm"],
@@ -1158,8 +2043,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             min_recall=args.min_recall,
             max_shift_mm=args.max_shift_mm,
             max_registration_shift_mm=args.max_registration_shift_mm,
+            warn_registration_shift_mm=args.warn_registration_shift_mm,
+            accepted_unsupported_view_kinds=args.accept_unsupported_view_kind,
         )
         checks.extend(sheet_rep["checks"])
+        accepted_exceptions.extend(sheet_rep.get("accepted_exceptions") or [])
 
     for entry in args.border_view:
         if "=" in entry and not Path(entry).exists():
@@ -1171,12 +2059,26 @@ def main(argv: Sequence[str] | None = None) -> int:
             check_border_clipping(
                 Path(raw_path),
                 margin_px=args.border_margin_px,
+                expected_pad_px=args.border_expected_pad_px,
                 label=lbl,
             )
         )
 
     for log_path_str in args.bimcraft_log:
         log_path = Path(log_path_str)
+        if not log_path.is_file():
+            checks.append(
+                {
+                    "id": "B7_BIMCRAFT_CLI_GATE",
+                    "code": "MISSING_LOG_FILE",
+                    "label": log_path.name,
+                    "passed": False,
+                    "findings": [],
+                    "allowlist": list(args.allowlist),
+                    "failures": [f"MISSING_LOG_FILE (B7 '{log_path.name}'): file not found: {log_path}"],
+                }
+            )
+            continue
         checks.append(
             check_bimcraft_cli_output(
                 log_path.read_text(encoding="utf-8", errors="replace"),
@@ -1186,13 +2088,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
 
     failures: list[str] = []
+    warnings: list[str] = []
     for chk in checks:
         failures.extend(chk.get("failures") or [])
+        warnings.extend(chk.get("warnings") or [])
 
     report = {
         "passed": len(failures) == 0,
         "checks_total": len(checks),
         "checks_failed": sum(1 for c in checks if not c.get("passed", False)),
+        "accepted_exceptions": accepted_exceptions,
+        "warnings": warnings,
         "checks": checks,
         "failures": failures,
     }

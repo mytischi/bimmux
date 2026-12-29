@@ -101,20 +101,36 @@ def _check_metric_summary(chk: dict[str, Any]) -> str:
             f"ratio={chk.get('ratio', 0):.3f}"
         )
     if cid == "I3_BORDER_CLIPPING":
-        return f"border_ink={chk.get('border_ink_px', 0)} px (margin {chk.get('margin_px', 2)} px)"
+        if chk.get("code") == "MISSING_EXPECTED_PNG":
+            return "MISSING_EXPECTED_PNG"
+        base = f"border_ink={chk.get('border_ink_px', 0)} px (margin {chk.get('margin_px', 2)} px)"
+        if "inner_border_ink_px" in chk:
+            base += f", inner={chk.get('inner_border_ink_px', 0)} px (pad {chk.get('expected_pad_px', 0)} px)"
+        return base
     if cid == "I5_I6_ALIGNED_OVERLAP":
+        if chk.get("code") == "MISSING_EXPECTED_PNG":
+            return "MISSING_EXPECTED_PNG"
         return (
             f"recall={chk.get('best_recall', 0):.3f}, "
             f"shift=({chk.get('best_shift_mm_x', 0):+.2f}, {chk.get('best_shift_mm_y', 0):+.2f}) mm "
             f"({chk.get('shift_dist_mm', 0):.2f} mm)"
         )
     if cid == "I7_COLOR_ISOLATION":
+        if chk.get("code") == "MISSING_EXPECTED_PNG":
+            return "MISSING_EXPECTED_PNG"
         return (
             f"inside={chk.get('inside_changed_px', 0)} px, "
             f"outside={chk.get('outside_changed_px', 0)} px"
         )
     if cid == "B7_BIMCRAFT_CLI_GATE":
         return f"findings={len(chk.get('findings') or [])}"
+    if cid == "B3_B4_BIMC_GEOMETRY_PARITY":
+        return (
+            f"thickness={chk.get('checked_thickness', 0)}, "
+            f"openings={chk.get('checked_openings', 0)}, "
+            f"hinges={chk.get('checked_hinges', 0)}, "
+            f"mismatches={len(chk.get('mismatches') or [])}"
+        )
     if cid == "B1_B2_B8_IR_AUDIT":
         return (
             f"fail={chk.get('fail_count', 0)}, warn={chk.get('warn_count', 0)}, "
@@ -151,6 +167,20 @@ def format_summary_table(report: dict[str, Any]) -> str:
         f"OVERALL: {overall} ({report.get('checks_total', 0) - report.get('checks_failed', 0)}/"
         f"{report.get('checks_total', 0)} checks passed, {len(report.get('failures') or [])} failure(s))"
     )
+    if report.get("accepted_exceptions"):
+        lines.append("")
+        lines.append("Accepted Exceptions:")
+        for exc in report["accepted_exceptions"]:
+            lines.append(
+                f"  - {exc.get('sync_key')} ({exc.get('view_kind')}): "
+                f"revit_ink={exc.get('revit_ink_mm2', 0):.1f} mm2, "
+                f"bimcraft_ink={exc.get('bimcraft_ink_mm2', 0):.1f} mm2 ({exc.get('reason', '')})"
+            )
+    if report.get("warnings"):
+        lines.append("")
+        lines.append("Warnings:")
+        for w in report["warnings"]:
+            lines.append(f"  - {w}")
     if report.get("failures"):
         lines.append("")
         lines.append("Failures:")
@@ -161,10 +191,11 @@ def format_summary_table(report: dict[str, Any]) -> str:
 
 def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(
-        description="Deterministic live drawings visual & geometric QA harness (B1/B2/B7/B8 + I1-I7)."
+        description="Deterministic live drawings visual & geometric QA harness (B1-B4/B7/B8 + I1-I7)."
     )
     p.add_argument("--ir", type=Path, help="Input IR v0.4 JSON file.")
     p.add_argument("--pulled-ir", type=Path, help="Pulled IR v0.4 JSON file.")
+    p.add_argument("--bimc", type=Path, help="Optional BIMCraft .bimc file for B3/B4 geometry parity check.")
     p.add_argument("--revit-sheet", type=Path, help="Revit exported sheet PNG.")
     p.add_argument("--bimcraft-sheet", type=Path, help="BIMCraft exported sheet PNG.")
     p.add_argument(
@@ -174,6 +205,12 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     p.add_argument("--bimmux-bin", type=Path, help="Optional path to bimmux CLI binary for `bimmux audit`.")
     p.add_argument("--sheet-key", help="Optional sheet sync_key or number (defaults to first sheet).")
+    p.add_argument(
+        "--accept-unsupported-view-kind",
+        action="append",
+        default=[],
+        help="Explicitly accepted unsupported view kind (e.g. 'drafting') reported in accepted_exceptions[].",
+    )
     p.add_argument(
         "--bimcraft-log",
         action="append",
@@ -191,7 +228,17 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--min-ink-mm2", type=float, default=oracle.DEFAULT_MIN_INK_MM2)
     p.add_argument("--min-recall", type=float, default=oracle.DEFAULT_MIN_RECALL)
     p.add_argument("--max-shift-mm", type=float, default=oracle.DEFAULT_MAX_SHIFT_MM)
-    p.add_argument("--max-registration-shift-mm", type=float, default=None)
+    p.add_argument(
+        "--max-registration-shift-mm",
+        type=float,
+        default=oracle.DEFAULT_MAX_REGISTRATION_SHIFT_MM,
+    )
+    p.add_argument(
+        "--warn-registration-shift-mm",
+        type=float,
+        default=oracle.DEFAULT_WARN_REGISTRATION_SHIFT_MM,
+    )
+    p.add_argument("--border-expected-pad-px", type=int, default=0)
     p.add_argument(
         "--titleblock-roi-mm",
         help="Optional titleblock ROI override as 'x0,y0,x1,y1' in bottom-up paper mm.",
@@ -202,6 +249,7 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parse_args(argv)
     checks: list[dict[str, Any]] = []
+    accepted_exceptions: list[dict[str, Any]] = []
 
     # 1. Optional Rust `bimmux audit` on --ir and/or --pulled-ir
     if args.bimmux_bin:
@@ -214,13 +262,23 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
             )
 
+    ir_for_checks_path = args.pulled_ir or args.ir
+    ir_doc: dict[str, Any] | None = None
+    if ir_for_checks_path:
+        ir_doc = json.loads(ir_for_checks_path.read_text(encoding="utf-8"))
+
+    # 1b. Optional B3/B4 deterministic `.bimc` thickness, opening size & hinge parity check
+    if args.bimc:
+        if ir_doc is None:
+            print("ERROR: --ir or --pulled-ir is required when using --bimc.", file=sys.stderr)
+            return 2
+        checks.append(oracle.check_bimc_geometry_parity(ir_doc, args.bimc))
+
     # 2. Sheet comparison checks (PRECONDITION_RESOLUTION, I1, I2, I5/I6 per viewport)
-    ir_for_sheet = args.pulled_ir or args.ir
     if args.revit_sheet and args.bimcraft_sheet:
-        if not ir_for_sheet:
+        if ir_doc is None:
             print("ERROR: --ir or --pulled-ir is required when comparing sheets.", file=sys.stderr)
             return 2
-        ir_doc = json.loads(ir_for_sheet.read_text(encoding="utf-8"))
         extracted = oracle.extract_sheet_viewports_from_ir(ir_doc, sheet_key=args.sheet_key)
         tb_roi = _parse_roi4(args.titleblock_roi_mm) if args.titleblock_roi_mm else None
         sheet_rep = oracle.evaluate_sheet_pair(
@@ -234,8 +292,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             min_recall=args.min_recall,
             max_shift_mm=args.max_shift_mm,
             max_registration_shift_mm=args.max_registration_shift_mm,
+            warn_registration_shift_mm=args.warn_registration_shift_mm,
+            accepted_unsupported_view_kinds=args.accept_unsupported_view_kind,
         )
         checks.extend(sheet_rep["checks"])
+        accepted_exceptions.extend(sheet_rep.get("accepted_exceptions") or [])
 
     # 3. Standalone views, cross-engine view pairs, color diffs, and logs from --views-json
     if args.views_json:
@@ -257,6 +318,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     margin_px=int(entry.get("margin_px", oracle.DEFAULT_BORDER_MARGIN_PX)),
                     max_border_ink_px=int(entry.get("max_border_ink_px", 0)),
                     label=str(entry.get("label", v_path.name)),
+                    expected_pad_px=int(entry.get("expected_pad_px", args.border_expected_pad_px)),
                 )
             )
 
@@ -273,6 +335,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                     max_shift_mm=float(entry.get("max_shift_mm", args.max_shift_mm)),
                     max_registration_shift_mm=entry.get(
                         "max_registration_shift_mm", args.max_registration_shift_mm
+                    ),
+                    warn_registration_shift_mm=entry.get(
+                        "warn_registration_shift_mm", args.warn_registration_shift_mm
                     ),
                     label=str(entry.get("label", r_path.name)),
                 )
@@ -297,17 +362,44 @@ def main(argv: Sequence[str] | None = None) -> int:
         for entry in manifest.get("bimcraft_logs") or []:
             log_p = _resolve_path(entry["path"], manifest_dir)
             allow = list(args.allowlist) + list(entry.get("allowlist") or [])
+            lbl = str(entry.get("label", log_p.name))
+            if not log_p.is_file():
+                checks.append(
+                    {
+                        "id": "B7_BIMCRAFT_CLI_GATE",
+                        "code": "MISSING_LOG_FILE",
+                        "label": lbl,
+                        "passed": False,
+                        "findings": [],
+                        "allowlist": allow,
+                        "failures": [f"MISSING_LOG_FILE (B7 '{lbl}'): file not found: {log_p}"],
+                    }
+                )
+                continue
             checks.append(
                 oracle.check_bimcraft_cli_output(
                     log_p.read_text(encoding="utf-8", errors="replace"),
                     allowlist=allow,
-                    label=str(entry.get("label", log_p.name)),
+                    label=lbl,
                 )
             )
 
     # 4. Direct --bimcraft-log flags
     for raw_log in args.bimcraft_log:
         log_p = Path(raw_log)
+        if not log_p.is_file():
+            checks.append(
+                {
+                    "id": "B7_BIMCRAFT_CLI_GATE",
+                    "code": "MISSING_LOG_FILE",
+                    "label": log_p.name,
+                    "passed": False,
+                    "findings": [],
+                    "allowlist": list(args.allowlist),
+                    "failures": [f"MISSING_LOG_FILE (B7 '{log_p.name}'): file not found: {log_p}"],
+                }
+            )
+            continue
         checks.append(
             oracle.check_bimcraft_cli_output(
                 log_p.read_text(encoding="utf-8", errors="replace"),
@@ -317,13 +409,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
 
     failures: list[str] = []
+    warnings: list[str] = []
     for chk in checks:
         failures.extend(chk.get("failures") or [])
+        warnings.extend(chk.get("warnings") or [])
 
     report: dict[str, Any] = {
         "passed": len(failures) == 0,
         "checks_total": len(checks),
         "checks_failed": sum(1 for c in checks if not c.get("passed", False)),
+        "accepted_exceptions": accepted_exceptions,
+        "warnings": warnings,
         "checks": checks,
         "failures": failures,
     }
