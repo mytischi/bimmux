@@ -52,10 +52,13 @@ def run_bimmux_audit(bimmux_bin: Path, ir_path: Path, label: str) -> dict[str, A
         try:
             report_data = json.loads(proc.stdout)
         except json.JSONDecodeError as exc:
-            failures.append(f"AUDIT '{label}': invalid JSON from bimmux audit: {exc}")
+            err_summary = oracle.extract_cli_error_summary(proc.stderr, proc.stdout)
+            detail = f" ({err_summary})" if err_summary else ""
+            failures.append(f"AUDIT '{label}': invalid JSON from bimmux audit: {exc}{detail}")
     else:
+        err_summary = oracle.extract_cli_error_summary(proc.stderr, proc.stdout)
         failures.append(
-            f"AUDIT '{label}': bimmux audit produced empty stdout (rc={proc.returncode}, stderr={proc.stderr.strip()[:200]})."
+            f"AUDIT '{label}': bimmux audit produced empty stdout (rc={proc.returncode}, error={err_summary})."
         )
 
     defects = report_data.get("defects") or []
@@ -69,8 +72,10 @@ def run_bimmux_audit(bimmux_bin: Path, ir_path: Path, label: str) -> dict[str, A
         )
 
     if proc.returncode not in (0, 2) and not failures:
+        err_summary = oracle.extract_cli_error_summary(proc.stderr, proc.stdout)
+        detail = f": {err_summary}" if err_summary else ""
         failures.append(
-            f"AUDIT '{label}': bimmux audit exited unexpectedly with code {proc.returncode}."
+            f"AUDIT '{label}': bimmux audit exited unexpectedly with code {proc.returncode}{detail}."
         )
 
     return {
@@ -108,11 +113,16 @@ def run_bimmux_drawing_qa(
         try:
             report_data = json.loads(proc.stdout)
         except json.JSONDecodeError as exc:
-            failures.append(f"DRAWING_QA '{label}': invalid JSON from bimmux verify --drawings: {exc}")
+            err_summary = oracle.extract_cli_error_summary(proc.stderr, proc.stdout)
+            detail = f" ({err_summary})" if err_summary else ""
+            failures.append(
+                f"DRAWING_QA '{label}': invalid JSON from bimmux verify --drawings: {exc}{detail}"
+            )
     else:
+        err_summary = oracle.extract_cli_error_summary(proc.stderr, proc.stdout)
         failures.append(
             f"DRAWING_QA '{label}': bimmux verify --drawings produced empty stdout "
-            f"(rc={proc.returncode}, stderr={proc.stderr.strip()[:200]})."
+            f"(rc={proc.returncode}, error={err_summary})."
         )
 
     if report_data and report_data.get("ok") is False:
@@ -143,8 +153,10 @@ def run_bimmux_drawing_qa(
             f"DRAWING_QA '{label}': live drawing_qa reported passed={report_data.get('passed')} errors={err_count}."
         )
     if proc.returncode not in (0, 2) and not failures:
+        err_summary = oracle.extract_cli_error_summary(proc.stderr, proc.stdout)
+        detail = f": {err_summary}" if err_summary else ""
         failures.append(
-            f"DRAWING_QA '{label}': bimmux verify --drawings exited unexpectedly with code {proc.returncode}."
+            f"DRAWING_QA '{label}': bimmux verify --drawings exited unexpectedly with code {proc.returncode}{detail}."
         )
 
     return {
@@ -187,10 +199,11 @@ def _check_metric_summary(chk: dict[str, Any]) -> str:
     if cid == "I5_I6_ALIGNED_OVERLAP":
         if chk.get("code") == "MISSING_EXPECTED_PNG":
             return "MISSING_EXPECTED_PNG"
+        boundary_tag = " [BOUNDARY HIT]" if chk.get("hit_search_boundary") else ""
         return (
             f"recall={chk.get('best_recall', 0):.3f}, "
             f"shift=({chk.get('best_shift_mm_x', 0):+.2f}, {chk.get('best_shift_mm_y', 0):+.2f}) mm "
-            f"({chk.get('shift_dist_mm', 0):.2f} mm)"
+            f"({chk.get('shift_dist_mm', 0):.2f} mm){boundary_tag}"
         )
     if cid == "I7_COLOR_ISOLATION":
         if chk.get("code") == "MISSING_EXPECTED_PNG":
