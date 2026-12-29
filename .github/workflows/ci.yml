@@ -9,12 +9,16 @@ on:
 jobs:
   rust-cli:
     name: Rust Core Workspace & CLI (Windows)
-    runs-on: windows-latest
+    runs-on: ${{ fromJSON(vars.USE_SELF_HOSTED == 'true' && (github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && '["self-hosted","windows","x64","bimmux-local"]' || '"windows-latest"') }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+      - uses: Swatinem/rust-cache@v2
+        if: ${{ !env.ACT }}
+        with:
+          key: rust-cli
       - name: Clippy (-D warnings)
         run: cargo clippy --workspace --exclude bimmux-cockpit --all-targets -- -D warnings
       - uses: actions/setup-node@v4
@@ -53,12 +57,16 @@ jobs:
 
   cockpit:
     name: bimmux Cockpit (React + Tauri 2)
-    runs-on: windows-latest
+    runs-on: ${{ fromJSON(vars.USE_SELF_HOSTED == 'true' && (github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && '["self-hosted","windows","x64","bimmux-local"]' || '"windows-latest"') }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+      - uses: Swatinem/rust-cache@v2
+        if: ${{ !env.ACT }}
+        with:
+          key: cockpit
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
@@ -76,7 +84,7 @@ jobs:
 
   revit-daemon:
     name: C# Revit Daemon (Revit 2024/2025/2026)
-    runs-on: windows-latest
+    runs-on: ${{ fromJSON(vars.USE_SELF_HOSTED == 'true' && (github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && '["self-hosted","windows","x64","bimmux-local"]' || '"windows-latest"') }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
@@ -91,7 +99,7 @@ jobs:
 
   python-schema-and-adapters:
     name: Schema, Adapters, UI & MCP Headless Tests
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON(vars.USE_SELF_HOSTED == 'true' && (github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && '["self-hosted","linux","x64","bimmux-local"]' || '"ubuntu-latest"') }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
