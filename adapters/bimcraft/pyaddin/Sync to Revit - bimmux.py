@@ -199,12 +199,19 @@ def main(
         )
         out_line = (r_sync.stdout or "").strip().splitlines()[-1] if (r_sync.stdout or "").strip() else "{}"
         res = json.loads(out_line)
-        if r_sync.returncode != 0 and not res.get("summary"):
-            return f"bimmux {mode} failed ({r_sync.returncode}): {res.get('message') or r_sync.stderr.strip()}"
+        payload = res.get("result") if isinstance(res.get("result"), dict) else res
+        if r_sync.returncode != 0 and not payload.get("summary"):
+            err_obj = res.get("error") if isinstance(res.get("error"), dict) else {}
+            err_msg = err_obj.get("message") or res.get("message") or r_sync.stderr.strip()
+            return f"bimmux {mode} failed ({r_sync.returncode}): {err_msg}"
 
-        summary = res.get("summary") or {}
-        drw_obj = res.get("drawings") or {}
-        drw_sum = drw_obj.get("summary") if isinstance(drw_obj, dict) and isinstance(drw_obj.get("summary"), dict) else drw_obj
+        summary = payload.get("summary") or {}
+        drw_obj = payload.get("drawings") or {}
+        drw_sum = (
+            drw_obj.get("summary")
+            if isinstance(drw_obj, dict) and isinstance(drw_obj.get("summary"), dict)
+            else drw_obj
+        )
         if mode == "plan":
             drw_txt = ""
             if drawings and isinstance(drw_sum, dict) and drw_sum:
@@ -213,16 +220,16 @@ def main(
                     f"-{drw_sum.get('delete', 0)} ={drw_sum.get('noop', 0)}"
                 )
             return (
-                f"Plan ({res.get('document', target)}): "
+                f"Plan ({payload.get('document', target)}): "
                 f"+{summary.get('create', 0)} create, ~{summary.get('update', 0)} update, "
                 f"-{summary.get('delete', 0)} delete, ={summary.get('noop', 0)} noop "
-                f"(families planned: {len(res.get('family_plan', []))}{drw_txt})."
+                f"(families planned: {len(payload.get('family_plan', []))}{drw_txt})."
             )
 
         # Highlight any failed elements directly in BIMCraft
         failed_keys = {
             r.get("sync_key")
-            for r in (res.get("results") or [])
+            for r in (payload.get("results") or [])
             if r.get("action") == "failed"
         }
         if failed_keys:
@@ -242,7 +249,7 @@ def main(
                 f"={drw_sum.get('skipped', 0)} !{drw_sum.get('failed', 0)})"
             )
         return (
-            f"Applied to Revit ({res.get('document', target)}): "
+            f"Applied to Revit ({payload.get('document', target)}): "
             f"+{summary.get('created', 0)} created, ~{summary.get('updated', 0)} updated, "
             f"={summary.get('skipped', 0)} noop, !{summary.get('failed', 0)} failed{drw_txt}."
         )

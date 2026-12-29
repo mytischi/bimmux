@@ -10,7 +10,7 @@
 
 use crate::cmd_sync::{enforce_guards_preflight, enforce_project_write_mode};
 use crate::errors::{now_ms, CliError};
-use crate::{family_map, ir, plugin};
+use crate::{family_map, ir, paths, plugin};
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -405,10 +405,21 @@ fn make_subprocess(program: &str) -> Command {
 }
 
 fn run_cli(cmd: &[String], stdin_text: Option<&str>) -> Result<(i32, Value, String), String> {
+    run_cli_in_dir(cmd, stdin_text, None)
+}
+
+fn run_cli_in_dir(
+    cmd: &[String],
+    stdin_text: Option<&str>,
+    cwd: Option<&Path>,
+) -> Result<(i32, Value, String), String> {
     let mut proc = make_subprocess(&cmd[0]);
     proc.args(&cmd[1..])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if let Some(dir) = cwd {
+        proc.current_dir(dir);
+    }
     if stdin_text.is_some() {
         proc.stdin(Stdio::piped());
     } else {
@@ -593,11 +604,47 @@ fn sync_preflight(args: &Value) -> Result<SyncRequest<'_>, Value> {
     })
 }
 
-fn build_sync_command(
+fn resolve_bimc_parent_dir(path: &Path) -> Option<PathBuf> {
+    let abs = std::fs::canonicalize(path)
+        .map(|p| paths::clean_windows_path(&p))
+        .unwrap_or_else(|_| paths::clean_windows_path(Path::new(&paths::abs_path_string(path))));
+    abs.parent()
+        .filter(|d| !d.as_os_str().is_empty() && d.is_dir())
+        .map(Path::to_path_buf)
+}
+
+fn resolve_shared_params_for_child_cwd(args: &Value, changing_cwd: bool) -> Option<String> {
+    let sp = non_empty_str(args, "shared_params")?;
+    let p = Path::new(sp);
+    if changing_cwd && !p.is_absolute() {
+        Some(paths::abs_path_string(p))
+    } else {
+        Some(sp.to_string())
+    }
+}
+
+fn prepare_bimc_sync_ir(path: &Path, mut doc: Value) -> Result<String, Value> {
+    let resolved_map = family_map::resolve_family_map_cascade(&[], path.parent(), false)
+        .map_err(|e| e.to_json_envelope())?;
+    if !resolved_map.is_empty() && doc.get("family_definitions").is_some() {
+        let _ = family_map::apply_family_map_to_ir(&mut doc, &resolved_map);
+    }
+    ir::validate_and_enrich_ir(&mut doc).map_err(|e| e.to_json_envelope())?;
+    serde_json::to_string(&doc).map_err(|e| {
+        json!({
+            "ok": false,
+            "error": { "code": "SERIALIZE_ERROR", "message": e.to_string() }
+        })
+    })
+}
+
+fn build_sync_command_with_options(
     bimmux: String,
     args: &Value,
     request: &SyncRequest<'_>,
     input_arg: String,
+    no_auto_map: bool,
+    shared_params: Option<String>,
 ) -> Vec<String> {
     let mode = request.mode;
     let mut cmd = vec![bimmux, "--json".into()];
@@ -606,6 +653,9 @@ fn build_sync_command(
     cmd.push(input_arg);
     // `--only=<mask>` keeps a mask that starts with '-' from being read as an option.
     cmd.extend(request.only.iter().map(|p| format!("--only={}", p)));
+    if no_auto_map {
+        cmd.push("--no-auto-map".into());
+    }
     if args.get("prune").and_then(Value::as_bool) == Some(true) {
         cmd.push("--prune".into());
     }
@@ -628,11 +678,22 @@ fn build_sync_command(
             cmd.push(tm.to_string());
         }
     }
-    if let Some(sp) = non_empty_str(args, "shared_params") {
+    if let Some(sp) = shared_params {
         cmd.push("--shared-params".into());
-        cmd.push(sp.into());
+        cmd.push(sp);
     }
     cmd
+}
+
+#[cfg(test)]
+fn build_sync_command(
+    bimmux: String,
+    args: &Value,
+    request: &SyncRequest<'_>,
+    input_arg: String,
+) -> Vec<String> {
+    let sp = resolve_shared_params_for_child_cwd(args, false);
+    build_sync_command_with_options(bimmux, args, request, input_arg, false, sp)
 }
 
 fn build_audit_command(bimmux: String, args: &Value, report_path: &Path) -> Result<Vec<String>, Value> {
@@ -700,16 +761,13 @@ fn build_render_command(bimmux: String, args: &Value, out_png: &str) -> Result<V
         cmd.push(prev.into());
     }
     if let Some(sec) = section {
-        cmd.push("--section".into());
-        cmd.push(sec.into());
+        cmd.push(format!("--section={}", sec));
     }
     if let Some(pc) = plan_cut {
-        cmd.push("--plan-cut".into());
-        cmd.push(pc.to_string());
+        cmd.push(format!("--plan-cut={}", pc));
     }
     if let Some(crop) = non_empty_str(args, "crop") {
-        cmd.push("--crop".into());
-        cmd.push(crop.into());
+        cmd.push(format!("--crop={}", crop));
     }
     if args.get("show_zones").and_then(Value::as_bool) == Some(true) {
         cmd.push("--show-zones".into());
@@ -978,11 +1036,12 @@ fn build_metrics_command(bimmux: String, args: &Value) -> Result<Vec<String>, Va
                 invalid_params("'only' must be a non-empty array of metric IDs in metrics mode.")
             })?,
     };
-    if let Some(fail_on) = non_empty_str(args, "fail_on") {
-        if !matches!(fail_on, "warn" | "fail") {
+    let fail_on = non_empty_str(args, "fail_on");
+    if let Some(fo) = fail_on {
+        if !matches!(fo, "none" | "warn" | "fail") {
             return Err(invalid_params(format!(
-                "Invalid fail_on '{}'; expected 'warn' or 'fail' for metrics mode.",
-                fail_on
+                "Invalid fail_on '{}'; expected 'none', 'warn', or 'fail' for metrics mode.",
+                fo
             )));
         }
     }
@@ -1007,9 +1066,9 @@ fn build_metrics_command(bimmux: String, args: &Value) -> Result<Vec<String>, Va
     if args.get("no_keys").and_then(Value::as_bool) == Some(true) {
         cmd.push("--no-keys".into());
     }
-    if let Some(fail_on) = non_empty_str(args, "fail_on") {
+    if let Some(fo) = fail_on.filter(|v| *v != "none") {
         cmd.push("--fail-on".into());
-        cmd.push(fail_on.into());
+        cmd.push(fo.into());
     }
     if let Some(out) = non_empty_str(args, "out_path") {
         cmd.push("--out".into());
@@ -1151,6 +1210,8 @@ pub fn handle_tool(name: &str, args: &Value) -> Value {
             };
 
             let mut stdin_ir: Option<String> = None;
+            let mut child_cwd: Option<PathBuf> = None;
+            let mut no_auto_map = false;
             let input_arg: String;
 
             if let Some(prod_val) = args.get("producer_cmd").filter(|v| !v.is_null()) {
@@ -1196,34 +1257,21 @@ pub fn handle_tool(name: &str, args: &Value) -> Value {
                     let include_drawings =
                         args.get("drawings").and_then(Value::as_bool) == Some(true);
                     let path_ref = Path::new(ir_path);
-                    let mut doc = match plugin::read_bimcraft_via_plugin_with_options(
+                    let doc = match plugin::read_bimcraft_via_plugin_with_options(
                         path_ref,
                         include_drawings,
                     ) {
                         Ok(d) => d,
                         Err(e) => return e.to_json_envelope(),
                     };
-                    if let Ok(resolved_map) =
-                        family_map::resolve_family_map_cascade(&[], path_ref.parent(), false)
-                    {
-                        if !resolved_map.is_empty() && doc.get("family_definitions").is_some() {
-                            let _ = family_map::apply_family_map_to_ir(&mut doc, &resolved_map);
-                        }
-                    }
-                    if let Err(e) = ir::validate_and_enrich_ir(&mut doc) {
-                        return e.to_json_envelope();
-                    }
-                    match serde_json::to_string(&doc) {
+                    match prepare_bimc_sync_ir(path_ref, doc) {
                         Ok(s) => {
                             stdin_ir = Some(s);
                             input_arg = "-".to_string();
+                            no_auto_map = true;
+                            child_cwd = resolve_bimc_parent_dir(path_ref);
                         }
-                        Err(e) => {
-                            return json!({
-                                "ok": false,
-                                "error": { "code": "SERIALIZE_ERROR", "message": e.to_string() }
-                            })
-                        }
+                        Err(e) => return e,
                     }
                 } else {
                     input_arg = ir_path.to_string();
@@ -1235,9 +1283,18 @@ pub fn handle_tool(name: &str, args: &Value) -> Value {
                 });
             }
 
-            let cmd = build_sync_command(bimmux, args, &request, input_arg);
+            let resolved_shared_params =
+                resolve_shared_params_for_child_cwd(args, child_cwd.is_some());
+            let cmd = build_sync_command_with_options(
+                bimmux,
+                args,
+                &request,
+                input_arg,
+                no_auto_map,
+                resolved_shared_params,
+            );
 
-            match run_cli(&cmd, stdin_ir.as_deref()) {
+            match run_cli_in_dir(&cmd, stdin_ir.as_deref(), child_cwd.as_deref()) {
                 Ok((rc, res, err)) => {
                     let mut out = json!({
                         "exit_code": rc,
@@ -2049,8 +2106,8 @@ mod tests {
             "out.png",
         )
         .expect("render section cmd");
-        assert!(ren_sec.windows(2).any(|w| w == ["--section", "y=3000:-"]));
-        assert!(ren_sec.windows(2).any(|w| w == ["--crop", "0,0,8000,4500"]));
+        assert!(ren_sec.contains(&"--section=y=3000:-".to_string()));
+        assert!(ren_sec.contains(&"--crop=0,0,8000,4500".to_string()));
         assert!(ren_sec.contains(&"--show-zones".to_string()));
         assert!(ren_sec.contains(&"--clash".to_string()));
         assert!(ren_sec.contains(&"--ortho".to_string()));
@@ -2061,7 +2118,7 @@ mod tests {
             "out.png",
         )
         .expect("render plan_cut cmd");
-        assert!(ren_plan.windows(2).any(|w| w == ["--plan-cut", "1500"]));
+        assert!(ren_plan.contains(&"--plan-cut=1500".to_string()));
 
         assert_eq!(
             build_render_command(
@@ -2317,5 +2374,191 @@ mod tests {
         assert_eq!(sum["drawing_items"], 2);
         assert!(sum["bytes"].as_u64().unwrap() > 0);
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn mcp_render_negative_plan_cut_and_crop_parse_via_clap() {
+        use crate::cli_args::{Cli, Commands};
+        use clap::Parser;
+
+        let cmd = build_render_command(
+            "bimmux".into(),
+            &json!({
+                "mode": "render",
+                "ir_path": "basement.ir.json",
+                "plan_cut": -1500.0,
+                "crop": "-2000,-1000,4000,3000",
+                "show_zones": true
+            }),
+            "basement.png",
+        )
+        .expect("negative plan_cut and crop cmd");
+        assert!(cmd.contains(&"--plan-cut=-1500".to_string()));
+        assert!(cmd.contains(&"--crop=-2000,-1000,4000,3000".to_string()));
+
+        let parsed = Cli::try_parse_from(&cmd).expect("clap must accept negative plan_cut and crop");
+        match parsed.command {
+            Commands::Render(r) => {
+                assert_eq!(r.plan_cut, Some(-1500.0));
+                assert_eq!(r.crop.as_deref(), Some("-2000,-1000,4000,3000"));
+                assert!(r.show_zones);
+            }
+            _ => panic!("expected Commands::Render"),
+        }
+
+        let sec_cmd = build_render_command(
+            "bimmux".into(),
+            &json!({
+                "mode": "render",
+                "ir_path": "basement.ir.json",
+                "section": "x=-1200:-",
+                "crop": "-500,-200,3000,2500"
+            }),
+            "sec.png",
+        )
+        .expect("negative section cmd");
+        let parsed_sec =
+            Cli::try_parse_from(&sec_cmd).expect("clap must accept negative section and crop");
+        match parsed_sec.command {
+            Commands::Render(r) => {
+                assert_eq!(r.section.as_deref(), Some("x=-1200:-"));
+                assert_eq!(r.crop.as_deref(), Some("-500,-200,3000,2500"));
+            }
+            _ => panic!("expected Commands::Render"),
+        }
+    }
+
+    #[test]
+    fn mcp_metrics_accepts_fail_on_none_and_rejects_unknown_value() {
+        use crate::cli_args::Cli;
+        use clap::Parser;
+
+        let cmd = build_metrics_command(
+            "bimmux".into(),
+            &json!({
+                "mode": "metrics",
+                "ir_path": "sample.ir.json",
+                "fail_on": "none"
+            }),
+        )
+        .expect("fail_on: none must be accepted in metrics mode");
+        assert!(!cmd.contains(&"--fail-on".to_string()));
+        Cli::try_parse_from(&cmd).expect("metrics argv must parse cleanly");
+
+        let err = build_metrics_command(
+            "bimmux".into(),
+            &json!({
+                "mode": "metrics",
+                "ir_path": "sample.ir.json",
+                "fail_on": "bogus"
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(err["error"]["code"], "INVALID_PARAMS");
+    }
+
+    #[test]
+    fn mcp_bimc_sync_propagates_family_map_errors_and_avoids_double_mapping() {
+        use crate::cli_args::{Cli, Commands};
+        use clap::Parser;
+
+        let dir = std::env::temp_dir().join(format!(
+            "bimmux_mcp_bimc_map_{}_{}",
+            std::process::id(),
+            now_ms()
+        ));
+        std::fs::create_dir_all(dir.join(".bimmux")).unwrap();
+        let bimc_path = dir.join("sample.bimc");
+        std::fs::write(&bimc_path, "{}").unwrap();
+
+        let sample_doc = || {
+            json!({
+                "schema_version": "0.3",
+                "units": "mm",
+                "elements": [
+                    { "sync_key": "level/L1", "kind": "level", "name": "Level 1", "elevation": 0.0 }
+                ],
+                "family_definitions": [
+                    {
+                        "name": "SampleDoor",
+                        "category": "door",
+                        "parameters": [],
+                        "types": {}
+                    }
+                ]
+            })
+        };
+
+        // 1. Corrupt .bimmux/family-map.yaml must propagate as an error envelope, not be swallowed.
+        std::fs::write(
+            dir.join(".bimmux").join("family-map.yaml"),
+            ":::not valid yaml::: [",
+        )
+        .unwrap();
+        let err = prepare_bimc_sync_ir(&bimc_path, sample_doc()).unwrap_err();
+        assert_eq!(err["ok"], false);
+        assert!(err["error"]["code"].as_str().is_some());
+
+        // 2. Valid .bimmux/family-map.yaml applies mapping and emits valid JSON.
+        std::fs::write(
+            dir.join(".bimmux").join("family-map.yaml"),
+            "schema: bimmux.family-map/1\nname: synthetic\nrules:\n  - match:\n      family: SampleDoor\n    target_family: MappedDoor\n",
+        )
+        .unwrap();
+        let serialized = prepare_bimc_sync_ir(&bimc_path, sample_doc())
+            .expect("valid family map must succeed");
+        let parsed: Value = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(
+            parsed["family_definitions"][0]["resolve"]["target_family"],
+            "MappedDoor"
+        );
+
+        // 3. Child command for .bimc sync passes --no-auto-map (preventing double/wrong-dir mapping)
+        //    and resolves relative shared_params against MCP CWD before changing child_cwd.
+        let parent_dir = resolve_bimc_parent_dir(&bimc_path).expect("resolved bimc parent dir");
+        assert_eq!(
+            std::fs::canonicalize(&parent_dir).unwrap(),
+            std::fs::canonicalize(&dir).unwrap()
+        );
+
+        let sync_args = json!({
+            "mode": "plan",
+            "ir_path": bimc_path.to_string_lossy(),
+            "shared_params": "rel/shared_params.txt"
+        });
+        let req = sync_preflight(&sync_args).expect("valid plan preflight");
+        let abs_sp = resolve_shared_params_for_child_cwd(&sync_args, true)
+            .expect("resolved absolute shared_params");
+        assert!(
+            Path::new(&abs_sp).is_absolute(),
+            "expected absolute shared_params path when changing child cwd, got '{}'",
+            abs_sp
+        );
+
+        let cmd = build_sync_command_with_options(
+            "bimmux".into(),
+            &sync_args,
+            &req,
+            "-".into(),
+            true,
+            Some(abs_sp.clone()),
+        );
+        assert!(cmd.contains(&"--no-auto-map".to_string()));
+        assert!(cmd.windows(2).any(|w| w == ["--shared-params", &abs_sp]));
+
+        let cli = Cli::try_parse_from(&cmd).expect("bimc sync child command must parse via clap");
+        match cli.command {
+            Commands::Plan {
+                no_auto_map,
+                shared_params,
+                ..
+            } => {
+                assert!(no_auto_map);
+                assert_eq!(shared_params, Some(PathBuf::from(&abs_sp)));
+            }
+            _ => panic!("expected Commands::Plan"),
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
