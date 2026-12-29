@@ -1318,7 +1318,7 @@ namespace Bimmux.RevitDaemon
                 {
                     if (kv.Value == null) continue;
                     if (!session.File.TryResolve(kv.Key, kv.Value, out var spDef)) continue;
-                    if (ResolveElementParameter(projInfo, kv.Key, kv.Value, session) != null
+                    if (ResolveProjectInfoParameter(projInfo, kv.Key, kv.Value, session, out _) != null
                         && !SharedParamBindingPlanner.IsBoundWithOtherGuid(session.ExistingBindings, spDef.Name, spDef.Guid))
                         continue;
                     AddReq(spDef, isInstance: true, SharedParamBindingPlanner.ProjectInformationCategory);
@@ -1916,6 +1916,96 @@ namespace Bimmux.RevitDaemon
             }
         }
 
+        /// <summary>
+        /// Compile-time verified <c>BuiltInParameter</c> enum names for <c>ProjectInformation</c>.
+        /// Using <c>nameof(BuiltInParameter.*)</c> checks every enum member against <c>RevitAPI.dll</c>
+        /// at build time across Revit 2024/2025/2026 while emitting pure string literals with zero
+        /// runtime <c>RevitAPI.dll</c> dependency for headless unit tests.
+        /// </summary>
+        internal static readonly string[] CompileTimeVerifiedProjectInfoBuiltInParameterNames =
+        {
+            nameof(BuiltInParameter.PROJECT_NAME),
+            nameof(BuiltInParameter.PROJECT_NUMBER),
+            nameof(BuiltInParameter.PROJECT_STATUS),
+            nameof(BuiltInParameter.PROJECT_ISSUE_DATE),
+            nameof(BuiltInParameter.CLIENT_NAME),
+            nameof(BuiltInParameter.PROJECT_ADDRESS),
+            nameof(BuiltInParameter.PROJECT_BUILDING_NAME),
+            nameof(BuiltInParameter.PROJECT_AUTHOR),
+            nameof(BuiltInParameter.PROJECT_ORGANIZATION_NAME),
+            nameof(BuiltInParameter.PROJECT_ORGANIZATION_DESCRIPTION)
+        };
+
+        /// <summary>
+        /// Pure-managed parameter lookup pipeline for <c>ProjectInformation</c>:
+        /// 1. Explicit <c>bip:</c> or <c>guid:</c> selector always wins.
+        /// 2. Language-independent <see cref="ViewCoordProjector.ResolveProjectInfoBuiltInParameterName"/>
+        ///    via <paramref name="lookupByBuiltInName"/> (sets <paramref name="effectiveParamKey"/> to
+        ///    <c>"bip:&lt;NAME&gt;"</c> so downstream <c>TrySetParameter</c> writes by <c>BuiltInParameter</c>).
+        /// 3. Standard <see cref="ResolveParameterWithStrategies{T}"/> fallback (display name / shared param).
+        /// </summary>
+        internal static T ResolveProjectInfoParameterWithStrategies<T>(
+            string name,
+            object value,
+            Func<string, T> lookupByBuiltInName,
+            Func<Guid, T> lookupByGuid,
+            Func<string, T> lookupByDisplayName,
+            out string effectiveParamKey) where T : class
+        {
+            effectiveParamKey = name;
+
+            if (!TryExtractBuiltInParameterName(name, value, out _) &&
+                !TryExtractParameterGuid(name, value, out _))
+            {
+                string projBipName = ViewCoordProjector.ResolveProjectInfoBuiltInParameterName(name);
+                if (!string.IsNullOrEmpty(projBipName))
+                {
+                    var byProjBip = lookupByBuiltInName?.Invoke(projBipName);
+                    if (byProjBip != null)
+                    {
+                        effectiveParamKey = "bip:" + projBipName;
+                        return byProjBip;
+                    }
+                }
+            }
+
+            return ResolveParameterWithStrategies(
+                name,
+                value,
+                lookupByBuiltInName,
+                lookupByGuid,
+                lookupByDisplayName);
+        }
+
+        internal static Parameter ResolveProjectInfoParameter(
+            Element projInfo,
+            string name,
+            object value,
+            SharedParamSession session,
+            out string effectiveParamKey)
+        {
+            effectiveParamKey = name;
+            if (projInfo == null)
+                return null;
+
+            if (!TryExtractBuiltInParameterName(name, value, out _) &&
+                !TryExtractParameterGuid(name, value, out _))
+            {
+                string projBipName = ViewCoordProjector.ResolveProjectInfoBuiltInParameterName(name);
+                if (!string.IsNullOrEmpty(projBipName))
+                {
+                    var bipParam = TryGetBuiltInParameter(projInfo, projBipName);
+                    if (bipParam != null)
+                    {
+                        effectiveParamKey = "bip:" + projBipName;
+                        return bipParam;
+                    }
+                }
+            }
+
+            return ResolveElementParameter(projInfo, name, value, session);
+        }
+
         internal static Dictionary<string, object> PlanProjectInfo(
             Document doc,
             CoordContext ctx,
@@ -1935,7 +2025,7 @@ namespace Bimmux.RevitDaemon
             foreach (var kv in pMap)
             {
                 if (kv.Value == null) continue;
-                var param = ResolveElementParameter(projInfo, kv.Key, kv.Value, session);
+                var param = ResolveProjectInfoParameter(projInfo, kv.Key, kv.Value, session, out _);
                 if (param == null)
                 {
                     if (session?.File != null &&
@@ -1981,7 +2071,8 @@ namespace Bimmux.RevitDaemon
             foreach (var kv in pMap)
             {
                 if (kv.Value == null) continue;
-                var existingParam = ResolveElementParameter(projInfo, kv.Key, kv.Value, b.SharedParams);
+                var existingParam = ResolveProjectInfoParameter(
+                    projInfo, kv.Key, kv.Value, b.SharedParams, out string effectiveKey);
                 if (existingParam != null && !existingParam.IsReadOnly &&
                     ParameterAlreadyMatchesDesiredValue(existingParam, kv.Value, docUnitsToFeet))
                 {
@@ -1989,7 +2080,7 @@ namespace Bimmux.RevitDaemon
                     continue;
                 }
 
-                if (TrySetParameter(b, projInfo, kv.Key, kv.Value, "project_info", isInstance: true))
+                if (TrySetParameter(b, projInfo, effectiveKey, kv.Value, "project_info", isInstance: true))
                     updatedCount++;
             }
 

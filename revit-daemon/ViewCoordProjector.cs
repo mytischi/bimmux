@@ -874,6 +874,81 @@ namespace Bimmux.RevitDaemon
             }
         }
 
+        /// <summary>
+        /// Maps standard English, snake_case, and localized Russian Revit <c>ProjectInformation</c>
+        /// parameter keys to language-independent <c>BuiltInParameter</c> enum names so IR
+        /// <c>project_info.parameters</c> populate localized Revit UIs (EN, RU, DE, FR, etc.)
+        /// without failing with <c>PARAMETER_NOT_FOUND_OR_READ_ONLY</c>.
+        /// </summary>
+        public static string ResolveProjectInfoBuiltInParameterName(string paramName)
+        {
+            if (string.IsNullOrWhiteSpace(paramName))
+                return null;
+
+            switch (paramName.Trim().ToLowerInvariant())
+            {
+                case "project name":
+                case "project_name":
+                case "наименование проекта":
+                case "имя проекта":
+                    return "PROJECT_NAME";
+
+                case "project number":
+                case "project_number":
+                case "номер проекта":
+                    return "PROJECT_NUMBER";
+
+                case "project status":
+                case "project_status":
+                case "статус проекта":
+                    return "PROJECT_STATUS";
+
+                case "project issue date":
+                case "issue date":
+                case "project_issue_date":
+                case "issue_date":
+                case "дата утверждения проекта":
+                case "дата выпуска проекта":
+                    return "PROJECT_ISSUE_DATE";
+
+                case "client name":
+                case "client_name":
+                case "заказчик":
+                case "имя клиента":
+                    return "CLIENT_NAME";
+
+                case "project address":
+                case "project_address":
+                case "адрес проекта":
+                    return "PROJECT_ADDRESS";
+
+                case "building name":
+                case "building_name":
+                case "имя здания":
+                case "наименование здания":
+                    return "PROJECT_BUILDING_NAME";
+
+                case "author":
+                case "project_author":
+                case "автор":
+                    return "PROJECT_AUTHOR";
+
+                case "organization name":
+                case "organization_name":
+                case "название организации":
+                case "наименование организации":
+                    return "PROJECT_ORGANIZATION_NAME";
+
+                case "organization description":
+                case "organization_description":
+                case "описание организации":
+                    return "PROJECT_ORGANIZATION_DESCRIPTION";
+
+                default:
+                    return null;
+            }
+        }
+
         // Standard Revit BuiltInCategory numeric IDs for pure-managed 3D-pull filtering without RevitAPI.dll
         public const long BuiltInCategoryGenericAnnotationId = -2000150L;
         public const long BuiltInCategoryTitleBlocksId = -2000280L;

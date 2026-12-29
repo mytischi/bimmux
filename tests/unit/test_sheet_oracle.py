@@ -1021,3 +1021,106 @@ def test_i6_default_registration_shift_threshold_fails_12mm_and_warns_4mm(tmp_pa
     )
     assert not rep_fail["passed"]
     assert any("I6 registration shift" in f and "vp/plan_l1" in f for f in rep_fail["failures"])
+
+
+def test_drafting_bbox_expands_for_text_note_width_height_and_align() -> None:
+    # Regression: a 200x600 mm detail box + long text_note ("Typ. 200mm Wall Assembly", 24 chars)
+    # at 1:20 previously produced a clipped 14x30 mm paper ROI (anchor only, ignoring text width).
+    ir_doc = {
+        "schema_version": "0.4",
+        "units": "mm",
+        "elements": [],
+        "annotation_types": [
+            {"kind": "text", "name": "Note 3.5mm", "size_mm": 3.5},
+        ],
+        "drawings": {
+            "complete": True,
+            "views": [
+                {"kind": "drafting", "sync_key": "view/draft_wall", "name": "Wall Detail", "scale": 20},
+                {"kind": "drafting", "sync_key": "view/draft_right", "name": "Right Align", "scale": 10},
+                {
+                    "kind": "sheet",
+                    "sync_key": "sheet/a1",
+                    "number": "A-1",
+                    "name": "Details",
+                    "width_mm": 420.0,
+                    "height_mm": 297.0,
+                },
+            ],
+            "items": [
+                {
+                    "kind": "detail_line",
+                    "sync_key": "dl/box",
+                    "view_key": "view/draft_wall",
+                    "curves": [
+                        {"type": "line", "start": [0.0, 0.0], "end": [200.0, 0.0]},
+                        {"type": "line", "start": [200.0, 0.0], "end": [200.0, 600.0]},
+                        {"type": "line", "start": [200.0, 600.0], "end": [0.0, 600.0]},
+                        {"type": "line", "start": [0.0, 600.0], "end": [0.0, 0.0]},
+                    ],
+                },
+                {
+                    "kind": "text_note",
+                    "sync_key": "tn/wall_callout",
+                    "view_key": "view/draft_wall",
+                    "at": [280.0, 300.0],
+                    "text": "Typ. 200mm Wall Assembly",
+                },
+                {
+                    "kind": "viewport",
+                    "sync_key": "vp/draft_wall",
+                    "sheet_key": "sheet/a1",
+                    "view_key": "view/draft_wall",
+                    "center_mm": [150.0, 150.0],
+                    "scale": 20,
+                },
+                # Second drafting view testing annotation_types size_mm lookup + right alignment + 2 lines
+                {
+                    "kind": "text_note",
+                    "sync_key": "tn/right_note",
+                    "view_key": "view/draft_right",
+                    "at": [500.0, 200.0],
+                    "text": "Line One\nLonger Line Two",
+                    "type_name": "Note 3.5mm",
+                    "align": "right",
+                },
+                {
+                    "kind": "viewport",
+                    "sync_key": "vp/draft_right",
+                    "sheet_key": "sheet/a1",
+                    "view_key": "view/draft_right",
+                    "center_mm": [300.0, 150.0],
+                    "scale": 10,
+                },
+            ],
+        },
+    }
+
+    extracted = oracle.extract_sheet_viewports_from_ir(ir_doc)
+    vps_by_key = {vp.sync_key: vp for vp in extracted["viewports"]}
+
+    vp_wall = vps_by_key["vp/draft_wall"]
+    # 24 chars * 0.65 * 2.5 mm * 20 = 780 mm model width -> [0..1060] mm = 53.0 mm paper width!
+    expected_wall_paper_w = (280.0 + 24 * 0.65 * 2.5 * 20.0) / 20.0
+    assert abs(vp_wall.width_mm() - expected_wall_paper_w) < 1e-6
+    assert vp_wall.width_mm() > 50.0  # expanded well beyond old clipped 14.0 mm ROI
+    assert abs(vp_wall.height_mm() - 30.0) < 1e-6
+
+    vp_right = vps_by_key["vp/draft_right"]
+    # 15 chars ("Longer Line Two") * 0.65 * 3.5 mm = 34.125 mm paper width; 2 lines * 1.4 * 3.5 mm = 9.8 mm paper height
+    expected_right_w = 15 * 0.65 * 3.5
+    expected_right_h = 2 * 1.4 * 3.5
+    assert abs(vp_right.width_mm() - expected_right_w) < 1e-6
+    assert abs(vp_right.height_mm() - expected_right_h) < 1e-6
+
+    # Verify right alignment extends left of anchor [500, 200] (not right)
+    dbb_right = oracle._collect_drafting_bbox_mm(
+        "view/draft_right",
+        ir_doc["drawings"]["items"],
+        to_mm=1.0,
+        scale=10.0,
+        text_sizes_mm={"Note 3.5mm": 3.5},
+    )
+    assert dbb_right is not None
+    assert abs(dbb_right[2] - 500.0) < 1e-6
+    assert abs(dbb_right[0] - (500.0 - expected_right_w * 10.0)) < 1e-6

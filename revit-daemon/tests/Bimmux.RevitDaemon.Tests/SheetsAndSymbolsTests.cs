@@ -723,6 +723,157 @@ namespace Bimmux.RevitDaemon.Tests
         }
 
         [Theory]
+        // Project Name
+        [InlineData("Project Name", "PROJECT_NAME")]
+        [InlineData("  project_name  ", "PROJECT_NAME")]
+        [InlineData("Наименование проекта", "PROJECT_NAME")]
+        [InlineData("ИМЯ ПРОЕКТА", "PROJECT_NAME")]
+        // Project Number
+        [InlineData("Project Number", "PROJECT_NUMBER")]
+        [InlineData("project_number", "PROJECT_NUMBER")]
+        [InlineData("Номер проекта", "PROJECT_NUMBER")]
+        // Project Status
+        [InlineData("Project Status", "PROJECT_STATUS")]
+        [InlineData("project_status", "PROJECT_STATUS")]
+        [InlineData("Статус проекта", "PROJECT_STATUS")]
+        // Project Issue Date
+        [InlineData("Project Issue Date", "PROJECT_ISSUE_DATE")]
+        [InlineData("Issue Date", "PROJECT_ISSUE_DATE")]
+        [InlineData("project_issue_date", "PROJECT_ISSUE_DATE")]
+        [InlineData("issue_date", "PROJECT_ISSUE_DATE")]
+        [InlineData("Дата утверждения проекта", "PROJECT_ISSUE_DATE")]
+        [InlineData("Дата выпуска проекта", "PROJECT_ISSUE_DATE")]
+        // Client Name
+        [InlineData("Client Name", "CLIENT_NAME")]
+        [InlineData("client_name", "CLIENT_NAME")]
+        [InlineData("Заказчик", "CLIENT_NAME")]
+        [InlineData("Имя клиента", "CLIENT_NAME")]
+        // Project Address
+        [InlineData("Project Address", "PROJECT_ADDRESS")]
+        [InlineData("project_address", "PROJECT_ADDRESS")]
+        [InlineData("Адрес проекта", "PROJECT_ADDRESS")]
+        // Building Name
+        [InlineData("Building Name", "PROJECT_BUILDING_NAME")]
+        [InlineData("building_name", "PROJECT_BUILDING_NAME")]
+        [InlineData("Имя здания", "PROJECT_BUILDING_NAME")]
+        [InlineData("Наименование здания", "PROJECT_BUILDING_NAME")]
+        // Author
+        [InlineData("Author", "PROJECT_AUTHOR")]
+        [InlineData("author", "PROJECT_AUTHOR")]
+        [InlineData("project_author", "PROJECT_AUTHOR")]
+        [InlineData("Автор", "PROJECT_AUTHOR")]
+        // Organization Name
+        [InlineData("Organization Name", "PROJECT_ORGANIZATION_NAME")]
+        [InlineData("organization_name", "PROJECT_ORGANIZATION_NAME")]
+        [InlineData("Название организации", "PROJECT_ORGANIZATION_NAME")]
+        [InlineData("Наименование организации", "PROJECT_ORGANIZATION_NAME")]
+        // Organization Description
+        [InlineData("Organization Description", "PROJECT_ORGANIZATION_DESCRIPTION")]
+        [InlineData("organization_description", "PROJECT_ORGANIZATION_DESCRIPTION")]
+        [InlineData("Описание организации", "PROJECT_ORGANIZATION_DESCRIPTION")]
+        // Unmapped / invalid
+        [InlineData("RUS_Custom_Code", null)]
+        [InlineData("bip:PROJECT_NAME", null)]
+        [InlineData("", null)]
+        [InlineData("   ", null)]
+        [InlineData(null, null)]
+        public void ResolveProjectInfoBuiltInParameterName_MapsEnSnakeCaseAndRuAliases(string key, string expectedBip)
+        {
+            Assert.Equal(expectedBip, ViewCoordProjector.ResolveProjectInfoBuiltInParameterName(key));
+        }
+
+        [Fact]
+        public void ResolveProjectInfoBuiltInParameterName_AllMappedNamesAreCompileTimeVerifiedBuiltInParameters()
+        {
+            var sampleAliases = new[]
+            {
+                "Project Name", "project_name", "Наименование проекта",
+                "Project Number", "project_number", "Номер проекта",
+                "Project Status", "project_status", "Статус проекта",
+                "Project Issue Date", "Issue Date", "project_issue_date", "Дата утверждения проекта",
+                "Client Name", "client_name", "Заказчик",
+                "Project Address", "project_address", "Адрес проекта",
+                "Building Name", "building_name", "Имя здания",
+                "Author", "author", "Автор",
+                "Organization Name", "organization_name", "Название организации",
+                "Organization Description", "organization_description", "Описание организации"
+            };
+
+            var verifiedSet = new HashSet<string>(
+                BimBuilder.CompileTimeVerifiedProjectInfoBuiltInParameterNames,
+                StringComparer.Ordinal);
+            Assert.Equal(10, verifiedSet.Count);
+
+            var resolvedDistinct = new HashSet<string>(StringComparer.Ordinal);
+            foreach (string alias in sampleAliases)
+            {
+                string bipName = ViewCoordProjector.ResolveProjectInfoBuiltInParameterName(alias);
+                Assert.False(string.IsNullOrEmpty(bipName), $"Expected BuiltInParameter mapping for '{alias}'");
+                Assert.Contains(bipName, verifiedSet);
+                Assert.True(
+                    BimBuilder.TryExtractBuiltInParameterName("bip:" + bipName, null, out string extracted),
+                    $"Mapped BuiltInParameter '{bipName}' must be a valid bip identifier");
+                Assert.Equal(bipName, extracted);
+                resolvedDistinct.Add(bipName);
+            }
+
+            Assert.Equal(verifiedSet, resolvedDistinct);
+        }
+
+        [Fact]
+        public void ResolveProjectInfoParameterWithStrategies_ResolvesEnglishIrOnLocalizedRussianRevit()
+        {
+            // Simulated Russian Revit ProjectInformation: display names are Russian only,
+            // while BuiltInParameter lookup works regardless of UI language.
+            var builtins = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["PROJECT_NAME"] = "bip_param:PROJECT_NAME",
+                ["PROJECT_NUMBER"] = "bip_param:PROJECT_NUMBER",
+                ["CLIENT_NAME"] = "bip_param:CLIENT_NAME"
+            };
+            var localizedDisplay = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["Наименование проекта"] = "display:ru_project_name",
+                ["RUS_ProjectCode"] = "display:rus_project_code"
+            };
+            var customGuid = new Guid("22222222-3333-4444-5555-666666666666");
+
+            string Resolve(string name, object val, out string effectiveKey) =>
+                BimBuilder.ResolveProjectInfoParameterWithStrategies(
+                    name,
+                    val,
+                    lookupByBuiltInName: k => builtins.TryGetValue(k, out var v) ? v : null,
+                    lookupByGuid: g => g == customGuid ? "guid:custom_param" : null,
+                    lookupByDisplayName: n => localizedDisplay.TryGetValue(n, out var v) ? v : null,
+                    out effectiveKey);
+
+            // 1. English IR key resolves via BuiltInParameter even when display name is Russian-only
+            Assert.Equal("bip_param:PROJECT_NAME", Resolve("Project Name", "Office Pavilion", out string effEn));
+            Assert.Equal("bip:PROJECT_NAME", effEn);
+
+            // 2. snake_case IR key resolves via BuiltInParameter
+            Assert.Equal("bip_param:PROJECT_NUMBER", Resolve("project_number", "PRJ-2026-01", out string effSnake));
+            Assert.Equal("bip:PROJECT_NUMBER", effSnake);
+
+            // 3. Russian IR key also resolves via BuiltInParameter (works on English Revit too)
+            Assert.Equal("bip_param:CLIENT_NAME", Resolve("Заказчик", "City Corp", out string effRu));
+            Assert.Equal("bip:CLIENT_NAME", effRu);
+
+            // 4. Explicit guid: override takes precedence over alias mapping
+            var guidVal = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["guid"] = customGuid.ToString(),
+                ["value"] = "Custom Value"
+            };
+            Assert.Equal("guid:custom_param", Resolve("Project Name", guidVal, out string effGuid));
+            Assert.Equal("Project Name", effGuid);
+
+            // 5. Custom shared/display parameter falls through untouched
+            Assert.Equal("display:rus_project_code", Resolve("RUS_ProjectCode", "CODE-01", out string effCustom));
+            Assert.Equal("RUS_ProjectCode", effCustom);
+        }
+
+        [Theory]
         [InlineData(true, null, false, true)]
         [InlineData(true, -2000080L, false, true)] // Any ViewSpecific instance (even if model category) -> skip in 3D pull
         [InlineData(false, ViewCoordProjector.BuiltInCategoryGenericAnnotationId, false, true)] // OST_GenericAnnotation -> skip

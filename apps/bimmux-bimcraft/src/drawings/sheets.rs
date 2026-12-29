@@ -482,6 +482,28 @@ pub fn extract_sheet(
         "Custom".to_string()
     };
 
+    // 3. FORMAT 23+ native `sheet.date` fallback when neither `params["Sheet Issue Date"]`
+    //    (including title-block params) nor legacy `fields["DATE"]` is set.
+    let has_sheet_issue_date = parameters
+        .get("Sheet Issue Date")
+        .is_some_and(|v| !v.as_str().is_some_and(|s| s.trim().is_empty()));
+    let has_fields_date = el
+        .get("fields")
+        .and_then(Value::as_object)
+        .and_then(|f| f.get("DATE"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    if !has_sheet_issue_date && !has_fields_date {
+        if let Some(date_str) = el
+            .get("date")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            parameters.insert("Sheet Issue Date".to_string(), json!(date_str));
+        }
+    }
+
     let mut obj = Map::new();
     obj.insert("sync_key".to_string(), json!(sync_key));
     obj.insert("kind".to_string(), json!("sheet"));
@@ -853,21 +875,24 @@ fn ensure_title_block_family_and_type(
     (resolved_fam, fam_guid, type_guid)
 }
 
-fn canonical_sheet_tb_param(raw_key: &str) -> Option<&'static str> {
+/// Maps sheet parameter keys (English, snake_case, and localized Russian) to canonical
+/// BIMCraft title-block parameter names with explicit precedence (lower priority number wins).
+///
+/// Priority order:
+/// - `"Drawn By"`: `Drawn By`/`drawn_by` (0) > `Чертил` (`SHEET_DRAWN_BY`, 1) > `Разработал`/`Кем разработано`/`Выполнил` (2)
+/// - `"Checked By"`: `Checked By`/`checked_by` (0) > `Проверил`/`Кем проверено` (1) > `Утвердил` (2)
+/// - `"Sheet Issue Date"`: `Sheet Issue Date`/`sheet_issue_date` (0) > `Issue Date`/`issue_date` (1) > `Дата утверждения листа`/`Дата выпуска листа` (2)
+fn canonical_sheet_tb_param(raw_key: &str) -> Option<(&'static str, u8)> {
     match raw_key.trim().to_lowercase().as_str() {
-        "drawn by"
-        | "drawn_by"
-        | "разработал"
-        | "кем разработано"
-        | "выполнил"
-        | "чертил" => Some("Drawn By"),
-        "checked by" | "checked_by" | "проверил" | "кем проверено" => Some("Checked By"),
-        "sheet issue date"
-        | "sheet_issue_date"
-        | "issue date"
-        | "issue_date"
-        | "дата утверждения листа"
-        | "дата выпуска листа" => Some("Sheet Issue Date"),
+        "drawn by" | "drawn_by" => Some(("Drawn By", 0)),
+        "чертил" => Some(("Drawn By", 1)),
+        "разработал" | "кем разработано" | "выполнил" => Some(("Drawn By", 2)),
+        "checked by" | "checked_by" => Some(("Checked By", 0)),
+        "проверил" | "кем проверено" => Some(("Checked By", 1)),
+        "утвердил" => Some(("Checked By", 2)),
+        "sheet issue date" | "sheet_issue_date" => Some(("Sheet Issue Date", 0)),
+        "issue date" | "issue_date" => Some(("Sheet Issue Date", 1)),
+        "дата утверждения листа" | "дата выпуска листа" => Some(("Sheet Issue Date", 2)),
         _ => None,
     }
 }
@@ -1318,11 +1343,28 @@ pub fn apply_sheet(
 
     // Collect effective sheet parameters from `view.parameters` plus optional top-level
     // `drawn_by` / `checked_by` / `issue_date` fields, mirroring localized/alias keys
-    // (e.g. Russian "Разработал" / "Проверил" / "Дата утверждения листа") onto the canonical
-    // title block label names (`Drawn By`, `Checked By`, `Sheet Issue Date`).
+    // (e.g. Russian "Чертил" > "Разработал", "Проверил" > "Утвердил", "Дата утверждения листа")
+    // onto the canonical title block label names (`Drawn By`, `Checked By`, `Sheet Issue Date`)
+    // using explicit priority rather than map iteration order.
     let mut effective_params: Vec<(String, Value)> = Vec::new();
     let mut seen_param_keys: HashSet<String> = HashSet::new();
-    let mut canonical_aliases: Vec<(&'static str, Value)> = Vec::new();
+    let mut best_canonical_aliases: HashMap<&'static str, (u8, Value)> = HashMap::new();
+
+    let mut consider_alias = |canon: &'static str, prio: u8, val: Value| {
+        let is_blank = val.as_str().is_some_and(|s| s.trim().is_empty());
+        let effective_prio = prio.saturating_add(if is_blank { 10 } else { 0 });
+        match best_canonical_aliases.get_mut(canon) {
+            Some((cur_prio, cur_val)) => {
+                if effective_prio < *cur_prio {
+                    *cur_prio = effective_prio;
+                    *cur_val = val;
+                }
+            }
+            None => {
+                best_canonical_aliases.insert(canon, (effective_prio, val));
+            }
+        }
+    };
 
     if let Some(ir_params) = view.get("parameters").and_then(Value::as_object) {
         for (k, v) in ir_params {
@@ -1343,26 +1385,28 @@ pub fn apply_sheet(
             }
             seen_param_keys.insert(k.clone());
             effective_params.push((k.clone(), scalar.clone()));
-            if let Some(canon) = canonical_sheet_tb_param(k) {
+            if let Some((canon, prio)) = canonical_sheet_tb_param(k) {
                 if canon != k.as_str() {
-                    canonical_aliases.push((canon, scalar.clone()));
+                    consider_alias(canon, prio, scalar.clone());
                 }
             }
         }
     }
-    for (top_key, canon) in [
-        ("drawn_by", "Drawn By"),
-        ("checked_by", "Checked By"),
-        ("issue_date", "Sheet Issue Date"),
+    for (top_key, canon, prio) in [
+        ("drawn_by", "Drawn By", 0u8),
+        ("checked_by", "Checked By", 0u8),
+        ("issue_date", "Sheet Issue Date", 1u8),
     ] {
         if let Some(v) = view.get(top_key).filter(|v| v.is_string()) {
-            canonical_aliases.push((canon, v.clone()));
+            consider_alias(canon, prio, v.clone());
         }
     }
-    for (canon, val) in canonical_aliases {
+    for canon in ["Drawn By", "Checked By", "Sheet Issue Date"] {
         if !seen_param_keys.contains(canon) {
-            seen_param_keys.insert(canon.to_string());
-            effective_params.push((canon.to_string(), val));
+            if let Some((_, val)) = best_canonical_aliases.remove(canon) {
+                seen_param_keys.insert(canon.to_string());
+                effective_params.push((canon.to_string(), val));
+            }
         }
     }
 
