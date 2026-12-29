@@ -129,7 +129,7 @@ fn shift_point_for_export(p: [f64; 2], frame: ViewFrameKind, origin_shift: [f64;
     match frame {
         ViewFrameKind::Plan => [p[0] - origin_shift[0], p[1] - origin_shift[1]],
         ViewFrameKind::Section => [p[0], p[1] - origin_shift[2]],
-        ViewFrameKind::Sheet => p,
+        ViewFrameKind::Drafting | ViewFrameKind::Sheet => p,
     }
 }
 

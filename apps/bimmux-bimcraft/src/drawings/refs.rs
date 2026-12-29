@@ -93,7 +93,7 @@ pub fn shift_p2(p: [f64; 2], frame: ViewFrameKind, origin_shift: [f64; 3]) -> [f
     match frame {
         ViewFrameKind::Plan => [p[0] - origin_shift[0], p[1] - origin_shift[1]],
         ViewFrameKind::Section => [p[0], p[1] - origin_shift[2]],
-        ViewFrameKind::Sheet => p,
+        ViewFrameKind::Drafting | ViewFrameKind::Sheet => p,
     }
 }
 
@@ -963,6 +963,17 @@ impl<'a> ExportRefIndex<'a> {
                             }
                         }
                     }
+                }
+                ResolvedHint::Point([0.0, 0.0])
+            }
+            ViewFrameKind::Drafting => {
+                // Drafting views are 1:1 view-local mm (never shifted by `origin_shift`).
+                if let Some((a, b)) = self.plan_reference_line(el, face) {
+                    return match point_end {
+                        Some("start") => ResolvedHint::Point(a),
+                        Some("end") => ResolvedHint::Point(b),
+                        _ => ResolvedHint::Line([a, b]),
+                    };
                 }
                 ResolvedHint::Point([0.0, 0.0])
             }

@@ -4,7 +4,7 @@
 //! - Phase 1 views: `floor_plan`, `ceiling_plan`, `section`
 //! - Phase 1 items: `text_note`, `detail_line`, `revision_cloud`, `filled_region`
 //! - Phase 2a items: `tag`, `spot` (`elevation`/`coordinate`/`slope`), linear/aligned `dimension`
-//! - Phase 2b views & items: `elevation`, `detail`, `drafting` (graceful skip), `sheet` + title blocks,
+//! - Phase 2b views & items: `elevation`, `detail`, `drafting`, `sheet` + title blocks,
 //!   `viewport`, `annotation_symbol`, and sheet-hosted 2D items in paper mm
 //! - Top-level `annotation_types[]`: `text`, `line_pattern`, `line_style`, `fill_pattern`, `filled_region`
 //! - F2 `coord_system` un-shifting (model elements + model drawings together; sheets/viewports invariant in paper mm)
@@ -199,7 +199,7 @@ impl CoordXform {
         match frame {
             ViewFrameKind::Plan => self.untransform_plan_p2(p_mm),
             ViewFrameKind::Section => [p_mm[0], self.untransform_z(p_mm[1])],
-            ViewFrameKind::Sheet => p_mm,
+            ViewFrameKind::Drafting | ViewFrameKind::Sheet => p_mm,
         }
     }
 
@@ -227,7 +227,7 @@ impl CoordXform {
     pub fn untransform_view_angle(&self, angle_deg: f64, frame: ViewFrameKind) -> f64 {
         match frame {
             ViewFrameKind::Plan => angle_deg + self.rotation_deg,
-            ViewFrameKind::Section | ViewFrameKind::Sheet => angle_deg,
+            ViewFrameKind::Section | ViewFrameKind::Drafting | ViewFrameKind::Sheet => angle_deg,
         }
     }
 }
@@ -557,7 +557,6 @@ const UNSUPPORTED_DRAWING_CATEGORIES: &[&str] = &[
     "dimension3d",
     "panelschedule",
     "rebardetail",
-    "drafting",
     "image",
     "picture",
     "callout",

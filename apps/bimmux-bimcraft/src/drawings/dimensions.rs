@@ -556,7 +556,7 @@ pub fn apply_dimension(
     }
 
     let (want_level, want_view) = match target_view.frame {
-        ViewFrameKind::Section => (
+        ViewFrameKind::Section | ViewFrameKind::Drafting => (
             target_view.bimc_view_guid.clone(),
             Some(target_view.bimc_view_guid.clone()),
         ),
