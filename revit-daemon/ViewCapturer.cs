@@ -1169,7 +1169,7 @@ namespace Bimmux.RevitDaemon
             {
                 // Never unhide user-hidden categories (OST_Lines) — hidden lines must not appear in captured PNGs.
                 var linesCatId = new ElementId(BuiltInCategory.OST_Lines);
-                if (targetView.GetCategoryHidden(linesCatId))
+                if (targetView.CanCategoryBeHidden(linesCatId) && targetView.GetCategoryHidden(linesCatId))
                     return false;
 
                 // Project anchor endpoints strictly onto the view's sketch plane (when present, else
@@ -1237,7 +1237,7 @@ namespace Bimmux.RevitDaemon
             {
                 // Never unhide user-hidden categories (OST_TextNotes) — hidden notes must not appear in captured PNGs.
                 var textCatId = new ElementId(BuiltInCategory.OST_TextNotes);
-                if (targetView.GetCategoryHidden(textCatId))
+                if (targetView.CanCategoryBeHidden(textCatId) && targetView.GetCategoryHidden(textCatId))
                     return false;
 
                 var seedType = new FilteredElementCollector(doc)

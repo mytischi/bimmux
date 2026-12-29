@@ -730,28 +730,32 @@ namespace Bimmux.RevitDaemon
 
             poly = ClipPolygonHalfPlane(poly, p => p.X >= rect.MinX, (a, b) =>
             {
-                double t = (rect.MinX - a.X) / (b.X - a.X);
+                double dx = b.X - a.X;
+                double t = Math.Abs(dx) < 1e-12 ? 0.5 : (rect.MinX - a.X) / dx;
                 return (rect.MinX, a.Y + t * (b.Y - a.Y));
             });
             if (poly.Count < 3) return 0.0;
 
             poly = ClipPolygonHalfPlane(poly, p => p.X <= rect.MaxX, (a, b) =>
             {
-                double t = (rect.MaxX - a.X) / (b.X - a.X);
+                double dx = b.X - a.X;
+                double t = Math.Abs(dx) < 1e-12 ? 0.5 : (rect.MaxX - a.X) / dx;
                 return (rect.MaxX, a.Y + t * (b.Y - a.Y));
             });
             if (poly.Count < 3) return 0.0;
 
             poly = ClipPolygonHalfPlane(poly, p => p.Y >= rect.MinY, (a, b) =>
             {
-                double t = (rect.MinY - a.Y) / (b.Y - a.Y);
+                double dy = b.Y - a.Y;
+                double t = Math.Abs(dy) < 1e-12 ? 0.5 : (rect.MinY - a.Y) / dy;
                 return (a.X + t * (b.X - a.X), rect.MinY);
             });
             if (poly.Count < 3) return 0.0;
 
             poly = ClipPolygonHalfPlane(poly, p => p.Y <= rect.MaxY, (a, b) =>
             {
-                double t = (rect.MaxY - a.Y) / (b.Y - a.Y);
+                double dy = b.Y - a.Y;
+                double t = Math.Abs(dy) < 1e-12 ? 0.5 : (rect.MaxY - a.Y) / dy;
                 return (a.X + t * (b.X - a.X), rect.MaxY);
             });
             if (poly.Count < 3) return 0.0;
