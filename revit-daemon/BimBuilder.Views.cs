@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
 using Autodesk.Revit.DB;
+using Autodesk.Revit.DB.Architecture;
 
 namespace Bimmux.RevitDaemon
 {
@@ -1609,6 +1610,105 @@ namespace Bimmux.RevitDaemon
             };
         }
 
+        private static List<QaCalloutObstacleInfo> CollectParentViewCalloutObstaclesIr(
+            Document doc,
+            DrawingViewFrame parentFrame,
+            CoordContext ctx)
+        {
+            var obstacles = new List<QaCalloutObstacleInfo>();
+            View parentView = parentFrame?.View;
+            if (doc == null || parentView == null || !parentView.IsValidObject || ctx == null)
+                return obstacles;
+
+            Rect2D? ProjectBBoxIr(BoundingBoxXYZ bb)
+            {
+                if (bb == null || bb.Min == null || bb.Max == null)
+                    return null;
+                double minU = double.PositiveInfinity, minV = double.PositiveInfinity;
+                double maxU = double.NegativeInfinity, maxV = double.NegativeInfinity;
+                double[] xs = { bb.Min.X, bb.Max.X };
+                double[] ys = { bb.Min.Y, bb.Max.Y };
+                double[] zs = { bb.Min.Z, bb.Max.Z };
+                var xf = bb.Transform;
+                bool hasXf = xf != null && !xf.IsIdentity;
+                for (int ix = 0; ix < 2; ix++)
+                for (int iy = 0; iy < 2; iy++)
+                for (int iz = 0; iz < 2; iz++)
+                {
+                    var pt = new XYZ(xs[ix], ys[iy], zs[iz]);
+                    if (hasXf) pt = xf.OfPoint(pt);
+                    var (u, v) = parentFrame.UnprojectPoint(pt, ctx);
+                    if (double.IsNaN(u) || double.IsInfinity(u) || double.IsNaN(v) || double.IsInfinity(v))
+                        continue;
+                    if (u < minU) minU = u;
+                    if (v < minV) minV = v;
+                    if (u > maxU) maxU = u;
+                    if (v > maxV) maxV = v;
+                }
+                if (double.IsInfinity(minU) || double.IsInfinity(minV))
+                    return null;
+                return new Rect2D(minU, minV, maxU, maxV);
+            }
+
+            try
+            {
+                foreach (Wall wall in new FilteredElementCollector(doc, parentView.Id).OfClass(typeof(Wall)))
+                {
+                    if (wall == null || !wall.IsValidObject)
+                        continue;
+                    BoundingBoxXYZ wbb = null;
+                    try { wbb = wall.get_BoundingBox(parentView) ?? wall.get_BoundingBox(null); } catch { }
+                    var rect = ProjectBBoxIr(wbb);
+                    if (!rect.HasValue)
+                        continue;
+
+                    var obs = new QaCalloutObstacleInfo
+                    {
+                        ElementId = wall.Id.Value,
+                        Kind = "wall",
+                        PaperBoxMm = rect.Value
+                    };
+                    if (parentFrame.IsPlanLike && wall.Location is LocationCurve wlc && wlc.Curve is Line wline && wline.IsBound)
+                    {
+                        var (u0, v0) = parentFrame.UnprojectPoint(wline.GetEndPoint(0), ctx);
+                        var (u1, v1) = parentFrame.UnprojectPoint(wline.GetEndPoint(1), ctx);
+                        double thickIr = Math.Max(1e-3, wall.Width / ctx.ToFeetFactor);
+                        obs.SegmentMm = (u0, v0, u1, v1);
+                        obs.SegmentThicknessMm = thickIr;
+                    }
+                    obstacles.Add(obs);
+                }
+
+                foreach (Element el in new FilteredElementCollector(doc, parentView.Id).WhereElementIsNotElementType())
+                {
+                    if (el == null || !el.IsValidObject || !el.ViewSpecific || el.OwnerViewId != parentView.Id)
+                        continue;
+                    if (!(el is RevisionCloud) && !(el is TextNote) && !(el is IndependentTag) &&
+                        !(el is RoomTag) && !(el is AreaTag) && !(el is SpotDimension))
+                    {
+                        continue;
+                    }
+                    BoundingBoxXYZ ebb = null;
+                    try { ebb = el.get_BoundingBox(parentView); } catch { }
+                    var rect = ProjectBBoxIr(ebb);
+                    if (!rect.HasValue || (rect.Value.Width <= 1e-4 && rect.Value.Height <= 1e-4))
+                        continue;
+                    obstacles.Add(new QaCalloutObstacleInfo
+                    {
+                        ElementId = el.Id.Value,
+                        Kind = el is RevisionCloud ? "revision_cloud" : "annotation",
+                        PaperBoxMm = rect.Value
+                    });
+                }
+            }
+            catch
+            {
+                // Best-effort obstacle collection; fall back cleanly to default diagonal
+            }
+
+            return obstacles;
+        }
+
         private static DrawingViewApplyResult UpsertDetailView(
             BimBuildContext b,
             Dictionary<string, object> viewObj,
@@ -1679,8 +1779,31 @@ namespace Bimmux.RevitDaemon
                     field: "region");
             }
 
-            XYZ pt1 = parentFrame.ProjectPoint(minU, minV, b.Ctx);
-            XYZ pt2 = parentFrame.ProjectPoint(maxU, maxV, b.Ctx);
+            // Select the best opposing corner diagonal (pt1 -> pt2) for ViewSection.CreateCallout:
+            // all 4 diagonals produce the exact same crop rectangle [minU..maxU, minV..maxV], while
+            // favoring IR `mark` (when provided) or the corner whose projected head zone has the
+            // least overlap with host walls and annotations. Note: Revit's public API (2024-2026)
+            // does not expose moving a callout head bubble or leader elbow independently of its crop
+            // boundary after creation, so DrawingQa (R8 / DRAWING_QA_CALLOUT_HEAD_OVERLAP) also
+            // detects and reports any remaining overlap on host views.
+            (double U, double V)? preferredMark = null;
+            if (viewObj.TryGetValue("mark", out var markRaw) && markRaw != null &&
+                TryReadPoint2(markRaw, out double markU, out double markV))
+            {
+                preferredMark = (markU, markV);
+            }
+
+            var regionRectIr = new Rect2D(minU, minV, maxU, maxV);
+            var hostObstacles = preferredMark.HasValue
+                ? null
+                : CollectParentViewCalloutObstaclesIr(doc, parentFrame, b.Ctx);
+            double parentScale = Math.Max(1.0, (double)parentView.Scale);
+            double headReachIr = (12.0 * parentScale) * ViewCoordProjector.FeetPerMm / b.Ctx.ToFeetFactor;
+            var (diagPt1, diagPt2) = DrawingQaEngine.SelectBestCalloutDiagonalCorner(
+                regionRectIr, hostObstacles, preferredMark, headReachIr);
+
+            XYZ pt1 = parentFrame.ProjectPoint(diagPt1.U, diagPt1.V, b.Ctx);
+            XYZ pt2 = parentFrame.ProjectPoint(diagPt2.U, diagPt2.V, b.Ctx);
 
             View targetDetail = existingView;
             string action = "updated_in_place";

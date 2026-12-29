@@ -139,15 +139,39 @@ namespace Bimmux.RevitDaemon
         public string HingeSide { get; set; }
     }
 
+    internal sealed class QaCalloutHeadInfo
+    {
+        public string SyncKey { get; set; }
+        public long ElementId { get; set; }
+        public string CalloutName { get; set; }
+        public List<Rect2D> HeadBoxesMm { get; } = new List<Rect2D>();
+    }
+
+    internal sealed class QaCalloutObstacleInfo
+    {
+        public string SyncKey { get; set; }
+        public long ElementId { get; set; }
+        public string Kind { get; set; }
+        public Rect2D PaperBoxMm { get; set; }
+        /// <summary>
+        /// Optional oriented wall centerline in view paper mm (used on plan views so diagonal walls
+        /// are tested against their true thickness strip instead of an inflated AABB).
+        /// </summary>
+        public (double X0, double Y0, double X1, double Y1)? SegmentMm { get; set; }
+        public double SegmentThicknessMm { get; set; }
+    }
+
     /// <summary>
-    /// Pure-managed Revit Drawing QA rules engine (R1–R7) with ZERO RevitAPI.dll dependency
-    /// so every layout, collision, crop, tag-drift, and door-hinge rule is unit-tested headlessly.
+    /// Pure-managed Revit Drawing QA rules engine (R1–R8) with ZERO RevitAPI.dll dependency
+    /// so every layout, collision, crop, tag-drift, door-hinge, and callout-head rule is unit-tested headlessly.
     /// </summary>
     internal static class DrawingQaEngine
     {
         public const double DefaultViewportOverlapTolMm2 = 1.0;
         public const double DefaultLabelOverlapTolMm2 = 0.5;
         public const double DefaultAnnotationOverlapTolMm2 = 0.5;
+        public const double DefaultCalloutHeadOverlapTolMm2 = 0.5;
+        public const double DefaultCalloutHeadMinProtrusionMm = 0.5;
         public const double DefaultBoundsTolMm = 0.5;
         public const double DefaultCropEdgeTolMm = 1.0;
 
@@ -573,6 +597,379 @@ namespace Bimmux.RevitDaemon
         }
 
         /// <summary>
+        /// R8: Extracts the callout head / leader region(s) strictly outside <paramref name="cropBoxMm"/>
+        /// from a callout reference viewer's bounding box <paramref name="viewerBoxMm"/> (both in view paper mm).
+        /// Separating head protrusion from the crop boundary prevents false positives against the walls
+        /// intentionally framed by the callout crop box.
+        /// </summary>
+        public static List<Rect2D> ExtractCalloutHeadRects(
+            Rect2D viewerBoxMm,
+            Rect2D? cropBoxMm,
+            double minProtrusionMm = DefaultCalloutHeadMinProtrusionMm)
+        {
+            var result = new List<Rect2D>();
+            if (!cropBoxMm.HasValue)
+            {
+                if (viewerBoxMm.Area > 0.05)
+                    result.Add(viewerBoxMm);
+                return result;
+            }
+
+            var c = cropBoxMm.Value;
+            var v = viewerBoxMm;
+            double tol = Math.Max(0.01, minProtrusionMm);
+
+            double protrudeRight = v.MaxX - c.MaxX;
+            double protrudeLeft = c.MinX - v.MinX;
+            double protrudeTop = v.MaxY - c.MaxY;
+            double protrudeBottom = c.MinY - v.MinY;
+
+            bool r = protrudeRight > tol;
+            bool l = protrudeLeft > tol;
+            bool t = protrudeTop > tol;
+            bool b = protrudeBottom > tol;
+
+            if (!r && !l && !t && !b)
+                return result;
+
+            // Corner cases (two adjacent protruding sides): localize head zone tightly around the corner
+            // along both axes so a top-right callout bubble does not falsely cover the far opposite end
+            // of the vertical or horizontal crop edge when geometry extraction falls back.
+            if (r && t && !l && !b)
+            {
+                double band = Math.Max(protrudeRight, protrudeTop);
+                double yLo = Math.Max(v.MinY, c.MaxY - band);
+                result.Add(new Rect2D(c.MaxX, yLo, v.MaxX, v.MaxY));
+                double topX0 = Math.Max(Math.Max(v.MinX, c.MinX), c.MaxX - band);
+                if (c.MaxX - topX0 > tol)
+                    result.Add(new Rect2D(topX0, c.MaxY, c.MaxX, v.MaxY));
+                return result;
+            }
+            if (r && b && !l && !t)
+            {
+                double band = Math.Max(protrudeRight, protrudeBottom);
+                double yHi = Math.Min(v.MaxY, c.MinY + band);
+                result.Add(new Rect2D(c.MaxX, v.MinY, v.MaxX, yHi));
+                double botX0 = Math.Max(Math.Max(v.MinX, c.MinX), c.MaxX - band);
+                if (c.MaxX - botX0 > tol)
+                    result.Add(new Rect2D(botX0, v.MinY, c.MaxX, c.MinY));
+                return result;
+            }
+            if (l && t && !r && !b)
+            {
+                double band = Math.Max(protrudeLeft, protrudeTop);
+                double yLo = Math.Max(v.MinY, c.MaxY - band);
+                result.Add(new Rect2D(v.MinX, yLo, c.MinX, v.MaxY));
+                double topX1 = Math.Min(Math.Min(v.MaxX, c.MaxX), c.MinX + band);
+                if (topX1 - c.MinX > tol)
+                    result.Add(new Rect2D(c.MinX, c.MaxY, topX1, v.MaxY));
+                return result;
+            }
+            if (l && b && !r && !t)
+            {
+                double band = Math.Max(protrudeLeft, protrudeBottom);
+                double yHi = Math.Min(v.MaxY, c.MinY + band);
+                result.Add(new Rect2D(v.MinX, v.MinY, c.MinX, yHi));
+                double botX1 = Math.Min(Math.Min(v.MaxX, c.MaxX), c.MinX + band);
+                if (botX1 - c.MinX > tol)
+                    result.Add(new Rect2D(c.MinX, v.MinY, botX1, c.MinY));
+                return result;
+            }
+
+            // General single-side or multi-side decomposition of V \ C into non-overlapping strips
+            if (r)
+                result.Add(new Rect2D(c.MaxX, v.MinY, v.MaxX, v.MaxY));
+            if (l)
+                result.Add(new Rect2D(v.MinX, v.MinY, c.MinX, v.MaxY));
+
+            double clampedMinX = Math.Max(v.MinX, c.MinX);
+            double clampedMaxX = Math.Min(v.MaxX, c.MaxX);
+            if (clampedMaxX - clampedMinX > tol)
+            {
+                if (t)
+                    result.Add(new Rect2D(clampedMinX, c.MaxY, clampedMaxX, v.MaxY));
+                if (b)
+                    result.Add(new Rect2D(clampedMinX, v.MinY, clampedMaxX, c.MinY));
+            }
+
+            return result;
+        }
+
+        /// <summary>
+        /// Exact intersection area (mm²) between an oriented rectangular wall strip
+        /// (<paramref name="seg"/> expanded by <paramref name="thicknessMm"/>/2 along its normal)
+        /// and an axis-aligned <see cref="Rect2D"/> via Sutherland-Hodgman polygon clipping.
+        /// Eliminates false positives from inflated AABBs on diagonal walls.
+        /// </summary>
+        public static double ComputeOrientedWallRectOverlapAreaMm2(
+            (double X0, double Y0, double X1, double Y1) seg,
+            double thicknessMm,
+            Rect2D rect)
+        {
+            if (thicknessMm <= 1e-9 || rect.Area <= 1e-9)
+                return 0.0;
+
+            double dx = seg.X1 - seg.X0;
+            double dy = seg.Y1 - seg.Y0;
+            double len = Math.Sqrt(dx * dx + dy * dy);
+            if (len <= 1e-9)
+                return 0.0;
+
+            double halfT = 0.5 * thicknessMm;
+            double nx = (-dy / len) * halfT;
+            double ny = (dx / len) * halfT;
+
+            // CCW quad representing the oriented wall footprint
+            var poly = new List<(double X, double Y)>(8)
+            {
+                (seg.X0 - nx, seg.Y0 - ny),
+                (seg.X1 - nx, seg.Y1 - ny),
+                (seg.X1 + nx, seg.Y1 + ny),
+                (seg.X0 + nx, seg.Y0 + ny)
+            };
+
+            poly = ClipPolygonHalfPlane(poly, p => p.X >= rect.MinX, (a, b) =>
+            {
+                double t = (rect.MinX - a.X) / (b.X - a.X);
+                return (rect.MinX, a.Y + t * (b.Y - a.Y));
+            });
+            if (poly.Count < 3) return 0.0;
+
+            poly = ClipPolygonHalfPlane(poly, p => p.X <= rect.MaxX, (a, b) =>
+            {
+                double t = (rect.MaxX - a.X) / (b.X - a.X);
+                return (rect.MaxX, a.Y + t * (b.Y - a.Y));
+            });
+            if (poly.Count < 3) return 0.0;
+
+            poly = ClipPolygonHalfPlane(poly, p => p.Y >= rect.MinY, (a, b) =>
+            {
+                double t = (rect.MinY - a.Y) / (b.Y - a.Y);
+                return (a.X + t * (b.X - a.X), rect.MinY);
+            });
+            if (poly.Count < 3) return 0.0;
+
+            poly = ClipPolygonHalfPlane(poly, p => p.Y <= rect.MaxY, (a, b) =>
+            {
+                double t = (rect.MaxY - a.Y) / (b.Y - a.Y);
+                return (a.X + t * (b.X - a.X), rect.MaxY);
+            });
+            if (poly.Count < 3) return 0.0;
+
+            double sum = 0.0;
+            for (int i = 0; i < poly.Count; i++)
+            {
+                var p0 = poly[i];
+                var p1 = poly[(i + 1) % poly.Count];
+                sum += p0.X * p1.Y - p1.X * p0.Y;
+            }
+            return 0.5 * Math.Abs(sum);
+        }
+
+        private static List<(double X, double Y)> ClipPolygonHalfPlane(
+            List<(double X, double Y)> input,
+            Func<(double X, double Y), bool> inside,
+            Func<(double X, double Y), (double X, double Y), (double X, double Y)> intersect)
+        {
+            var output = new List<(double X, double Y)>(input.Count + 2);
+            if (input.Count == 0)
+                return output;
+
+            var prev = input[input.Count - 1];
+            bool prevInside = inside(prev);
+            for (int i = 0; i < input.Count; i++)
+            {
+                var curr = input[i];
+                bool currInside = inside(curr);
+                if (currInside)
+                {
+                    if (!prevInside)
+                        output.Add(intersect(prev, curr));
+                    output.Add(curr);
+                }
+                else if (prevInside)
+                {
+                    output.Add(intersect(prev, curr));
+                }
+                prev = curr;
+                prevInside = currInside;
+            }
+            return output;
+        }
+
+        private static double ComputeObstacleOverlapArea(Rect2D box, QaCalloutObstacleInfo obstacle)
+        {
+            if (obstacle == null)
+                return 0.0;
+            if (obstacle.SegmentMm.HasValue && obstacle.SegmentThicknessMm > 1e-6)
+                return ComputeOrientedWallRectOverlapAreaMm2(obstacle.SegmentMm.Value, obstacle.SegmentThicknessMm, box);
+            return Rect2D.IntersectionArea(box, obstacle.PaperBoxMm);
+        }
+
+        /// <summary>
+        /// Pure-managed corner selector for <c>ViewSection.CreateCallout</c>: evaluates the 4 opposing
+        /// corner diagonals of <paramref name="region"/> (all of which produce the identical callout crop
+        /// rectangle) and returns <c>(pt1, pt2)</c> so <c>pt2</c> favors <paramref name="preferredMark"/>
+        /// when supplied, or otherwise minimizes overlap between a projected callout head zone and nearby
+        /// host walls/annotations (defaulting to bottom-left -&gt; top-right on ties).
+        /// </summary>
+        public static ((double U, double V) Pt1, (double U, double V) Pt2) SelectBestCalloutDiagonalCorner(
+            Rect2D region,
+            IReadOnlyList<QaCalloutObstacleInfo> obstacles,
+            (double U, double V)? preferredMark = null,
+            double headReach = 12.0)
+        {
+            var candidates = new ((double U, double V) Pt1, (double U, double V) Pt2, Rect2D HeadProbe)[]
+            {
+                // 0: Top-Right (default preference)
+                (
+                    (region.MinX, region.MinY),
+                    (region.MaxX, region.MaxY),
+                    new Rect2D(region.MaxX, region.MaxY - 0.35 * headReach, region.MaxX + headReach, region.MaxY + 0.65 * headReach)
+                ),
+                // 1: Top-Left
+                (
+                    (region.MaxX, region.MinY),
+                    (region.MinX, region.MaxY),
+                    new Rect2D(region.MinX - headReach, region.MaxY - 0.35 * headReach, region.MinX, region.MaxY + 0.65 * headReach)
+                ),
+                // 2: Bottom-Right
+                (
+                    (region.MinX, region.MaxY),
+                    (region.MaxX, region.MinY),
+                    new Rect2D(region.MaxX, region.MinY - 0.65 * headReach, region.MaxX + headReach, region.MinY + 0.35 * headReach)
+                ),
+                // 3: Bottom-Left
+                (
+                    (region.MaxX, region.MaxY),
+                    (region.MinX, region.MinY),
+                    new Rect2D(region.MinX - headReach, region.MinY - 0.65 * headReach, region.MinX, region.MinY + 0.35 * headReach)
+                )
+            };
+
+            if (preferredMark.HasValue)
+            {
+                int bestIdx = 0;
+                double bestDist2 = double.PositiveInfinity;
+                for (int i = 0; i < candidates.Length; i++)
+                {
+                    double dx = candidates[i].Pt2.U - preferredMark.Value.U;
+                    double dy = candidates[i].Pt2.V - preferredMark.Value.V;
+                    double d2 = dx * dx + dy * dy;
+                    if (d2 < bestDist2 - 1e-9)
+                    {
+                        bestDist2 = d2;
+                        bestIdx = i;
+                    }
+                }
+                return (candidates[bestIdx].Pt1, candidates[bestIdx].Pt2);
+            }
+
+            if (obstacles == null || obstacles.Count == 0 || headReach <= 1e-6)
+                return (candidates[0].Pt1, candidates[0].Pt2);
+
+            int bestCornerIdx = 0;
+            double bestOverlap = double.PositiveInfinity;
+            for (int i = 0; i < candidates.Length; i++)
+            {
+                double score = 0.0;
+                foreach (var obs in obstacles)
+                {
+                    if (obs == null) continue;
+                    score += ComputeObstacleOverlapArea(candidates[i].HeadProbe, obs);
+                }
+                if (score < bestOverlap - 1e-6)
+                {
+                    bestOverlap = score;
+                    bestCornerIdx = i;
+                    if (score <= 1e-6)
+                        break;
+                }
+            }
+
+            return (candidates[bestCornerIdx].Pt1, candidates[bestCornerIdx].Pt2);
+        }
+
+        /// <summary>
+        /// R8: Flags detail callout / reference viewer heads (<c>OST_Viewers</c>) whose protruding
+        /// head/leader box overlaps nearby host walls or annotations (<c>RevisionCloud</c>,
+        /// <c>IndependentTag</c>, <c>TextNote</c>, <c>SpotDimension</c>, etc.) in paper mm.
+        /// </summary>
+        public static List<Dictionary<string, object>> CheckCalloutHeadOverlaps(
+            string viewSyncKey,
+            string viewName,
+            IReadOnlyList<QaCalloutHeadInfo> calloutHeads,
+            IReadOnlyList<QaCalloutObstacleInfo> obstacles,
+            double overlapToleranceMm2 = DefaultCalloutHeadOverlapTolMm2)
+        {
+            var findings = new List<Dictionary<string, object>>();
+            if (calloutHeads == null || calloutHeads.Count == 0 || obstacles == null || obstacles.Count == 0)
+                return findings;
+
+            foreach (var head in calloutHeads)
+            {
+                if (head == null || head.HeadBoxesMm == null || head.HeadBoxesMm.Count == 0)
+                    continue;
+
+                foreach (var obs in obstacles)
+                {
+                    if (obs == null)
+                        continue;
+                    if (obs.ElementId > 0 && head.ElementId > 0 && obs.ElementId == head.ElementId)
+                        continue;
+                    if (!string.IsNullOrEmpty(head.SyncKey) &&
+                        string.Equals(head.SyncKey, obs.SyncKey, StringComparison.Ordinal))
+                    {
+                        continue;
+                    }
+
+                    double totalOverlap = 0.0;
+                    Rect2D worstHeadBox = head.HeadBoxesMm[0];
+                    double worstBoxOverlap = -1.0;
+
+                    for (int k = 0; k < head.HeadBoxesMm.Count; k++)
+                    {
+                        var hb = head.HeadBoxesMm[k];
+                        double ov = ComputeObstacleOverlapArea(hb, obs);
+                        if (ov > 0.0)
+                        {
+                            totalOverlap += ov;
+                            if (ov > worstBoxOverlap)
+                            {
+                                worstBoxOverlap = ov;
+                                worstHeadBox = hb;
+                            }
+                        }
+                    }
+
+                    if (totalOverlap > overlapToleranceMm2)
+                    {
+                        string calloutLabel = !string.IsNullOrEmpty(head.CalloutName) ? head.CalloutName : head.SyncKey;
+                        findings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                        {
+                            ["source"] = "drawing_qa",
+                            ["rule"] = "R8",
+                            ["severity"] = "warning",
+                            ["code"] = "DRAWING_QA_CALLOUT_HEAD_OVERLAP",
+                            ["view_key"] = viewSyncKey ?? string.Empty,
+                            ["view_name"] = viewName ?? string.Empty,
+                            ["sync_key"] = head.SyncKey ?? string.Empty,
+                            ["callout_name"] = head.CalloutName ?? string.Empty,
+                            ["other_sync_key"] = obs.SyncKey ?? string.Empty,
+                            ["other_kind"] = obs.Kind ?? string.Empty,
+                            ["overlap_mm2"] = Math.Round(totalOverlap, 2),
+                            ["head_box_mm"] = worstHeadBox.ToJsonBounds(),
+                            ["other_box_mm"] = obs.PaperBoxMm.ToJsonBounds(),
+                            ["message"] = $"Callout head '{calloutLabel}' ('{head.SyncKey}') overlaps {obs.Kind} '{obs.SyncKey}' by {totalOverlap:F2} mm² in view '{viewName}'."
+                        });
+                    }
+                }
+            }
+
+            return findings;
+        }
+
+        /// <summary>
         /// Builds the standardized <c>drawing_qa</c> RPC payload from collected findings and door hinge summaries.
         /// </summary>
         public static Dictionary<string, object> BuildQaReport(
@@ -931,7 +1328,7 @@ namespace Bimmux.RevitDaemon
         }
 
         /// <summary>
-        /// Runs the complete read-only R1–R7 drawing QA suite for the <c>drawing_qa</c> RPC action.
+        /// Runs the complete read-only R1–R8 drawing QA suite for the <c>drawing_qa</c> RPC action.
         /// </summary>
         public static Dictionary<string, object> RunAll(Document doc, Dictionary<string, object> paramObj)
         {
@@ -959,6 +1356,35 @@ namespace Bimmux.RevitDaemon
             int sheetsChecked = 0;
             int viewsChecked = 0;
 
+            // Pre-index callout / detail views by parent ViewId and view Name for R8 callout-head checks
+            var calloutViewsByParentAndName = new Dictionary<(long ParentId, string Name), View>();
+            var calloutViewsByName = new Dictionary<string, View>(StringComparer.OrdinalIgnoreCase);
+            foreach (View cv in new FilteredElementCollector(doc).OfClass(typeof(View)))
+            {
+                if (cv == null || !cv.IsValidObject || cv.IsTemplate)
+                    continue;
+                bool isCalloutLike = false;
+                try { isCalloutLike = cv.IsCallout || cv.ViewType == ViewType.Detail; } catch { }
+                if (!isCalloutLike)
+                    continue;
+
+                string cname = (cv.Name ?? string.Empty).Trim();
+                if (!string.IsNullOrEmpty(cname) && !calloutViewsByName.ContainsKey(cname))
+                    calloutViewsByName[cname] = cv;
+
+                try
+                {
+                    var pid = cv.GetCalloutParentId();
+                    if (pid != null && pid != ElementId.InvalidElementId && !string.IsNullOrEmpty(cname))
+                    {
+                        var key = (pid.Value, cname.ToLowerInvariant());
+                        if (!calloutViewsByParentAndName.ContainsKey(key))
+                            calloutViewsByParentAndName[key] = cv;
+                    }
+                }
+                catch { }
+            }
+
             // R1, R2, R3 on all sheets
             foreach (ViewSheet sheet in new FilteredElementCollector(doc).OfClass(typeof(ViewSheet)))
             {
@@ -971,7 +1397,7 @@ namespace Bimmux.RevitDaemon
                 findings.AddRange(DrawingQaEngine.CheckPlacedPlanCrops(sheetInfo));
             }
 
-            // R4 (2D annotation collisions), R5 (crop cuts), R6 (tag text drift) across 2D views
+            // R4 (2D annotation collisions), R5 (crop cuts), R6 (tag text drift), R8 (callout head overlaps) across 2D views
             var tagChecks = new List<QaTagTextCheckInfo>();
             foreach (View v in new FilteredElementCollector(doc).OfClass(typeof(View)))
             {
@@ -1107,6 +1533,25 @@ namespace Bimmux.RevitDaemon
                 }
 
                 findings.AddRange(DrawingQaEngine.CheckViewAnnotationCollisions(viewKey, v.Name, annBoxes));
+
+                // R8: Detail callout / reference viewer head overlaps with host walls & annotations
+                if (v.ViewType == ViewType.FloorPlan ||
+                    v.ViewType == ViewType.CeilingPlan ||
+                    v.ViewType == ViewType.Section ||
+                    v.ViewType == ViewType.Elevation ||
+                    v.ViewType == ViewType.Detail)
+                {
+                    var calloutHeads = CollectCalloutHeadsInView(
+                        doc, v, vOrigin, vRight, vUp, scale,
+                        calloutViewsByParentAndName, calloutViewsByName);
+                    if (calloutHeads.Count > 0)
+                    {
+                        var obstacles = CollectCalloutObstaclesInView(
+                            doc, v, vOrigin, vRight, vUp, scale, annBoxes);
+                        findings.AddRange(DrawingQaEngine.CheckCalloutHeadOverlaps(
+                            viewKey, v.Name, calloutHeads, obstacles));
+                    }
+                }
 
                 // R5: Crop-clipped openings on cropped detail/section/elevation views
                 if ((v.ViewType == ViewType.Detail || v.ViewType == ViewType.Section || v.ViewType == ViewType.Elevation) &&
@@ -1266,6 +1711,298 @@ namespace Bimmux.RevitDaemon
                 }
             }
             return new Rect2D(minX, minY, maxX, maxY);
+        }
+
+        private static List<QaCalloutHeadInfo> CollectCalloutHeadsInView(
+            Document doc,
+            View hostView,
+            XYZ vOrigin,
+            XYZ vRight,
+            XYZ vUp,
+            double scale,
+            Dictionary<(long ParentId, string Name), View> calloutViewsByParentAndName,
+            Dictionary<string, View> calloutViewsByName)
+        {
+            var result = new List<QaCalloutHeadInfo>();
+            var refCalloutIds = new HashSet<long>();
+            try
+            {
+                var rcs = hostView.GetReferenceCallouts();
+                if (rcs != null)
+                {
+                    foreach (var rcid in rcs)
+                    {
+                        if (rcid != null && rcid != ElementId.InvalidElementId)
+                            refCalloutIds.Add(rcid.Value);
+                    }
+                }
+            }
+            catch { }
+
+            foreach (Element viewer in new FilteredElementCollector(doc, hostView.Id)
+                .OfCategory(BuiltInCategory.OST_Viewers)
+                .WhereElementIsNotElementType())
+            {
+                if (viewer == null || !viewer.IsValidObject || viewer.Id == hostView.Id)
+                    continue;
+
+                string vName = (viewer.Name ?? string.Empty).Trim();
+                if (string.IsNullOrEmpty(vName))
+                    vName = (viewer.get_Parameter(BuiltInParameter.VIEW_NAME)?.AsString() ?? string.Empty).Trim();
+
+                View matchedCallout = null;
+                if (!string.IsNullOrEmpty(vName))
+                {
+                    if (!calloutViewsByParentAndName.TryGetValue((hostView.Id.Value, vName.ToLowerInvariant()), out matchedCallout))
+                        calloutViewsByName.TryGetValue(vName, out matchedCallout);
+                }
+
+                bool isRefCallout = refCalloutIds.Contains(viewer.Id.Value);
+                if (matchedCallout == null && !isRefCallout)
+                    continue; // Skip non-callout viewers (e.g. section cut lines & elevation markers)
+
+                BoundingBoxXYZ vbb = null;
+                try { vbb = viewer.get_BoundingBox(hostView); } catch { }
+                if (vbb == null || vbb.Min == null || vbb.Max == null)
+                    continue;
+
+                var viewerBoxMm = ProjectWorldBBoxToViewPaperMm(vbb, vOrigin, vRight, vUp, scale);
+                if (viewerBoxMm.Width <= 0.1 || viewerBoxMm.Height <= 0.1)
+                    continue;
+
+                Rect2D? cropBoxMm = null;
+                if (matchedCallout != null && matchedCallout.IsValidObject && matchedCallout.CropBox != null)
+                {
+                    try
+                    {
+                        var cb = matchedCallout.CropBox;
+                        if (cb.Min != null && cb.Max != null)
+                            cropBoxMm = ProjectWorldBBoxToViewPaperMm(cb, vOrigin, vRight, vUp, scale);
+                    }
+                    catch { }
+                }
+
+                var headRects = TryExtractOutsideCropHeadGeometryPaperMm(
+                    viewer, hostView, vOrigin, vRight, vUp, scale, cropBoxMm);
+                if (headRects.Count == 0)
+                    headRects = DrawingQaEngine.ExtractCalloutHeadRects(viewerBoxMm, cropBoxMm);
+
+                if (headRects.Count == 0)
+                    continue;
+
+                string syncKey = null;
+                if (matchedCallout != null)
+                {
+                    var cvTrack = ElementTracker.TryRead(matchedCallout);
+                    syncKey = !string.IsNullOrEmpty(cvTrack?.SyncKey)
+                        ? cvTrack.SyncKey
+                        : $"revit/detail/{matchedCallout.UniqueId}";
+                }
+                else
+                {
+                    var vwTrack = ElementTracker.TryRead(viewer);
+                    syncKey = !string.IsNullOrEmpty(vwTrack?.SyncKey)
+                        ? vwTrack.SyncKey
+                        : $"revit/viewer/{viewer.UniqueId}";
+                }
+
+                var info = new QaCalloutHeadInfo
+                {
+                    SyncKey = syncKey,
+                    ElementId = viewer.Id.Value,
+                    CalloutName = !string.IsNullOrEmpty(matchedCallout?.Name) ? matchedCallout.Name : vName
+                };
+                info.HeadBoxesMm.AddRange(headRects);
+                result.Add(info);
+            }
+
+            return result;
+        }
+
+        private static List<Rect2D> TryExtractOutsideCropHeadGeometryPaperMm(
+            Element viewer,
+            View hostView,
+            XYZ vOrigin,
+            XYZ vRight,
+            XYZ vUp,
+            double scale,
+            Rect2D? cropBoxMm)
+        {
+            var rects = new List<Rect2D>();
+            if (!cropBoxMm.HasValue)
+                return rects;
+
+            var crop = cropBoxMm.Value;
+            const double outsideTolMm = 0.5;
+            double minU = double.PositiveInfinity, minV = double.PositiveInfinity;
+            double maxU = double.NegativeInfinity, maxV = double.NegativeInfinity;
+            int outsidePts = 0;
+
+            void ConsiderWorldPoint(XYZ pt)
+            {
+                if (pt == null) return;
+                var d = pt - vOrigin;
+                double uMm = d.DotProduct(vRight) * ViewCoordProjector.MmPerFoot / scale;
+                double vMm = d.DotProduct(vUp) * ViewCoordProjector.MmPerFoot / scale;
+                if (double.IsNaN(uMm) || double.IsInfinity(uMm) || double.IsNaN(vMm) || double.IsInfinity(vMm))
+                    return;
+
+                bool outside =
+                    uMm < crop.MinX - outsideTolMm || uMm > crop.MaxX + outsideTolMm ||
+                    vMm < crop.MinY - outsideTolMm || vMm > crop.MaxY + outsideTolMm;
+                if (!outside)
+                    return;
+
+                if (uMm < minU) minU = uMm;
+                if (vMm < minV) minV = vMm;
+                if (uMm > maxU) maxU = uMm;
+                if (vMm > maxV) maxV = vMm;
+                outsidePts++;
+            }
+
+            void ScanGeom(GeometryElement geom)
+            {
+                if (geom == null) return;
+                foreach (GeometryObject obj in geom)
+                {
+                    if (obj is Curve curve)
+                    {
+                        try
+                        {
+                            var pts = curve.Tessellate();
+                            if (pts != null)
+                            {
+                                foreach (var p in pts)
+                                    ConsiderWorldPoint(p);
+                            }
+                        }
+                        catch { }
+                    }
+                    else if (obj is PolyLine pl)
+                    {
+                        try
+                        {
+                            foreach (var p in pl.GetCoordinates())
+                                ConsiderWorldPoint(p);
+                        }
+                        catch { }
+                    }
+                    else if (obj is GeometryInstance gi)
+                    {
+                        try { ScanGeom(gi.GetInstanceGeometry()); } catch { }
+                    }
+                }
+            }
+
+            try
+            {
+                var opts = new Options { View = hostView, IncludeNonVisibleObjects = false };
+                ScanGeom(viewer.get_Geometry(opts));
+            }
+            catch { }
+
+            if (outsidePts >= 2 && !double.IsInfinity(minU) && !double.IsInfinity(minV))
+            {
+                var box = new Rect2D(minU, minV, maxU, maxV);
+                if (box.Width > 0.2 && box.Height > 0.2)
+                    rects.Add(box);
+            }
+
+            return rects;
+        }
+
+        private static List<QaCalloutObstacleInfo> CollectCalloutObstaclesInView(
+            Document doc,
+            View hostView,
+            XYZ vOrigin,
+            XYZ vRight,
+            XYZ vUp,
+            double scale,
+            IReadOnlyList<QaAnnotationBoxInfo> annBoxes)
+        {
+            var obstacles = new List<QaCalloutObstacleInfo>();
+
+            if (annBoxes != null)
+            {
+                foreach (var a in annBoxes)
+                {
+                    if (a == null) continue;
+                    obstacles.Add(new QaCalloutObstacleInfo
+                    {
+                        SyncKey = a.SyncKey,
+                        ElementId = a.ElementId,
+                        Kind = a.Kind,
+                        PaperBoxMm = a.PaperBoxMm
+                    });
+                }
+            }
+
+            // Revision clouds in the host view
+            foreach (RevisionCloud rc in new FilteredElementCollector(doc, hostView.Id).OfClass(typeof(RevisionCloud)))
+            {
+                if (rc == null || !rc.IsValidObject || rc.OwnerViewId != hostView.Id)
+                    continue;
+                BoundingBoxXYZ bb = null;
+                try { bb = rc.get_BoundingBox(hostView); } catch { }
+                if (bb == null || bb.Min == null || bb.Max == null)
+                    continue;
+                var rect = ProjectWorldBBoxToViewPaperMm(bb, vOrigin, vRight, vUp, scale);
+                if (rect.Width <= 0.05 || rect.Height <= 0.05)
+                    continue;
+                var rcTrack = ElementTracker.TryRead(rc);
+                obstacles.Add(new QaCalloutObstacleInfo
+                {
+                    SyncKey = !string.IsNullOrEmpty(rcTrack?.SyncKey) ? rcTrack.SyncKey : $"revit/revision_cloud/{rc.UniqueId}",
+                    ElementId = rc.Id.Value,
+                    Kind = "revision_cloud",
+                    PaperBoxMm = rect
+                });
+            }
+
+            // Visible walls in the host view
+            bool isPlanLike = hostView.ViewType == ViewType.FloorPlan ||
+                              hostView.ViewType == ViewType.CeilingPlan ||
+                              (hostView.ViewType == ViewType.Detail && Math.Abs((hostView.ViewDirection ?? XYZ.BasisZ).Z) > 0.5);
+
+            foreach (Wall wall in new FilteredElementCollector(doc, hostView.Id).OfClass(typeof(Wall)))
+            {
+                if (wall == null || !wall.IsValidObject)
+                    continue;
+                BoundingBoxXYZ wbb = null;
+                try { wbb = wall.get_BoundingBox(hostView) ?? wall.get_BoundingBox(null); } catch { }
+                if (wbb == null || wbb.Min == null || wbb.Max == null)
+                    continue;
+
+                var rect = ProjectWorldBBoxToViewPaperMm(wbb, vOrigin, vRight, vUp, scale);
+                if (rect.Width <= 0.05 && rect.Height <= 0.05)
+                    continue;
+
+                var wTrack = ElementTracker.TryRead(wall);
+                var obs = new QaCalloutObstacleInfo
+                {
+                    SyncKey = !string.IsNullOrEmpty(wTrack?.SyncKey) ? wTrack.SyncKey : $"revit/wall/{wall.UniqueId}",
+                    ElementId = wall.Id.Value,
+                    Kind = "wall",
+                    PaperBoxMm = rect
+                };
+
+                if (isPlanLike && wall.Location is LocationCurve wlc && wlc.Curve is Line wline && wline.IsBound)
+                {
+                    var p0 = wline.GetEndPoint(0) - vOrigin;
+                    var p1 = wline.GetEndPoint(1) - vOrigin;
+                    double x0 = p0.DotProduct(vRight) * ViewCoordProjector.MmPerFoot / scale;
+                    double y0 = p0.DotProduct(vUp) * ViewCoordProjector.MmPerFoot / scale;
+                    double x1 = p1.DotProduct(vRight) * ViewCoordProjector.MmPerFoot / scale;
+                    double y1 = p1.DotProduct(vUp) * ViewCoordProjector.MmPerFoot / scale;
+                    double thickMm = Math.Max(0.1, wall.Width * ViewCoordProjector.MmPerFoot / scale);
+                    obs.SegmentMm = (x0, y0, x1, y1);
+                    obs.SegmentThicknessMm = thickMm;
+                }
+
+                obstacles.Add(obs);
+            }
+
+            return obstacles;
         }
     }
 }

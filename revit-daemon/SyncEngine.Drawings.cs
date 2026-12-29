@@ -1663,12 +1663,14 @@ namespace Bimmux.RevitDaemon
                                         continue;
                                     }
 
-                                    var (cxMm, cyMm) = frame.UnprojectPoint(vp.GetBoxCenter(), ctx);
+                                    View placedView = doc.GetElement(vp.ViewId) as View;
+                                    XYZ regCenterFt = BimBuilder.GetViewportRegistrationCenterSheetFeet(vp, placedView);
+                                    var (cxMm, cyMm) = frame.UnprojectPoint(regCenterFt, ctx);
                                     double rotDeg = ViewCoordProjector.ViewportRotationToDegrees(
                                         BimBuilder.FromRevitViewportRotation(vp.Rotation));
 
                                     object scaleVal = null;
-                                    if (doc.GetElement(vp.ViewId) is View placedView && placedView.Scale > 0)
+                                    if (placedView != null && placedView.Scale > 0)
                                         scaleVal = (double)placedView.Scale;
 
                                     object detailNumVal = null;
