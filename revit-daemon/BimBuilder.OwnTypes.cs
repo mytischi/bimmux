@@ -57,6 +57,160 @@ namespace Bimmux.RevitDaemon
             });
         }
 
+        private static ParameterResolutionResult<Parameter> ResolveLocalizedElementParameter(
+            Element elem,
+            LocalizedParameterKind kind,
+            StorageType expectedStorageType,
+            bool forWrite,
+            Func<Parameter, bool> isPreferredForRead = null)
+        {
+            if (elem == null || !elem.IsValidObject)
+                return new ParameterResolutionResult<Parameter>(ParameterResolutionStatus.NotFound, null, null, false);
+
+            List<Parameter> allParams = null;
+            List<Parameter> GetAllParams()
+            {
+                if (allParams != null)
+                    return allParams;
+                allParams = new List<Parameter>();
+                try
+                {
+                    foreach (Parameter p in elem.Parameters)
+                    {
+                        if (p != null && p.StorageType == expectedStorageType)
+                            allParams.Add(p);
+                    }
+                }
+                catch { }
+                return allParams;
+            }
+
+            IEnumerable<Parameter> LookupByBuiltIn(string bipName)
+            {
+                var p = TryGetBuiltInParameter(elem, bipName);
+                if (p != null && p.StorageType == expectedStorageType)
+                    yield return p;
+            }
+
+            IEnumerable<Parameter> LookupByAlias(string alias)
+            {
+                var seen = new HashSet<ElementId>();
+                IList<Parameter> exact = null;
+                try { exact = elem.GetParameters(alias); } catch { }
+                if (exact != null)
+                {
+                    foreach (var p in exact)
+                    {
+                        if (p != null && p.StorageType == expectedStorageType && p.Id != null && seen.Add(p.Id))
+                            yield return p;
+                    }
+                }
+
+                foreach (var p in LocalizedParameterResolver.MatchByNameCaseInsensitive(
+                    GetAllParams(),
+                    x => x.Definition?.Name,
+                    alias))
+                {
+                    if (p.Id != null && seen.Add(p.Id))
+                        yield return p;
+                }
+            }
+
+            return LocalizedParameterResolver.Resolve(
+                kind,
+                LookupByBuiltIn,
+                LookupByAlias,
+                forWrite: forWrite,
+                isReadOnly: p => p.IsReadOnly,
+                isPreferredForRead: isPreferredForRead);
+        }
+
+        private static bool TrySetLocalizedDoubleParameter(
+            Element elem,
+            LocalizedParameterKind kind,
+            double value,
+            out ParameterResolutionStatus status,
+            out string matchedKey)
+        {
+            var res = ResolveLocalizedElementParameter(elem, kind, StorageType.Double, forWrite: true);
+            status = res.Status;
+            matchedKey = res.MatchedKey;
+            if (res.Status != ParameterResolutionStatus.Found || res.Parameter == null)
+                return false;
+            try
+            {
+                return res.Parameter.Set(value);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static bool TryReadLocalizedDoubleParameter(
+            Element elem,
+            LocalizedParameterKind kind,
+            out double value)
+        {
+            value = 0.0;
+            var res = ResolveLocalizedElementParameter(
+                elem,
+                kind,
+                StorageType.Double,
+                forWrite: false,
+                isPreferredForRead: p => p.HasValue);
+            if (res.Status != ParameterResolutionStatus.Found || res.Parameter == null || !res.Parameter.HasValue)
+                return false;
+            value = res.Parameter.AsDouble();
+            return true;
+        }
+
+        private static bool TrySetLocalizedElementIdParameter(
+            Element elem,
+            LocalizedParameterKind kind,
+            ElementId value,
+            out ParameterResolutionStatus status,
+            out string matchedKey)
+        {
+            var res = ResolveLocalizedElementParameter(elem, kind, StorageType.ElementId, forWrite: true);
+            status = res.Status;
+            matchedKey = res.MatchedKey;
+            if (res.Status != ParameterResolutionStatus.Found || res.Parameter == null)
+                return false;
+            try
+            {
+                return res.Parameter.Set(value);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static bool TryReadLocalizedElementIdParameter(
+            Element elem,
+            LocalizedParameterKind kind,
+            out ElementId value)
+        {
+            value = ElementId.InvalidElementId;
+            var res = ResolveLocalizedElementParameter(
+                elem,
+                kind,
+                StorageType.ElementId,
+                forWrite: false,
+                isPreferredForRead: p =>
+                {
+                    if (!p.HasValue)
+                        return false;
+                    var id = p.AsElementId();
+                    return id != null && id != ElementId.InvalidElementId;
+                });
+            if (res.Status != ParameterResolutionStatus.Found || res.Parameter == null || !res.Parameter.HasValue)
+                return false;
+            value = res.Parameter.AsElementId();
+            return value != null && value != ElementId.InvalidElementId;
+        }
+
         // ---------------------------------------------------------------- stairs
 
         private static bool IsOwnType(Element type) =>
@@ -214,10 +368,18 @@ namespace Bimmux.RevitDaemon
             if (symbol == null && create)
             {
                 symbol = (FamilySymbol)symbols[0].Duplicate(name);
-                symbol.LookupParameter("b").Set(widthFt);
+                var widthKind = round ? LocalizedParameterKind.ColumnRoundDiameter : LocalizedParameterKind.ColumnWidth;
+                if (!TrySetLocalizedDoubleParameter(symbol, widthKind, widthFt, out var widthStatus, out var widthKey))
+                {
+                    AddOwnTypeWarning(b, syncKey, LocalizedParameterResolver.FormatParameterSetFailureMessage(
+                        $"Column type '{famName}: {name}'", round ? "diameter/width" : "width", widthStatus, widthKey));
+                }
                 // In the round family "h" follows "b" by a formula.
-                if (!round)
-                    symbol.LookupParameter("h").Set(depthFt);
+                if (!round && !TrySetLocalizedDoubleParameter(symbol, LocalizedParameterKind.ColumnDepth, depthFt, out var depthStatus, out var depthKey))
+                {
+                    AddOwnTypeWarning(b, syncKey, LocalizedParameterResolver.FormatParameterSetFailureMessage(
+                        $"Column type '{famName}: {name}'", "depth", depthStatus, depthKey));
+                }
                 b.FamilySymbols.Add(symbol);
             }
             return symbol;
@@ -229,18 +391,49 @@ namespace Bimmux.RevitDaemon
         /// </summary>
         internal static void AddOwnColumnSection(FamilySymbol symbol, Dictionary<string, object> fields)
         {
-            if (symbol == null || !IsOwnColumnFamily(symbol.FamilyName) ||
-                !(symbol.LookupParameter("b")?.AsDouble() is double b) || !(symbol.LookupParameter("h")?.AsDouble() is double h))
+            if (symbol == null || fields == null || !IsOwnColumnFamily(symbol.FamilyName))
                 return;
+            bool isRound = IsOwnRoundColumnFamily(symbol.FamilyName);
+            var widthKind = isRound ? LocalizedParameterKind.ColumnRoundDiameter : LocalizedParameterKind.ColumnWidth;
+            if (!TryReadLocalizedDoubleParameter(symbol, widthKind, out double b))
+                return;
+            double h;
+            if (isRound)
+            {
+                if (!TryReadLocalizedDoubleParameter(symbol, LocalizedParameterKind.ColumnDepth, out h))
+                    h = b;
+            }
+            else if (!TryReadLocalizedDoubleParameter(symbol, LocalizedParameterKind.ColumnDepth, out h))
+            {
+                return;
+            }
             fields["width_mm"] = Math.Round(b * 304.8, 3);
             fields["depth_mm"] = Math.Round(h * 304.8, 3);
-            if (IsOwnRoundColumnFamily(symbol.FamilyName))
+            if (isRound)
                 fields["extensions"] = new Dictionary<string, object>(StringComparer.Ordinal) { ["bimcraft_round"] = true };
         }
 
-        private static bool OwnColumnHasSection(FamilySymbol symbol, double widthMm, double depthMm) =>
-            Math.Abs((symbol.LookupParameter("b")?.AsDouble() ?? 0.0) - widthMm / 304.8) < OwnTypeTolFt &&
-            Math.Abs((symbol.LookupParameter("h")?.AsDouble() ?? 0.0) - depthMm / 304.8) < OwnTypeTolFt;
+        private static bool OwnColumnHasSection(FamilySymbol symbol, double widthMm, double depthMm)
+        {
+            if (symbol == null)
+                return false;
+            bool isRound = IsOwnRoundColumnFamily(symbol.FamilyName);
+            var widthKind = isRound ? LocalizedParameterKind.ColumnRoundDiameter : LocalizedParameterKind.ColumnWidth;
+            if (!TryReadLocalizedDoubleParameter(symbol, widthKind, out double b))
+                return false;
+            double h;
+            if (isRound)
+            {
+                if (!TryReadLocalizedDoubleParameter(symbol, LocalizedParameterKind.ColumnDepth, out h))
+                    h = b;
+            }
+            else if (!TryReadLocalizedDoubleParameter(symbol, LocalizedParameterKind.ColumnDepth, out h))
+            {
+                return false;
+            }
+            return Math.Abs(b - widthMm / 304.8) < OwnTypeTolFt &&
+                   Math.Abs(h - depthMm / 304.8) < OwnTypeTolFt;
+        }
 
         private static void LoadOwnColumnFamily(BimBuildContext b, string famName, bool structural, bool round)
         {
@@ -332,7 +525,9 @@ namespace Bimmux.RevitDaemon
 
             if (round)
             {
-                fm.SetFormula(fm.get_Parameter("h"), "b");
+                var pH = fm.get_Parameter("h")
+                    ?? throw new InvalidOperationException("The column template has no depth parameter 'h'.");
+                fm.SetFormula(pH, "b");
                 famDoc.Regenerate();
             }
 
@@ -374,8 +569,10 @@ namespace Bimmux.RevitDaemon
             if (round)
             {
                 // One dimension drives both arcs; a second one would overconstrain the sketch.
+                var pB = fm.get_Parameter("b")
+                    ?? throw new InvalidOperationException("The column template has no width parameter 'b'.");
                 var arc = body.Sketch.Profile.get_Item(0).get_Item(0);
-                famDoc.FamilyCreate.NewDiameterDimension(plan, arc.Reference, arc.Evaluate(0.3, true)).FamilyLabel = fm.get_Parameter("b");
+                famDoc.FamilyCreate.NewDiameterDimension(plan, arc.Reference, arc.Evaluate(0.3, true)).FamilyLabel = pB;
             }
             else
             {
@@ -402,7 +599,9 @@ namespace Bimmux.RevitDaemon
                 fm.Set(param, material);
                 famDoc.Regenerate();
             }
-            fm.AssociateElementParameterToFamilyParameter(body.get_Parameter(BuiltInParameter.MATERIAL_ID_PARAM), param);
+            var bodyMat = body.get_Parameter(BuiltInParameter.MATERIAL_ID_PARAM);
+            if (bodyMat != null && param != null)
+                fm.AssociateElementParameterToFamilyParameter(bodyMat, param);
         }
 
         // ---------------------------------------------------------------- toposolids

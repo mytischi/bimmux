@@ -1743,9 +1743,16 @@ namespace Bimmux.RevitDaemon
             try
             {
                 var dup = (FamilySymbol)symbols[0].Duplicate(symName);
-                dup.LookupParameter("Width")?.Set(widthMm / 304.8);
-                if (!isCircle)
-                    dup.LookupParameter("Depth")?.Set(effDepthMm / 304.8);
+                if (!TrySetLocalizedDoubleParameter(dup, LocalizedParameterKind.RailingWidth, widthMm / 304.8, out var wStatus, out var wKey))
+                {
+                    typeIssues.Add(LocalizedParameterResolver.FormatParameterSetFailureMessage(
+                        $"rail profile '{famName}:{symName}'", "width", wStatus, wKey));
+                }
+                if (!isCircle && !TrySetLocalizedDoubleParameter(dup, LocalizedParameterKind.RailingDepth, effDepthMm / 304.8, out var dStatus, out var dKey))
+                {
+                    typeIssues.Add(LocalizedParameterResolver.FormatParameterSetFailureMessage(
+                        $"rail profile '{famName}:{symName}'", "depth", dStatus, dKey));
+                }
                 b.FamilySymbols.Add(dup);
                 return dup;
             }
@@ -1796,10 +1803,17 @@ namespace Bimmux.RevitDaemon
             try
             {
                 var dup = (FamilySymbol)symbols[0].Duplicate(symName);
-                dup.LookupParameter("Width")?.Set(widthMm / 304.8);
-                if (!isCircle)
-                    dup.LookupParameter("Depth")?.Set(effDepthMm / 304.8);
-                ApplyRailingSymbolMaterial(b, dup, material, ownerTypeName);
+                if (!TrySetLocalizedDoubleParameter(dup, LocalizedParameterKind.RailingWidth, widthMm / 304.8, out var wStatus, out var wKey))
+                {
+                    typeIssues.Add(LocalizedParameterResolver.FormatParameterSetFailureMessage(
+                        $"baluster '{famName}:{symName}'", "width", wStatus, wKey));
+                }
+                if (!isCircle && !TrySetLocalizedDoubleParameter(dup, LocalizedParameterKind.RailingDepth, effDepthMm / 304.8, out var dStatus, out var dKey))
+                {
+                    typeIssues.Add(LocalizedParameterResolver.FormatParameterSetFailureMessage(
+                        $"baluster '{famName}:{symName}'", "depth", dStatus, dKey));
+                }
+                ApplyRailingSymbolMaterial(b, dup, material, ownerTypeName, typeIssues);
                 b.FamilySymbols.Add(dup);
                 return dup;
             }
@@ -1836,11 +1850,17 @@ namespace Bimmux.RevitDaemon
             try
             {
                 var dup = (FamilySymbol)symbols[0].Duplicate(symName);
-                dup.LookupParameter("Thickness")?.Set(thicknessMm / 304.8);
-                var pwParam = dup.LookupParameter(OwnPanelWidthParameter);
-                if (pwParam == null || pwParam.IsReadOnly || !pwParam.Set(panelWidthMm / 304.8))
-                    typeIssues.Add($"could not set the width of panel '{symName}'");
-                ApplyRailingSymbolMaterial(b, dup, material, ownerTypeName);
+                if (!TrySetLocalizedDoubleParameter(dup, LocalizedParameterKind.RailingThickness, thicknessMm / 304.8, out var tStatus, out var tKey))
+                {
+                    typeIssues.Add(LocalizedParameterResolver.FormatParameterSetFailureMessage(
+                        $"baluster panel '{OwnBalusterPanelFamily}:{symName}'", "thickness", tStatus, tKey));
+                }
+                if (!TrySetLocalizedDoubleParameter(dup, LocalizedParameterKind.RailingPanelWidth, panelWidthMm / 304.8, out var pwStatus, out var pwKey))
+                {
+                    typeIssues.Add(LocalizedParameterResolver.FormatParameterSetFailureMessage(
+                        $"baluster panel '{OwnBalusterPanelFamily}:{symName}'", "panel width", pwStatus, pwKey));
+                }
+                ApplyRailingSymbolMaterial(b, dup, material, ownerTypeName, typeIssues);
                 b.FamilySymbols.Add(dup);
                 return dup;
             }
@@ -1851,16 +1871,23 @@ namespace Bimmux.RevitDaemon
             }
         }
 
-        private static void ApplyRailingSymbolMaterial(BimBuildContext b, FamilySymbol sym, string material, string owner)
+        private static void ApplyRailingSymbolMaterial(
+            BimBuildContext b,
+            FamilySymbol sym,
+            string material,
+            string owner,
+            List<string> typeIssues = null)
         {
             if (sym == null || string.IsNullOrWhiteSpace(material))
                 return;
             var matId = ResolveMaterialId(b, material, owner);
             if (matId == ElementId.InvalidElementId)
                 return;
-            var p = sym.LookupParameter("Material") ?? sym.get_Parameter(BuiltInParameter.MATERIAL_ID_PARAM);
-            if (p != null && !p.IsReadOnly && p.StorageType == StorageType.ElementId)
-                p.Set(matId);
+            if (!TrySetLocalizedElementIdParameter(sym, LocalizedParameterKind.RailingMaterial, matId, out var matStatus, out var matKey))
+            {
+                typeIssues?.Add(LocalizedParameterResolver.FormatParameterSetFailureMessage(
+                    $"railing symbol '{sym.FamilyName}:{sym.Name}'", "material", matStatus, matKey));
+            }
         }
 
         private static List<FamilySymbol> EnsureOwnRailingFamilyLoaded(
@@ -2518,7 +2545,9 @@ namespace Bimmux.RevitDaemon
                 fm.Set(matParam, matId);
                 famDoc.Regenerate();
             }
-            fm.AssociateElementParameterToFamilyParameter(body.get_Parameter(BuiltInParameter.MATERIAL_ID_PARAM), matParam);
+            var bodyMat = body.get_Parameter(BuiltInParameter.MATERIAL_ID_PARAM);
+            if (bodyMat != null && matParam != null)
+                fm.AssociateElementParameterToFamilyParameter(bodyMat, matParam);
         }
 
         // ------------------------------------------------------------------
@@ -2900,10 +2929,10 @@ namespace Bimmux.RevitDaemon
 
             if (string.Equals(sym.FamilyName, OwnRoundRailProfileFamily, StringComparison.OrdinalIgnoreCase))
             {
-                double? w = sym.LookupParameter("Width")?.AsDouble();
-                if (!w.HasValue || w.Value <= 0.0) return false;
+                if (!TryReadLocalizedDoubleParameter(sym, LocalizedParameterKind.RailingWidth, out double w) || w <= 0.0)
+                    return false;
                 isCircle = true;
-                widthMm = w.Value * 304.8;
+                widthMm = w * 304.8;
                 depthMm = widthMm;
                 centered = true;
                 return true;
@@ -2911,12 +2940,12 @@ namespace Bimmux.RevitDaemon
 
             if (string.Equals(sym.FamilyName, OwnRailProfileFamily, StringComparison.OrdinalIgnoreCase))
             {
-                double? w = sym.LookupParameter("Width")?.AsDouble();
-                double? d = sym.LookupParameter("Depth")?.AsDouble();
-                if (!w.HasValue || w.Value <= 0.0 || !d.HasValue || d.Value <= 0.0) return false;
+                if (!TryReadLocalizedDoubleParameter(sym, LocalizedParameterKind.RailingWidth, out double w) || w <= 0.0 ||
+                    !TryReadLocalizedDoubleParameter(sym, LocalizedParameterKind.RailingDepth, out double d) || d <= 0.0)
+                    return false;
                 isCircle = false;
-                widthMm = w.Value * 304.8;
-                depthMm = d.Value * 304.8;
+                widthMm = w * 304.8;
+                depthMm = d * 304.8;
                 centered = true;
                 return true;
             }
@@ -2944,38 +2973,40 @@ namespace Bimmux.RevitDaemon
             if (!(doc.GetElement(balusterId) is FamilySymbol sym))
                 return false;
 
-            var matId = (sym.LookupParameter("Material") ?? sym.get_Parameter(BuiltInParameter.MATERIAL_ID_PARAM))?.AsElementId();
-            if (matId != null && matId != ElementId.InvalidElementId && doc.GetElement(matId) is Material mat)
+            if (TryReadLocalizedElementIdParameter(sym, LocalizedParameterKind.RailingMaterial, out var matId) &&
+                doc.GetElement(matId) is Material mat)
+            {
                 materialName = mat.Name ?? string.Empty;
+            }
 
             if (string.Equals(sym.FamilyName, OwnRoundBalusterFamily, StringComparison.OrdinalIgnoreCase))
             {
-                double? w = sym.LookupParameter("Width")?.AsDouble();
-                if (!w.HasValue || w.Value <= 0.0) return false;
+                if (!TryReadLocalizedDoubleParameter(sym, LocalizedParameterKind.RailingWidth, out double w) || w <= 0.0)
+                    return false;
                 isCircle = true;
-                widthMm = w.Value * 304.8;
+                widthMm = w * 304.8;
                 depthMm = widthMm;
                 return true;
             }
 
             if (string.Equals(sym.FamilyName, OwnBalusterFamily, StringComparison.OrdinalIgnoreCase))
             {
-                double? w = sym.LookupParameter("Width")?.AsDouble();
-                double? d = sym.LookupParameter("Depth")?.AsDouble();
-                if (!w.HasValue || w.Value <= 0.0 || !d.HasValue || d.Value <= 0.0) return false;
-                widthMm = w.Value * 304.8;
-                depthMm = d.Value * 304.8;
+                if (!TryReadLocalizedDoubleParameter(sym, LocalizedParameterKind.RailingWidth, out double w) || w <= 0.0 ||
+                    !TryReadLocalizedDoubleParameter(sym, LocalizedParameterKind.RailingDepth, out double d) || d <= 0.0)
+                    return false;
+                widthMm = w * 304.8;
+                depthMm = d * 304.8;
                 return true;
             }
 
             if (string.Equals(sym.FamilyName, OwnBalusterPanelFamily, StringComparison.OrdinalIgnoreCase))
             {
-                double? t = sym.LookupParameter("Thickness")?.AsDouble();
-                double? pw = sym.LookupParameter(OwnPanelWidthParameter)?.AsDouble();
-                if (!t.HasValue || t.Value <= 0.0 || !pw.HasValue || pw.Value <= 0.0) return false;
+                if (!TryReadLocalizedDoubleParameter(sym, LocalizedParameterKind.RailingThickness, out double t) || t <= 0.0 ||
+                    !TryReadLocalizedDoubleParameter(sym, LocalizedParameterKind.RailingPanelWidth, out double pw) || pw <= 0.0)
+                    return false;
                 isPanel = true;
-                widthMm = t.Value * 304.8;
-                depthMm = pw.Value * 304.8;
+                widthMm = t * 304.8;
+                depthMm = pw * 304.8;
                 return true;
             }
 
