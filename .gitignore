@@ -30,6 +30,9 @@ __pycache__/
 *.blend
 *.blend1
 
+# Local CI (nektos/act) artifacts
+.act-artifacts/
+
 # OS / Editor
 .DS_Store
 Thumbs.db

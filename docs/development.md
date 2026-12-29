@@ -56,3 +56,12 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 dotnet test revit-daemon/tests/Bimmux.RevitDaemon.Tests/Bimmux.RevitDaemon.Tests.csproj -c Release -p:UseNuGetRevitApi=true
 ```
+
+## Local CI (`act` & Self-Hosted Runners)
+
+- **Local Docker run with `nektos/act`:** Run the Linux headless suite locally before pushing (uses `.actrc`):
+  ```powershell
+  act -j python-schema-and-adapters
+  ```
+- **Opt-in self-hosted GitHub Actions runners:** `.github/workflows/ci.yml` routes `push` and same-repository `pull_request` jobs to `[self-hosted, windows|linux, x64, bimmux-local]` only when repository variable `USE_SELF_HOSTED` is set to `true`. Fork pull requests and unset/`false` runs always stay on GitHub-hosted `windows-latest` / `ubuntu-latest` runners.
+- **Windows self-hosted service prerequisites:** Ensure Git Bash (`Git\bin`) precedes `System32` in the runner service `PATH` (avoiding the WSL `bash.exe` stub), set a runner-writable `DOTNET_INSTALL_DIR`, pre-seed Python 3.12 in `RUNNER_TOOL_CACHE` if running under a non-admin service account, use `en-US` locale for the service account to match `windows-latest`, and optionally configure local `sccache` (`RUSTC_WRAPPER`) since remote `Swatinem/rust-cache` is skipped on self-hosted runners.
