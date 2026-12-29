@@ -1464,6 +1464,16 @@ def _is_ir_opening(ir_el: Mapping[str, Any], bimc_el: Mapping[str, Any] | None) 
     kind = str(ir_el.get("kind", "")).strip().lower()
     if kind in ("door", "window"):
         return kind
+    top_cat = str(ir_el.get("category", "")).strip().lower()
+    if top_cat in ("ost_doors", "doors", "door"):
+        return "door"
+    if top_cat in ("ost_windows", "windows", "window"):
+        return "window"
+    ext = ir_el.get("extensions")
+    if isinstance(ext, Mapping):
+        bc_cat = str(ext.get("bimcraft_category", "")).strip().lower()
+        if bc_cat in ("door", "window"):
+            return bc_cat
     if bimc_el is not None:
         bcat = str(bimc_el.get("category", "")).strip().lower()
         if bcat in ("door", "window"):
@@ -1475,7 +1485,6 @@ def _is_ir_opening(ir_el: Mapping[str, Any], bimc_el: Mapping[str, Any] | None) 
             return "door"
         if rcat in ("windows", "window", "окна"):
             return "window"
-    ext = ir_el.get("extensions")
     if isinstance(ext, Mapping):
         ifc = ext.get("ifc")
         if isinstance(ifc, Mapping):

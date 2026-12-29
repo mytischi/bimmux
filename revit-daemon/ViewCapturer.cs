@@ -450,6 +450,16 @@ namespace Bimmux.RevitDaemon
         }
 
         /// <summary>
+        /// Pure-managed predicate deciding whether the active-UIView zoom + VisibleRegionOfCurrentView
+        /// export path may run. Never switches <c>UIDocument.ActiveView</c> during background captures
+        /// so interactive Revit windows never flash or change tabs.
+        /// </summary>
+        internal static bool CanUseUiViewExtentPadding(bool isNonSheet2D, bool isAlreadyActiveView)
+        {
+            return isNonSheet2D && isAlreadyActiveView;
+        }
+
+        /// <summary>
         /// Pure-managed 2D extent expander: expands [minX..maxX, minY..maxY] symmetrically by
         /// <paramref name="marginFraction"/> of each span (default 12%) so Revit's rasterizer
         /// renders genuine white canvas margin around outermost strokes before ExportImage runs.
@@ -648,6 +658,7 @@ namespace Bimmux.RevitDaemon
 
             bool shouldPad = PngBorderPadder.ShouldPadCapturedViewType(targetView.ViewType.ToString());
             bool shouldExpandExtent = ShouldExpandCaptureExtent(targetView.ViewType.ToString());
+            bool isAlreadyActiveView = uiDoc?.ActiveView != null && uiDoc.ActiveView.Id == targetView.Id;
             bool hasExplicitMarginPx = paramObj != null && paramObj.ContainsKey("margin_px") && paramObj["margin_px"] != null;
             int requestedMarginPx = Math.Max(0, Math.Min(128, JsonCodec.GetInt(paramObj, "margin_px", PngBorderPadder.DefaultNonSheetMarginPx)));
             double extentMarginFraction = Math.Max(0.0, Math.Min(0.5, GetDouble(paramObj, "extent_margin_fraction", DefaultExtentMarginFraction)));
@@ -659,7 +670,7 @@ namespace Bimmux.RevitDaemon
                 string tempPrefix = Path.Combine(tempDir, "capture");
                 string produced = null;
 
-                if (shouldExpandExtent && extentMarginFraction > 0.0)
+                if (CanUseUiViewExtentPadding(shouldExpandExtent, isAlreadyActiveView) && extentMarginFraction > 0.0)
                 {
                     usedPaddedUiView = TryExportViaPaddedUiView(
                         uiDoc,
@@ -864,26 +875,18 @@ namespace Bimmux.RevitDaemon
             if (uiDoc == null || doc == null || targetView == null)
                 return false;
 
+            // Never switch ActiveView in an interactive Revit session (avoids window flashing).
+            if (uiDoc.ActiveView == null || uiDoc.ActiveView.Id != targetView.Id)
+                return false;
+
             if (!TryComputePaddedViewZoomCorners(doc, targetView, marginFraction, out XYZ corner1, out XYZ corner2))
                 return false;
 
-            View previousActiveView = null;
-            bool switchedActiveView = false;
-            bool wasAlreadyOpen = false;
             UIView uiView = null;
             IList<XYZ> prevZoomCorners = null;
 
             try
             {
-                previousActiveView = uiDoc.ActiveView;
-                wasAlreadyOpen = uiDoc.GetOpenUIViews().Any(v => v.ViewId == targetView.Id);
-
-                if (previousActiveView == null || previousActiveView.Id != targetView.Id)
-                {
-                    uiDoc.ActiveView = targetView;
-                    switchedActiveView = true;
-                }
-
                 uiView = uiDoc.GetOpenUIViews().FirstOrDefault(v => v.ViewId == targetView.Id);
                 if (uiView == null)
                     return false;
@@ -927,17 +930,9 @@ namespace Bimmux.RevitDaemon
             }
             finally
             {
-                if (wasAlreadyOpen && uiView != null && prevZoomCorners != null && prevZoomCorners.Count == 2)
+                if (uiView != null && prevZoomCorners != null && prevZoomCorners.Count == 2)
                 {
                     try { uiView.ZoomAndCenterRectangle(prevZoomCorners[0], prevZoomCorners[1]); } catch { }
-                }
-                if (switchedActiveView && previousActiveView != null && previousActiveView.IsValidObject)
-                {
-                    try { uiDoc.ActiveView = previousActiveView; } catch { }
-                }
-                if (!wasAlreadyOpen && uiView != null)
-                {
-                    try { uiView.Close(); } catch { }
                 }
             }
         }

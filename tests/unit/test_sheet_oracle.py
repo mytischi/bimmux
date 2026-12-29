@@ -724,6 +724,58 @@ def test_negative_b4_fails_when_door_flip_hand_disagrees_with_hinge_side_repro_p
     assert any("B4_DOOR_HINGE_MISMATCH" in f and "hinge_side='end'" in f for f in res["failures"])
 
 
+def test_b3_b4_detects_localized_revit_door_via_top_level_ost_category(tmp_path: Path) -> None:
+    # German Revit locale ("Türen") without extensions.bimcraft_category must still be
+    # recognized via language-invariant top-level category="OST_Doors" and catch both B3 & B4.
+    ir_door = {
+        "sync_key": "inst/entry_01",
+        "kind": "family_instance",
+        "category": "OST_Doors",
+        "revit": {"category": "Türen"},
+        "parameters": {
+            "Width": {"value": 900.0, "unit": "mm"},
+            "Height": {"value": 2100.0, "unit": "mm"},
+        },
+        "extensions": {
+            "hinge_side": "end",
+        },
+    }
+    ir_win = {
+        "sync_key": "inst/fen_01",
+        "kind": "family_instance",
+        "category": "OST_Windows",
+        "revit": {"category": "Fenster"},
+    }
+    assert oracle._is_ir_opening(ir_door, None) == "door"
+    assert oracle._is_ir_opening(ir_win, None) == "window"
+
+    ir_doc = {"schema_version": "0.4", "units": "mm", "elements": [ir_door]}
+    bimc_proj = {
+        "library": {
+            "1": {"guid": "g-door-wrong", "kind": "type:door", "name": "Door 1000x2000"},
+        },
+        "types": {
+            "door": {
+                "Door 1000x2000": {"guid": "g-door-wrong", "width": 1000.0, "height": 2000.0, "sill": 0.0},
+            },
+        },
+        "elements": {
+            "el_door": {
+                "category": "door",
+                "type": "g-door-wrong",
+                "flip_hand": False,
+                "params": {"bimmux_sync_key": "inst/entry_01"},
+            },
+        },
+    }
+    bimc_path = _write_bimc_zip(tmp_path / "de_locale_door.bimc", bimc_proj)
+    res = oracle.check_bimc_geometry_parity(ir_doc, bimc_path)
+    assert not res["passed"]
+    codes = {m["code"] for m in res["mismatches"]}
+    assert "B3_OPENING_SIZE_MISMATCH" in codes
+    assert "B4_DOOR_HINGE_MISMATCH" in codes
+
+
 def test_negative_missing_view_png_fails_loudly_repro_n3(tmp_path: Path) -> None:
     missing_png = tmp_path / "does_not_exist.png"
 

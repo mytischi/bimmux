@@ -822,6 +822,18 @@ namespace Bimmux.RevitDaemon.Tests
             Assert.Equal(400.0, Convert.ToDouble(floorEntry["thickness_mm"]), 2);
         }
 
+        [Fact]
+        public void TryRegisterPulledSystemType_DeduplicatesCaseInsensitivelyWithDefaultOrdinalHashSet()
+        {
+            var outSystemTypes = new List<object>();
+            var defaultOrdinalSeen = new HashSet<string>();
+
+            Assert.True(SyncEngine.TryRegisterPulledSystemType("wall", "Generic - 200mm", 200.0, outSystemTypes, defaultOrdinalSeen));
+            Assert.False(SyncEngine.TryRegisterPulledSystemType("wall", "generic - 200MM", 200.0, outSystemTypes, defaultOrdinalSeen));
+            Assert.False(SyncEngine.TryRegisterPulledSystemType("WALL", "  Generic - 200mm ", 200.0, outSystemTypes, defaultOrdinalSeen));
+            Assert.Single(outSystemTypes);
+        }
+
         // ------------------------------------------------------------------
         // 10. X3 / F1: Pre-export padded 2D view extent expansion math
         // ------------------------------------------------------------------
@@ -838,6 +850,19 @@ namespace Bimmux.RevitDaemon.Tests
         public void ShouldExpandCaptureExtent_MatchesNonSheet2DViews(string viewTypeName, bool expected)
         {
             Assert.Equal(expected, ViewCapturer.ShouldExpandCaptureExtent(viewTypeName));
+        }
+
+        [Theory]
+        [InlineData(true, true, true)]
+        [InlineData(true, false, false)]
+        [InlineData(false, true, false)]
+        [InlineData(false, false, false)]
+        public void CanUseUiViewExtentPadding_OnlyAllowsAlreadyActiveNonSheet2DViews(
+            bool isNonSheet2D,
+            bool isAlreadyActiveView,
+            bool expected)
+        {
+            Assert.Equal(expected, ViewCapturer.CanUseUiViewExtentPadding(isNonSheet2D, isAlreadyActiveView));
         }
 
         [Fact]

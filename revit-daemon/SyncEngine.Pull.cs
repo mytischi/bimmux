@@ -1820,7 +1820,7 @@ namespace Bimmux.RevitDaemon
             if (roundedMm <= 0.0)
                 return false;
 
-            string dedupKey = normKind + ":" + normName;
+            string dedupKey = normKind + ":" + normName.ToLowerInvariant();
             if (!seenSystemTypeKeys.Add(dedupKey))
                 return false;
 
