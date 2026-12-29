@@ -1,4 +1,4 @@
-"""Fluent Scene/BIM IR v0.1 / v0.2 builder, MEP router & CadQuery / build123d / trimesh bridge.
+"""Fluent Scene/BIM IR v0.1..v0.4 builder, MEP router & CadQuery / build123d / trimesh bridge.
 
 Designed for AI-agent and computational design scripts:
     from bimmux_py import Scene, rect_loop
@@ -126,6 +126,10 @@ _BEAM_DEFAULT_DIMS_M = (
 
 _LINEAR_MEP_KINDS = frozenset({"pipe", "duct", "cable_tray", "conduit"})
 _MEP_KINDS = _LINEAR_MEP_KINDS | frozenset({"mep_equipment"})
+_V03_ELEMENT_KINDS = frozenset({"stair", "ramp", "railing", "room_separator"})
+_RAMP_REPRESENTATIONS = frozenset({"sloped_floor", "direct_shape"})
+_RAILING_SIDES = frozenset({"left", "right", "both"})
+_RAILING_PLACEMENTS = frozenset({"treads", "stringer"})
 _MEP_CONNECTOR_DOMAINS = frozenset({"hvac", "piping", "electrical", "cable_tray", "conduit", "other"})
 _MEP_CONNECTOR_SHAPES = frozenset({"round", "rectangular", "oval"})
 _MEP_FLOW_DIRECTIONS = frozenset({"in", "out", "bidirectional"})
@@ -2060,6 +2064,7 @@ class Scene:
         self.extensions: dict[str, Any] = {}
         self._extra_top_level: dict[str, Any] = {}
         self._seen_keys: set[str] = set()
+        self._auto_key_counters: dict[str, int] = {}
 
         # Incremental spawn guardrail state
         self.guardrail: bool = bool(guardrail)
@@ -2138,7 +2143,7 @@ class Scene:
 
     def _build_indexed_elem(self, el: dict[str, Any], scale: float) -> _IndexedElem | None:
         kind = str(el.get("kind") or "").lower()
-        if kind in ("level", "grid", "room", "area", "opening", ""):
+        if kind in ("level", "grid", "room", "area", "room_separator", "opening", ""):
             return None
         sk = str(el.get("sync_key") or "")
         host_sk_raw = el.get("host_sync_key")
@@ -2834,6 +2839,72 @@ class Scene:
             "stdout": out,
         }
 
+    def _next_sync_key(self, prefix: str, sync_key: str | None) -> str:
+        if sync_key is not None and str(sync_key).strip():
+            return str(sync_key)
+        idx = self._auto_key_counters.get(prefix, 0) + 1
+        while True:
+            candidate = f"{prefix}/{idx:04d}"
+            if candidate not in self._seen_keys:
+                self._auto_key_counters[prefix] = idx
+                return candidate
+            idx += 1
+
+    @staticmethod
+    def _normalize_stair_runs(runs: Sequence[dict[str, Any]], method: str) -> list[dict[str, Any]]:
+        if not runs:
+            raise ValueError(f"{method} 'runs' must be non-empty when provided.")
+        out: list[dict[str, Any]] = []
+        for idx, raw_run in enumerate(runs):
+            if not isinstance(raw_run, dict):
+                raise ValueError(f"{method} runs[{idx}] must be a dict.")
+            run = dict(raw_run)
+            if "start" in run and run["start"] is not None:
+                run["start"] = _pt3(run["start"])
+            if "end" in run and run["end"] is not None:
+                run["end"] = _pt3(run["end"])
+            if "width" in run and run["width"] is not None:
+                w = _num(run["width"])
+                if w <= 0.0:
+                    raise ValueError(f"{method} runs[{idx}]['width'] must be > 0.")
+                run["width"] = w
+            if "tread_depth" in run and run["tread_depth"] is not None:
+                td = _num(run["tread_depth"])
+                if td <= 0.0:
+                    raise ValueError(f"{method} runs[{idx}]['tread_depth'] must be > 0.")
+                run["tread_depth"] = td
+            if "riser_count" in run and run["riser_count"] is not None:
+                rc = run["riser_count"]
+                if isinstance(rc, bool) or not isinstance(rc, int) or rc < 1:
+                    raise ValueError(f"{method} runs[{idx}]['riser_count'] must be an integer >= 1.")
+            if "base_elevation" in run and run["base_elevation"] is not None:
+                run["base_elevation"] = _num(run["base_elevation"])
+            has_endpoints = "start" in run and "end" in run and run["start"] is not None and run["end"] is not None
+            has_boundary = bool(run.get("boundary"))
+            if not (has_endpoints or has_boundary):
+                raise ValueError(f"{method} runs[{idx}] requires either ('start' and 'end') or 'boundary'.")
+            out.append(run)
+        return out
+
+    @staticmethod
+    def _normalize_stair_landings(landings: Sequence[dict[str, Any]], method: str) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for idx, raw_landing in enumerate(landings):
+            if not isinstance(raw_landing, dict):
+                raise ValueError(f"{method} landings[{idx}] must be a dict.")
+            landing = dict(raw_landing)
+            if not landing.get("boundary"):
+                raise ValueError(f"{method} landings[{idx}] requires non-empty 'boundary'.")
+            if "elevation" in landing and landing["elevation"] is not None:
+                landing["elevation"] = _num(landing["elevation"])
+            if "thickness" in landing and landing["thickness"] is not None:
+                th = _num(landing["thickness"])
+                if th <= 0.0:
+                    raise ValueError(f"{method} landings[{idx}]['thickness'] must be > 0.")
+                landing["thickness"] = th
+            out.append(landing)
+        return out
+
     def _add(self, elem: dict[str, Any]) -> dict[str, Any]:
         sk = str(elem["sync_key"])
         if not _SYNC_KEY_RE.match(sk) or len(sk) > 200:
@@ -3330,6 +3401,391 @@ class Scene:
             "kind": "opening",
             "host_sync_key": host_sync_key,
             "boundary": boundary,
+        }
+        self._attach_common(el, **common)
+        return self
+
+    def add_stair(
+        self,
+        sync_key: str | None = None,
+        level: str | None = None,
+        start: Sequence[float] | None = None,
+        end: Sequence[float] | None = None,
+        *,
+        length: float | None = None,
+        runs: Sequence[dict[str, Any]] | None = None,
+        landings: Sequence[dict[str, Any]] | None = None,
+        top_level: str | None = None,
+        base_offset: float | None = None,
+        top_offset: float | None = None,
+        height: float | None = None,
+        width: float | None = None,
+        riser_count: int | None = None,
+        tread_depth: float | None = None,
+        waist_thickness: float | None = None,
+        auto_railings: bool | None = None,
+        type_name: str | None = None,
+        material: str | None = None,
+        angle_deg: float | None = None,
+        angle: float | None = None,
+        **common: Any,
+    ) -> Scene:
+        """Add an IR v0.3/v0.4 stair element (runs, start+end, or start+length)."""
+        if not level:
+            raise ValueError("add_stair requires non-empty 'level'.")
+        has_runs = runs is not None
+        has_start_end = start is not None and end is not None
+        has_start_len = start is not None and length is not None
+        if not (has_runs or has_start_end or has_start_len):
+            raise ValueError("add_stair requires 'runs', or ('start' and 'end'), or ('start' and 'length').")
+
+        el: dict[str, Any] = {
+            "sync_key": self._next_sync_key("stair", sync_key),
+            "kind": "stair",
+            "level": str(level),
+        }
+        if top_level is not None:
+            el["top_level"] = top_level
+        if base_offset is not None:
+            el["base_offset"] = _num(base_offset)
+        if top_offset is not None:
+            el["top_offset"] = _num(top_offset)
+        for field_name, raw_val in (
+            ("height", height),
+            ("width", width),
+            ("tread_depth", tread_depth),
+            ("waist_thickness", waist_thickness),
+            ("length", length),
+        ):
+            if raw_val is not None:
+                v = _num(raw_val)
+                if v <= 0.0:
+                    raise ValueError(f"add_stair '{field_name}' must be > 0.")
+                el[field_name] = v
+        if riser_count is not None:
+            if isinstance(riser_count, bool) or not isinstance(riser_count, int) or riser_count < 1:
+                raise ValueError("add_stair 'riser_count' must be an integer >= 1.")
+            el["riser_count"] = riser_count
+        if auto_railings is not None:
+            el["auto_railings"] = bool(auto_railings)
+        if type_name:
+            el["type_name"] = str(type_name)
+        if material:
+            el["material"] = str(material)
+        if runs is not None:
+            el["runs"] = self._normalize_stair_runs(runs, "add_stair")
+        if landings is not None:
+            el["landings"] = self._normalize_stair_landings(landings, "add_stair")
+        if start is not None:
+            el["start"] = _pt3(start)
+        if end is not None:
+            el["end"] = _pt3(end)
+        if angle_deg is not None:
+            el["angle_deg"] = _num(angle_deg)
+        if angle is not None:
+            el["angle"] = _num(angle)
+
+        self._attach_common(el, **common)
+        return self
+
+    def add_ramp(
+        self,
+        sync_key: str | None = None,
+        level: str | None = None,
+        start: Sequence[float] | None = None,
+        end: Sequence[float] | None = None,
+        *,
+        curve: dict[str, Any] | None = None,
+        boundary: Sequence[dict[str, Any]] | None = None,
+        slope_arrow: dict[str, Any] | None = None,
+        runs: Sequence[dict[str, Any]] | None = None,
+        landings: Sequence[dict[str, Any]] | None = None,
+        top_level: str | None = None,
+        base_offset: float | None = None,
+        top_offset: float | None = None,
+        height: float | None = None,
+        width: float | None = None,
+        thickness: float | None = None,
+        solid: bool | None = None,
+        slope: float | None = None,
+        representation: str | None = None,
+        type_name: str | None = None,
+        material: str | None = None,
+        angle_deg: float | None = None,
+        angle: float | None = None,
+        length: float | None = None,
+        **common: Any,
+    ) -> Scene:
+        """Add an IR v0.3/v0.4 ramp element (curve, boundary, runs, or start)."""
+        if not level:
+            raise ValueError("add_ramp requires non-empty 'level'.")
+        if curve is None and boundary is None and runs is None and start is None:
+            raise ValueError("add_ramp requires at least one of 'curve', 'boundary', 'runs', or 'start'.")
+
+        el: dict[str, Any] = {
+            "sync_key": self._next_sync_key("ramp", sync_key),
+            "kind": "ramp",
+            "level": str(level),
+        }
+        if top_level is not None:
+            el["top_level"] = top_level
+        if base_offset is not None:
+            el["base_offset"] = _num(base_offset)
+        if top_offset is not None:
+            el["top_offset"] = _num(top_offset)
+        for field_name, raw_val in (
+            ("height", height),
+            ("width", width),
+            ("thickness", thickness),
+            ("slope", slope),
+            ("length", length),
+        ):
+            if raw_val is not None:
+                v = _num(raw_val)
+                if v <= 0.0:
+                    raise ValueError(f"add_ramp '{field_name}' must be > 0.")
+                el[field_name] = v
+        if solid is not None:
+            el["solid"] = bool(solid)
+        if representation is not None:
+            rep = str(representation)
+            if rep not in _RAMP_REPRESENTATIONS:
+                raise ValueError(
+                    f"Unsupported ramp representation '{rep}'; expected one of {sorted(_RAMP_REPRESENTATIONS)}."
+                )
+            el["representation"] = rep
+        if type_name:
+            el["type_name"] = str(type_name)
+        if material:
+            el["material"] = str(material)
+        if curve is not None:
+            el["curve"] = dict(curve)
+        if boundary is not None:
+            if len(boundary) == 0:
+                raise ValueError("add_ramp 'boundary' must be non-empty when provided.")
+            el["boundary"] = [dict(seg) for seg in boundary]
+        if slope_arrow is not None:
+            if not isinstance(slope_arrow, dict) or slope_arrow.get("type") != "line":
+                raise ValueError("add_ramp 'slope_arrow' must be a line curve dict.")
+            el["slope_arrow"] = dict(slope_arrow)
+        if runs is not None:
+            el["runs"] = self._normalize_stair_runs(runs, "add_ramp")
+        if landings is not None:
+            el["landings"] = self._normalize_stair_landings(landings, "add_ramp")
+        if start is not None:
+            el["start"] = _pt3(start)
+        if end is not None:
+            el["end"] = _pt3(end)
+        if angle_deg is not None:
+            el["angle_deg"] = _num(angle_deg)
+        if angle is not None:
+            el["angle"] = _num(angle)
+
+        self._attach_common(el, **common)
+        return self
+
+    def add_railing(
+        self,
+        sync_key: str | None = None,
+        level: str | None = None,
+        path: Sequence[dict[str, Any]] | None = None,
+        *,
+        host_sync_key: str | None = None,
+        side: str | None = None,
+        placement_position: str | None = None,
+        base_offset: float | None = None,
+        height: float | None = None,
+        thickness_mm: float | None = None,
+        type_name: str | None = None,
+        material: str | None = None,
+        flip: bool | None = None,
+        edge_inset_mm: float | None = None,
+        railing_type: dict[str, Any] | None = None,
+        part_edits: Sequence[dict[str, Any]] | None = None,
+        **common: Any,
+    ) -> Scene:
+        """Add an IR v0.3/v0.4 railing element (standalone path or hosted on a stair/ramp)."""
+        if not level:
+            raise ValueError("add_railing requires non-empty 'level'.")
+        if path is None and not host_sync_key:
+            raise ValueError("add_railing requires either 'path' or 'host_sync_key'.")
+
+        el: dict[str, Any] = {
+            "sync_key": self._next_sync_key("railing", sync_key),
+            "kind": "railing",
+            "level": str(level),
+        }
+        if base_offset is not None:
+            el["base_offset"] = _num(base_offset)
+        if height is not None:
+            h = _num(height)
+            if h <= 0.0:
+                raise ValueError("add_railing 'height' must be > 0.")
+            el["height"] = h
+        if thickness_mm is not None:
+            th = _num(thickness_mm)
+            if th <= 0.0:
+                raise ValueError("add_railing 'thickness_mm' must be > 0.")
+            el["thickness_mm"] = th
+        if type_name:
+            el["type_name"] = str(type_name)
+        if material:
+            el["material"] = str(material)
+        if host_sync_key is not None:
+            hsk = str(host_sync_key)
+            if not _SYNC_KEY_RE.match(hsk) or len(hsk) > 200:
+                raise ValueError(f"Invalid host_sync_key '{hsk}'.")
+            el["host_sync_key"] = hsk
+        if side is not None:
+            sd = str(side)
+            if sd not in _RAILING_SIDES:
+                raise ValueError(
+                    f"Unsupported railing side '{sd}'; expected one of {sorted(_RAILING_SIDES)}."
+                )
+            el["side"] = sd
+        if placement_position is not None:
+            pp = str(placement_position)
+            if pp not in _RAILING_PLACEMENTS:
+                raise ValueError(
+                    f"Unsupported railing placement_position '{pp}'; expected one of {sorted(_RAILING_PLACEMENTS)}."
+                )
+            el["placement_position"] = pp
+        if path is not None:
+            if len(path) == 0:
+                raise ValueError("add_railing 'path' must be non-empty when provided.")
+            el["path"] = [dict(seg) for seg in path]
+        if flip is not None:
+            el["flip"] = bool(flip)
+        if edge_inset_mm is not None:
+            ei = _num(edge_inset_mm)
+            if ei < 0.0:
+                raise ValueError("add_railing 'edge_inset_mm' must be >= 0.")
+            el["edge_inset_mm"] = ei
+        if railing_type is not None:
+            el["railing_type"] = dict(railing_type)
+        if part_edits is not None:
+            el["part_edits"] = [dict(pe) for pe in part_edits]
+
+        self._attach_common(el, **common)
+        return self
+
+    def _add_spatial(
+        self,
+        kind: str,
+        sync_key: str | None = None,
+        level: str | None = None,
+        location: Sequence[float] | None = None,
+        *,
+        name: str | None = None,
+        number: str | None = None,
+        boundary: Sequence[dict[str, Any]] | None = None,
+        area_m2: float | None = None,
+        volume_m3: float | None = None,
+        **common: Any,
+    ) -> Scene:
+        if not level:
+            raise ValueError(f"add_{kind} requires non-empty 'level'.")
+        el: dict[str, Any] = {
+            "sync_key": self._next_sync_key(kind, sync_key),
+            "kind": kind,
+            "level": str(level),
+        }
+        if number is not None:
+            el["number"] = str(number)
+        if location is not None:
+            el["location"] = _pt3(location)
+        if boundary is not None:
+            if len(boundary) == 0:
+                raise ValueError(f"add_{kind} 'boundary' must be non-empty when provided.")
+            el["boundary"] = [dict(seg) for seg in boundary]
+        if area_m2 is not None:
+            el["area_m2"] = _num(area_m2)
+        if volume_m3 is not None:
+            el["volume_m3"] = _num(volume_m3)
+        self._attach_common(el, name=name, **common)
+        return self
+
+    def add_room(
+        self,
+        sync_key: str | None = None,
+        level: str | None = None,
+        location: Sequence[float] | None = None,
+        *,
+        name: str | None = None,
+        number: str | None = None,
+        boundary: Sequence[dict[str, Any]] | None = None,
+        area_m2: float | None = None,
+        volume_m3: float | None = None,
+        **common: Any,
+    ) -> Scene:
+        """Add an IR spatial room element."""
+        return self._add_spatial(
+            "room",
+            sync_key=sync_key,
+            level=level,
+            location=location,
+            name=name,
+            number=number,
+            boundary=boundary,
+            area_m2=area_m2,
+            volume_m3=volume_m3,
+            **common,
+        )
+
+    def add_area(
+        self,
+        sync_key: str | None = None,
+        level: str | None = None,
+        location: Sequence[float] | None = None,
+        *,
+        name: str | None = None,
+        number: str | None = None,
+        boundary: Sequence[dict[str, Any]] | None = None,
+        area_m2: float | None = None,
+        volume_m3: float | None = None,
+        **common: Any,
+    ) -> Scene:
+        """Add an IR spatial area element."""
+        return self._add_spatial(
+            "area",
+            sync_key=sync_key,
+            level=level,
+            location=location,
+            name=name,
+            number=number,
+            boundary=boundary,
+            area_m2=area_m2,
+            volume_m3=volume_m3,
+            **common,
+        )
+
+    def add_room_separator(
+        self,
+        sync_key: str | None = None,
+        start: Sequence[float] | None = None,
+        end: Sequence[float] | None = None,
+        level: str | None = None,
+        curve: dict[str, Any] | None = None,
+        **common: Any,
+    ) -> Scene:
+        """Add an IR v0.3/v0.4 room separation curve (line or arc) on a level."""
+        if not level:
+            raise ValueError("add_room_separator requires non-empty 'level'.")
+        if curve is not None:
+            resolved_curve = dict(curve)
+        elif start is not None and end is not None:
+            resolved_curve = line(start, end)
+        else:
+            raise ValueError("add_room_separator requires 'curve' or both 'start' and 'end'.")
+        if resolved_curve.get("type") not in ("line", "arc"):
+            raise ValueError(
+                f"add_room_separator 'curve' must be a 'line' or 'arc' curve (got {resolved_curve.get('type')!r})."
+            )
+        el: dict[str, Any] = {
+            "sync_key": self._next_sync_key("room_separator", sync_key),
+            "kind": "room_separator",
+            "level": str(level),
+            "curve": resolved_curve,
         }
         self._attach_common(el, **common)
         return self
@@ -4391,6 +4847,10 @@ class Scene:
         effective_version = self.schema_version
         if has_drawings or has_annotation_types:
             effective_version = "0.4"
+        elif effective_version in ("0.1", "0.2") and any(
+            str(el.get("kind") or "").lower() in _V03_ELEMENT_KINDS for el in self.elements
+        ):
+            effective_version = "0.3"
         elif effective_version == "0.1" and any(
             str(el.get("kind") or "").lower() in _MEP_KINDS for el in self.elements
         ):

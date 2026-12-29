@@ -1224,3 +1224,161 @@ def test_live_drawings_qa_runner_revit_target_pass_and_fail(tmp_path: Path) -> N
     rep_fail = json.loads(out_fail.read_text(encoding="utf-8"))
     assert rep_fail["passed"] is False
     assert any("DRAWING_QA_VIEWPORT_OUT_OF_SHEET" in f for f in rep_fail["failures"])
+
+
+# ---------------------------------------------------------------------------
+# Issue #62 Oracle Hardening Tests (shift cap, small-ROI I1 floor, CLI errors)
+# ---------------------------------------------------------------------------
+
+
+def test_i6_measures_22mm_shift_accurately_and_flags_search_boundary_saturation(tmp_path: Path) -> None:
+    # Wide drafting viewport (120 x 80 mm) on 200 x 140 mm sheet at 2 px/mm so a 22 mm shift stays in-frame.
+    wide_vp = oracle.ViewportROI("vp/draft_wide", 20.0, 30.0, 140.0, 110.0, "view/draft_wide", "Draft Wide")
+    rev_img = Image.new("RGB", IMG_SIZE, (255, 255, 255))
+    bc_img_22 = Image.new("RGB", IMG_SIZE, (255, 255, 255))
+
+    def _draw_compact_detail(img: Image.Image, shift_x_mm: float) -> None:
+        # 30 x 30 mm detail centered inside wide_vp so shifting by +22 mm still stays well inside [20..140].
+        rect = (50.0 + shift_x_mm, 55.0, 80.0 + shift_x_mm, 85.0)
+        x0, y0, x1, y1 = oracle.paper_mm_to_px_box(rect, SHEET_MM, IMG_SIZE)
+        d = ImageDraw.Draw(img)
+        d.rectangle([x0, y0, x1, y1], outline=(10, 10, 10), width=3)
+        d.line([x0, y0, x1, y1], fill=(10, 10, 10), width=3)
+        d.line([x0, y1, x1, y0], fill=(10, 10, 10), width=3)
+
+    _draw_compact_detail(rev_img, 0.0)
+    _draw_compact_detail(bc_img_22, 22.0)
+
+    rev_path = tmp_path / "rev_22mm.png"
+    bc_path = tmp_path / "bc_22mm.png"
+    rev_img.save(rev_path)
+    bc_img_22.save(bc_path)
+
+    # 1. Default max_shift_mm (30.0 mm) measures the 22 mm shift accurately without hitting the boundary.
+    assert oracle.DEFAULT_MAX_SHIFT_MM >= 30.0
+    res_default = oracle.check_aligned_overlap(
+        revit_png=rev_path,
+        bimcraft_png=bc_path,
+        roi_mm=(wide_vp.x0_mm, wide_vp.y0_mm, wide_vp.x1_mm, wide_vp.y1_mm),
+        sheet_size_mm=SHEET_MM,
+        max_registration_shift_mm=10.0,
+        label=wide_vp.sync_key,
+    )
+    assert res_default["best_recall"] >= 0.85
+    assert abs(res_default["best_shift_mm_x"] - 22.0) <= 1.0
+    assert abs(res_default["shift_dist_mm"] - 22.0) <= 1.0
+    assert res_default["hit_search_boundary"] is False
+    assert not res_default["passed"]
+
+    # 2. Capping max_shift_mm=15.0 on a 22 mm shift saturates at the boundary and sets hit_search_boundary=True.
+    res_capped = oracle.check_aligned_overlap(
+        revit_png=rev_path,
+        bimcraft_png=bc_path,
+        roi_mm=(wide_vp.x0_mm, wide_vp.y0_mm, wide_vp.x1_mm, wide_vp.y1_mm),
+        sheet_size_mm=SHEET_MM,
+        max_shift_mm=15.0,
+        max_registration_shift_mm=10.0,
+        label=wide_vp.sync_key,
+    )
+    assert res_capped["hit_search_boundary"] is True
+    assert not res_capped["passed"]
+    assert any("hit_search_boundary" in msg for msg in res_capped["failures"])
+
+
+def test_i1_small_roi_adaptive_ink_floor_passes_38mm2_and_fails_empty_or_noise(tmp_path: Path) -> None:
+    # 53 x 30 mm drafting ROI -> area = 1590 mm2 -> effective_min_ink_mm2 = min(50, max(10, 1590 * 0.015)) = 23.85 mm2.
+    # Plus a large 120 x 80 mm ROI -> area = 9600 mm2 -> effective_min_ink_mm2 stays 50.0 mm2.
+    small_vp = oracle.ViewportROI("vp/draft_small", 10.0, 10.0, 63.0, 40.0, "view/draft_small", "Small Drafting", view_kind="drafting")
+    large_vp = oracle.ViewportROI("vp/plan_large", 70.0, 50.0, 190.0, 130.0, "view/plan_large", "Large Plan", view_kind="floor_plan")
+
+    # 400x280 px on 200x140 mm -> 2 px/mm -> 0.25 mm2 per pixel -> 151 dark pixels = 37.75 mm2.
+    def _make_ink_sheet(path: Path, small_ink_px: int, large_ink_px: int) -> Path:
+        img = Image.new("RGB", IMG_SIZE, (255, 255, 255))
+        px = img.load()
+        assert px is not None
+        sx0, sy0, sx1, sy1 = oracle.paper_mm_to_px_box((10.0, 10.0, 63.0, 40.0), SHEET_MM, IMG_SIZE)
+        placed = 0
+        # Draw a thin 1px-wide horizontal stroke pattern so edge_ratio stays ~1.0.
+        for row in range(sy0 + 4, sy1 - 4, 4):
+            for col in range(sx0 + 4, sx1 - 4):
+                if placed >= small_ink_px:
+                    break
+                px[col, row] = (0, 0, 0)
+                placed += 1
+            if placed >= small_ink_px:
+                break
+
+        lx0, ly0, lx1, ly1 = oracle.paper_mm_to_px_box((70.0, 50.0, 190.0, 130.0), SHEET_MM, IMG_SIZE)
+        placed_l = 0
+        for row in range(ly0 + 4, ly1 - 4, 4):
+            for col in range(lx0 + 4, lx1 - 4):
+                if placed_l >= large_ink_px:
+                    break
+                px[col, row] = (0, 0, 0)
+                placed_l += 1
+            if placed_l >= large_ink_px:
+                break
+        img.save(path)
+        return path
+
+    # 151 px = 37.75 mm2 on small ROI; 300 px = 75.0 mm2 on large ROI -> BOTH pass with default min_ink_mm2=50.0.
+    rev_ok = _make_ink_sheet(tmp_path / "rev_small_ok.png", small_ink_px=151, large_ink_px=300)
+    bc_ok = _make_ink_sheet(tmp_path / "bc_small_ok.png", small_ink_px=151, large_ink_px=300)
+    res_ok = oracle.check_viewport_ink(SHEET_MM, [small_vp, large_vp], rev_ok, bc_ok)
+    assert res_ok["passed"], f"Expected 37.75 mm2 on 53x30 mm ROI to PASS adaptive I1, got {res_ok['failures']}"
+    vp_rows = {row["sync_key"]: row for row in res_ok["viewports"]}
+    assert vp_rows["vp/draft_small"]["effective_min_ink_mm2"] == 23.85
+    assert abs(vp_rows["vp/draft_small"]["revit_ink_mm2"] - 37.75) < 0.1
+    assert vp_rows["vp/plan_large"]["effective_min_ink_mm2"] == 50.0
+
+    # Empty (0 mm2) and tiny noise (20 px = 5.0 mm2) on small ROI MUST STILL FAIL.
+    for tag, noise_px in (("empty", 0), ("noise5mm2", 20)):
+        bc_bad = _make_ink_sheet(tmp_path / f"bc_small_{tag}.png", small_ink_px=noise_px, large_ink_px=300)
+        res_bad = oracle.check_viewport_ink(SHEET_MM, [small_vp, large_vp], rev_ok, bc_bad)
+        assert not res_bad["passed"], f"Expected {tag} small ROI to FAIL I1"
+        assert any("vp/draft_small" in msg and "23.85" in msg for msg in res_bad["failures"])
+
+
+def test_extract_cli_error_summary_preserves_tail_error_after_long_warnings(tmp_path: Path) -> None:
+    import live_drawings_visual_qa as qa_runner  # type: ignore
+
+    warning_lines = [
+        f"warning: line pattern 'DashPattern_{i:02d}' missing, falling back to Solid"
+        for i in range(10)
+    ]
+    warnings_blob = "\n".join(warning_lines)
+    assert len(warnings_blob) > 500
+
+    real_error = "error: 'Drafting View 1' isn't a view in project"
+    noisy_stderr = warnings_blob + "\n" + real_error + "\n"
+
+    summary = oracle.extract_cli_error_summary(noisy_stderr, stdout='{"ok": true, "failed": 0}\n', max_chars=400)
+    assert real_error in summary
+    assert "DashPattern_00" not in summary
+    assert len(summary) <= 400
+
+    # Non-warning tail line without an explicit 'error:' prefix is also preserved over warnings.
+    plain_tail = "view export aborted: target sheet missing"
+    summary_plain = oracle.extract_cli_error_summary(warnings_blob + "\n" + plain_tail, "", max_chars=400)
+    assert plain_tail in summary_plain
+    assert "DashPattern_00" not in summary_plain
+
+    # Verify run_bimmux_drawing_qa wires extract_cli_error_summary so long warnings never hide the tail error.
+    py_script = tmp_path / "bimmux_warn_then_err.py"
+    py_script.write_text(
+        "import sys\n"
+        f"sys.stderr.write({noisy_stderr!r})\n"
+        "raise SystemExit(1)\n",
+        encoding="utf-8",
+    )
+    if sys.platform == "win32":
+        shim = tmp_path / "bimmux_warn_then_err.cmd"
+        shim.write_text(f'@"{sys.executable}" "{py_script}" %*\n', encoding="utf-8")
+    else:
+        shim = tmp_path / "bimmux_warn_then_err.sh"
+        shim.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{py_script}" "$@"\n', encoding="utf-8")
+        shim.chmod(0o755)
+
+    qa_res = qa_runner.run_bimmux_drawing_qa(shim, "2026")
+    assert qa_res["passed"] is False
+    assert any(real_error in f for f in qa_res["failures"]), f"Expected tail error in failures, got {qa_res['failures']}"

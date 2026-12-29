@@ -27,13 +27,16 @@ from PIL import Image
 DEFAULT_INK_THRESHOLD = 235
 DEFAULT_MIN_PX_PER_MM = 4.0
 DEFAULT_MIN_INK_MM2 = 50.0
+DEFAULT_MIN_INK_FLOOR_MM2 = 10.0
+DEFAULT_SMALL_ROI_INK_DENSITY = 0.015
 DEFAULT_INK_RATIO_MIN = 0.3
 DEFAULT_INK_RATIO_MAX = 3.5
 DEFAULT_TITLEBLOCK_MIN_RATIO = 0.25
 DEFAULT_BORDER_MARGIN_PX = 2
 DEFAULT_GRID_PX_PER_MM = 2.0
 DEFAULT_DILATE_RADIUS_MM = 1.0
-DEFAULT_MAX_SHIFT_MM = 15.0
+DEFAULT_MAX_SHIFT_MM = 30.0
+DEFAULT_SEARCH_BOUNDARY_TOL_MM = 0.5
 DEFAULT_MIN_RECALL = 0.50
 DEFAULT_MAX_REGISTRATION_SHIFT_MM = 10.0
 DEFAULT_WARN_REGISTRATION_SHIFT_MM = 2.0
@@ -232,6 +235,7 @@ def check_viewport_ink(
     ratio_min: float = DEFAULT_INK_RATIO_MIN,
     ratio_max: float = DEFAULT_INK_RATIO_MAX,
     ink_threshold: int = DEFAULT_INK_THRESHOLD,
+    adaptive_small_roi: bool = True,
 ) -> dict[str, Any]:
     """I1: Per-viewport raw ink floor + edge-based ink ratio comparison between Revit and BIMCraft."""
     missing = _missing_png_failures(
@@ -243,6 +247,7 @@ def check_viewport_ink(
             "code": "MISSING_EXPECTED_PNG",
             "passed": False,
             "min_ink_mm2": min_ink_mm2,
+            "adaptive_small_roi": adaptive_small_roi,
             "ratio_range": [ratio_min, ratio_max],
             "viewports": [],
             "failures": missing,
@@ -265,6 +270,15 @@ def check_viewport_ink(
     for raw_vp in viewports:
         vp = _normalize_viewport(raw_vp)
         rect_mm = (vp.x0_mm, vp.y0_mm, vp.x1_mm, vp.y1_mm)
+        roi_area_mm2 = vp.width_mm() * vp.height_mm()
+        if adaptive_small_roi:
+            eff_min_ink_mm2 = min(
+                float(min_ink_mm2),
+                max(DEFAULT_MIN_INK_FLOOR_MM2, roi_area_mm2 * DEFAULT_SMALL_ROI_INK_DENSITY),
+            )
+        else:
+            eff_min_ink_mm2 = float(min_ink_mm2)
+
         rx0, ry0, rx1, ry1 = paper_mm_to_px_box(rect_mm, sheet_size_mm, (rev_w, rev_h))
         bx0, by0, bx1, by1 = paper_mm_to_px_box(rect_mm, sheet_size_mm, (bc_w, bc_h))
 
@@ -288,13 +302,15 @@ def check_viewport_ink(
         )
 
         vp_failures: list[str] = []
-        if rev_mm2 < min_ink_mm2:
+        if rev_mm2 < eff_min_ink_mm2:
             vp_failures.append(
-                f"I1 viewport '{vp.sync_key}': Revit ink {rev_mm2:.1f} mm2 < minimum {min_ink_mm2:.1f} mm2."
+                f"I1 viewport '{vp.sync_key}': Revit ink {rev_mm2:.1f} mm2 < effective minimum "
+                f"{eff_min_ink_mm2:.2f} mm2 (base {min_ink_mm2:.1f} mm2, ROI {roi_area_mm2:.0f} mm2)."
             )
-        if bc_mm2 < min_ink_mm2:
+        if bc_mm2 < eff_min_ink_mm2:
             vp_failures.append(
-                f"I1 viewport '{vp.sync_key}': BIMCraft ink {bc_mm2:.1f} mm2 < minimum {min_ink_mm2:.1f} mm2."
+                f"I1 viewport '{vp.sync_key}': BIMCraft ink {bc_mm2:.1f} mm2 < effective minimum "
+                f"{eff_min_ink_mm2:.2f} mm2 (base {min_ink_mm2:.1f} mm2, ROI {roi_area_mm2:.0f} mm2)."
             )
         if rev_edge_mm > 0.0 and (edge_ratio < ratio_min or edge_ratio > ratio_max):
             vp_failures.append(
@@ -312,6 +328,8 @@ def check_viewport_ink(
                 "view_kind": vp.view_kind,
                 "uncropped": vp.uncropped,
                 "rect_mm": [round(vp.x0_mm, 2), round(vp.y0_mm, 2), round(vp.x1_mm, 2), round(vp.y1_mm, 2)],
+                "roi_area_mm2": round(roi_area_mm2, 2),
+                "effective_min_ink_mm2": round(eff_min_ink_mm2, 2),
                 "revit_ink_mm2": round(rev_mm2, 2),
                 "bimcraft_ink_mm2": round(bc_mm2, 2),
                 "raw_ratio": round(raw_ratio, 4) if math.isfinite(raw_ratio) else None,
@@ -328,6 +346,7 @@ def check_viewport_ink(
         "id": "I1_VIEWPORT_INK",
         "passed": len(failures) == 0,
         "min_ink_mm2": min_ink_mm2,
+        "adaptive_small_roi": adaptive_small_roi,
         "ratio_range": [ratio_min, ratio_max],
         "ratio_metric": "edge_ink",
         "viewports": results,
@@ -649,6 +668,8 @@ def check_aligned_overlap(
             "best_shift_mm_x": 0.0,
             "best_shift_mm_y": 0.0,
             "shift_dist_mm": 0.0,
+            "max_shift_mm": max_shift_mm,
+            "hit_search_boundary": False,
             "revit_ink_px": 0,
             "bimcraft_ink_px": 0,
             "grid_size_px": [0, 0],
@@ -693,6 +714,8 @@ def check_aligned_overlap(
 
     radius_px = max(1, int(round(radius_mm * grid_px_per_mm)))
     max_shift_px = max(0, int(round(max_shift_mm * grid_px_per_mm)))
+    effective_max_shift_px = max(0, min(max_shift_px, max(target_h, target_w)))
+    effective_max_shift_mm = effective_max_shift_px / grid_px_per_mm if grid_px_per_mm > 0.0 else 0.0
     dilated_bc = binary_dilate_disk(bc_grid, radius_px)
 
     if rev_px > 0 and bc_px > 0:
@@ -706,6 +729,21 @@ def check_aligned_overlap(
     # Convert image-row shift (+down) to paper-Y shift (+up).
     shift_mm_y = -best_dy_px / grid_px_per_mm
     shift_dist_mm = math.hypot(shift_mm_x, shift_mm_y)
+    hit_search_boundary = bool(
+        rev_px > 0
+        and bc_px > 0
+        and effective_max_shift_mm > 0.0
+        and (
+            abs(shift_mm_x) >= max(0.0, effective_max_shift_mm - DEFAULT_SEARCH_BOUNDARY_TOL_MM) - 1e-6
+            or abs(shift_mm_y) >= max(0.0, effective_max_shift_mm - DEFAULT_SEARCH_BOUNDARY_TOL_MM) - 1e-6
+        )
+    )
+    boundary_note = (
+        f" [hit_search_boundary=True: optimal shift reached ±{effective_max_shift_mm:.1f} mm search cap; "
+        f"true shift may be larger]"
+        if hit_search_boundary
+        else ""
+    )
 
     failures: list[str] = []
     warnings: list[str] = []
@@ -716,7 +754,7 @@ def check_aligned_overlap(
     if rev_px > 0 and best_recall < min_recall:
         failures.append(
             f"I5 aligned overlap '{target_label}': best_recall {best_recall:.3f} < min_recall {min_recall:.3f} "
-            f"(shift=({shift_mm_x:+.2f}, {shift_mm_y:+.2f}) mm)."
+            f"(shift=({shift_mm_x:+.2f}, {shift_mm_y:+.2f}) mm).{boundary_note}"
         )
     if (
         max_registration_shift_mm is not None
@@ -726,7 +764,7 @@ def check_aligned_overlap(
     ):
         failures.append(
             f"I6 registration shift '{target_label}': shift {shift_dist_mm:.2f} mm "
-            f"(dx={shift_mm_x:+.2f}, dy={shift_mm_y:+.2f} mm) > max {max_registration_shift_mm:.2f} mm."
+            f"(dx={shift_mm_x:+.2f}, dy={shift_mm_y:+.2f} mm) > max {max_registration_shift_mm:.2f} mm.{boundary_note}"
         )
     elif (
         warn_registration_shift_mm is not None
@@ -736,7 +774,12 @@ def check_aligned_overlap(
     ):
         warnings.append(
             f"I6 registration shift warning '{target_label}': shift {shift_dist_mm:.2f} mm "
-            f"(dx={shift_mm_x:+.2f}, dy={shift_mm_y:+.2f} mm) > warn {warn_registration_shift_mm:.2f} mm."
+            f"(dx={shift_mm_x:+.2f}, dy={shift_mm_y:+.2f} mm) > warn {warn_registration_shift_mm:.2f} mm.{boundary_note}"
+        )
+    elif hit_search_boundary and not failures:
+        warnings.append(
+            f"I6 search boundary saturated '{target_label}': shift ({shift_mm_x:+.2f}, {shift_mm_y:+.2f}) mm "
+            f"touched ±{effective_max_shift_mm:.1f} mm search cap (hit_search_boundary=True)."
         )
 
     return {
@@ -747,6 +790,8 @@ def check_aligned_overlap(
         "best_shift_mm_x": round(shift_mm_x, 3),
         "best_shift_mm_y": round(shift_mm_y, 3),
         "shift_dist_mm": round(shift_dist_mm, 3),
+        "max_shift_mm": max_shift_mm,
+        "hit_search_boundary": hit_search_boundary,
         "revit_ink_px": rev_px,
         "bimcraft_ink_px": bc_px,
         "grid_size_px": [target_w, target_h],
@@ -856,6 +901,95 @@ _CLI_FAILED_COUNT_RE = re.compile(
 _CLI_WARNING_LINE_RE = re.compile(
     r"(?i)(?:replaced with solid|\bwarn(?:ing)?\s*:|\berror\s*:|\bfatal\s*:)"
 )
+_CLI_WARNING_PREFIX_RE = re.compile(
+    r"(?i)^(?:\[?\s*warn(?:ing)?\s*\]?\s*[:\-]|note\s*:|info\s*:|.*\breplaced with solid\b|.*\bline pattern\b.*\b(?:missing|fallback|falling back)\b)"
+)
+_CLI_ERROR_PRIORITY_RE = re.compile(
+    r"(?i)(?:\berror\b\s*[:\[]|^error\b|\bfatal\b\s*[:\[]|\bpanic(?:ked)?\b|\bexception\b|\btraceback\b|\bisn't a view\b|\bis not a view\b|\bnot found\b|\bunknown view\b|\bcannot\b|\bunable to\b|\binvalid\b|\brejected\b)"
+)
+_CLI_BENIGN_ZERO_FAILED_RE = re.compile(r'(?i)(?:"failed"\s*:\s*0|\bfailed\s*[:=]\s*0\b|\b0\s+failed\b)')
+
+
+def _is_cli_error_line(line: str) -> bool:
+    if _CLI_WARNING_PREFIX_RE.search(line):
+        return False
+    if _CLI_ERROR_PRIORITY_RE.search(line):
+        return True
+    if re.search(r"(?i)\bfailed\b", line) and not _CLI_BENIGN_ZERO_FAILED_RE.search(line):
+        return True
+    return False
+
+
+def _is_cli_warning_line(line: str) -> bool:
+    return bool(_CLI_WARNING_PREFIX_RE.search(line))
+
+
+def _tail_fit_lines(lines: Sequence[str], max_chars: int) -> str:
+    if max_chars <= 0 or not lines:
+        return ""
+    chosen: list[str] = []
+    used = 0
+    sep = " | "
+    for line in reversed(lines):
+        add_len = len(line) + (len(sep) if chosen else 0)
+        if chosen and used + add_len > max_chars:
+            break
+        if not chosen and len(line) > max_chars:
+            if max_chars <= 3:
+                return line[-max_chars:]
+            return "..." + line[-(max_chars - 3) :]
+        chosen.append(line)
+        used += add_len
+    chosen.reverse()
+    return sep.join(chosen)
+
+
+def extract_cli_error_summary(
+    stderr: str = "",
+    stdout: str = "",
+    max_chars: int = 400,
+) -> str:
+    """Extract a tail-preserving error summary from CLI stderr/stdout.
+
+    Prioritizes actual error lines (`error:`, `failed`, `isn't a view`, etc.) and
+    non-warning tail lines so preceding line-pattern warnings never truncate the
+    real failure reason.
+    """
+    err_lines = [ln.strip() for ln in (stderr or "").splitlines() if ln.strip()]
+    out_lines = [ln.strip() for ln in (stdout or "").splitlines() if ln.strip()]
+
+    # Tier 1: explicit error lines (stderr first, plus any error lines on stdout)
+    tier1: list[str] = []
+    first_err_idx: int | None = None
+    for idx, ln in enumerate(err_lines):
+        if _is_cli_error_line(ln):
+            if first_err_idx is None:
+                first_err_idx = idx
+            tier1.append(ln)
+    # Include non-warning trailing context lines that follow the first stderr error
+    if first_err_idx is not None:
+        for ln in err_lines[first_err_idx + 1 :]:
+            if ln not in tier1 and not _is_cli_warning_line(ln):
+                tier1.append(ln)
+    for ln in out_lines:
+        if _is_cli_error_line(ln) and ln not in tier1:
+            tier1.append(ln)
+
+    if tier1:
+        return _tail_fit_lines(tier1, max_chars)
+
+    # Tier 2: non-warning tail lines (prefer stderr, fall back to stdout)
+    err_non_warn = [ln for ln in err_lines if not _is_cli_warning_line(ln)]
+    if err_non_warn:
+        return _tail_fit_lines(err_non_warn, max_chars)
+    out_non_warn = [ln for ln in out_lines if not _is_cli_warning_line(ln)]
+    if out_non_warn:
+        return _tail_fit_lines(out_non_warn, max_chars)
+
+    # Tier 3: all output was warnings; return the tail of warnings
+    if err_lines:
+        return _tail_fit_lines(err_lines, max_chars)
+    return _tail_fit_lines(out_lines, max_chars)
 
 
 def _is_allowlisted(text: str, allowlist: Sequence[str]) -> bool:
@@ -931,7 +1065,7 @@ def check_bimcraft_cli_output(
     # Preserve order while deduplicating exact repeats.
     unique_findings = list(dict.fromkeys(findings))
     failures = [f"B7 '{label}': {f}" for f in unique_findings]
-    return {
+    result: dict[str, Any] = {
         "id": "B7_BIMCRAFT_CLI_GATE",
         "label": label,
         "passed": len(failures) == 0,
@@ -939,6 +1073,9 @@ def check_bimcraft_cli_output(
         "allowlist": allow,
         "failures": failures,
     }
+    if failures:
+        result["error_summary"] = extract_cli_error_summary(output_text)
+    return result
 
 
 def _collect_elements_xy_bbox_mm(ir_doc: Mapping[str, Any], to_mm: float) -> tuple[float, float, float, float] | None:
