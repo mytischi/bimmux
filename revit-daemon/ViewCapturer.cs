@@ -460,6 +460,103 @@ namespace Bimmux.RevitDaemon
         }
 
         /// <summary>
+        /// Pure-managed predicate deciding whether non-active 2D views may use temporary rolled-back
+        /// white extent anchors inside a <see cref="TransactionGroup"/> so <c>SetOfViews</c> +
+        /// <c>FitToPage</c> exports genuine pre-pad white canvas margin without switching
+        /// <c>UIDocument.ActiveView</c>, modifying read-only documents, or polluting the undo stack.
+        /// </summary>
+        internal static bool CanUseTemporaryExtentPadding(
+            bool isNonSheet2D,
+            bool isReadOnly,
+            bool isModifiable,
+            double extentMarginFraction)
+        {
+            return isNonSheet2D &&
+                   !isReadOnly &&
+                   !isModifiable &&
+                   !double.IsNaN(extentMarginFraction) &&
+                   !double.IsInfinity(extentMarginFraction) &&
+                   extentMarginFraction > 0.0;
+        }
+
+        /// <summary>
+        /// Pure-managed guard deciding whether an annotation/datum bounding box in a cropped 2D view
+        /// should be unioned with the view's model crop box when computing capture extent padding.
+        /// Includes protruding grid bubbles, level heads, callout tags, and notes without letting
+        /// stray distant datums blow up the captured framing.
+        /// </summary>
+        internal static bool ShouldUnionAnnotationExtentWithCrop(
+            double cropMinU,
+            double cropMinV,
+            double cropMaxU,
+            double cropMaxV,
+            double annMinU,
+            double annMinV,
+            double annMaxU,
+            double annMaxV,
+            double maxExpansionFactor = 2.0,
+            double minAllowanceFt = 20.0)
+        {
+            if (!IsReasonableCoordinate(cropMinU) || !IsReasonableCoordinate(cropMinV) ||
+                !IsReasonableCoordinate(cropMaxU) || !IsReasonableCoordinate(cropMaxV) ||
+                !IsReasonableCoordinate(annMinU) || !IsReasonableCoordinate(annMinV) ||
+                !IsReasonableCoordinate(annMaxU) || !IsReasonableCoordinate(annMaxV))
+            {
+                return false;
+            }
+
+            double cLoU = Math.Min(cropMinU, cropMaxU);
+            double cHiU = Math.Max(cropMinU, cropMaxU);
+            double cLoV = Math.Min(cropMinV, cropMaxV);
+            double cHiV = Math.Max(cropMinV, cropMaxV);
+            double aLoU = Math.Min(annMinU, annMaxU);
+            double aHiU = Math.Max(annMinU, annMaxU);
+            double aLoV = Math.Min(annMinV, annMaxV);
+            double aHiV = Math.Max(annMinV, annMaxV);
+
+            double factor = (double.IsNaN(maxExpansionFactor) || double.IsInfinity(maxExpansionFactor) || maxExpansionFactor < 0.0)
+                ? 0.0
+                : maxExpansionFactor;
+            double allowance = (double.IsNaN(minAllowanceFt) || double.IsInfinity(minAllowanceFt) || minAllowanceFt < 0.0)
+                ? 0.0
+                : minAllowanceFt;
+
+            double allowU = Math.Max(allowance, (cHiU - cLoU) * factor);
+            double allowV = Math.Max(allowance, (cHiV - cLoV) * factor);
+
+            return aLoU >= cLoU - allowU &&
+                   aHiU <= cHiU + allowU &&
+                   aLoV >= cLoV - allowV &&
+                   aHiV <= cHiV + allowV;
+        }
+
+        /// <summary>
+        /// Pure-managed helper computing the short detail-line length (in feet) used for invisible
+        /// white corner anchors on uncropped 2D / drafting views.
+        /// </summary>
+        internal static double ComputeAnchorSegmentLengthFeet(double spanU, double shortCurveToleranceFt)
+        {
+            double tol = (double.IsNaN(shortCurveToleranceFt) || double.IsInfinity(shortCurveToleranceFt) || shortCurveToleranceFt <= 0.0)
+                ? 0.0025
+                : shortCurveToleranceFt;
+            double minLen = Math.Max(1e-3, tol * 4.0);
+            double safeSpan = (double.IsNaN(spanU) || double.IsInfinity(spanU) || spanU <= 0.0) ? 0.0 : spanU;
+            double candidate = Math.Max(minLen, Math.Min(safeSpan * 0.005, 0.05));
+            if (safeSpan > minLen * 4.0)
+                candidate = Math.Min(candidate, safeSpan * 0.25);
+            return candidate;
+        }
+
+        /// <summary>
+        /// Encodes an RGB triplet into Revit's <c>LINE_COLOR</c> integer parameter layout
+        /// (<c>R | (G &lt;&lt; 8) | (B &lt;&lt; 16)</c>).
+        /// </summary>
+        internal static int EncodeRevitColorInt(byte r, byte g, byte b)
+        {
+            return r | (g << 8) | (b << 16);
+        }
+
+        /// <summary>
         /// Pure-managed 2D extent expander: expands [minX..maxX, minY..maxY] symmetrically by
         /// <paramref name="marginFraction"/> of each span (default 12%) so Revit's rasterizer
         /// renders genuine white canvas margin around outermost strokes before ExportImage runs.
@@ -664,6 +761,7 @@ namespace Bimmux.RevitDaemon
             double extentMarginFraction = Math.Max(0.0, Math.Min(0.5, GetDouble(paramObj, "extent_margin_fraction", DefaultExtentMarginFraction)));
             int appliedMarginPx = 0;
             bool usedPaddedUiView = false;
+            bool usedTempAnchorPadding = false;
 
             try
             {
@@ -683,7 +781,20 @@ namespace Bimmux.RevitDaemon
                         out produced);
                 }
 
-                if (!usedPaddedUiView)
+                if (!usedPaddedUiView &&
+                    CanUseTemporaryExtentPadding(shouldExpandExtent, doc.IsReadOnly, doc.IsModifiable, extentMarginFraction))
+                {
+                    usedTempAnchorPadding = TryExportNonActive2DWithExtentAnchors(
+                        doc,
+                        targetView,
+                        tempDir,
+                        tempPrefix,
+                        widthPx,
+                        extentMarginFraction,
+                        out produced);
+                }
+
+                if (!usedPaddedUiView && !usedTempAnchorPadding)
                 {
                     var opts = new ImageExportOptions
                     {
@@ -709,8 +820,9 @@ namespace Bimmux.RevitDaemon
                 if (string.IsNullOrEmpty(produced) || !File.Exists(produced))
                     throw new InvalidOperationException($"Revit ExportImage did not produce a PNG for view '{targetView.Name}'.");
 
+                bool usedExtentPadding = usedPaddedUiView || usedTempAnchorPadding;
                 int marginToApply = shouldPad
-                    ? (usedPaddedUiView && !hasExplicitMarginPx ? PaddedExtentSafetyMarginPx : requestedMarginPx)
+                    ? (usedExtentPadding && !hasExplicitMarginPx ? PaddedExtentSafetyMarginPx : requestedMarginPx)
                     : 0;
                 appliedMarginPx = PngBorderPadder.CopyOrPadPngFile(produced, fullOutPath, marginToApply > 0, marginToApply);
             }
@@ -719,6 +831,7 @@ namespace Bimmux.RevitDaemon
                 try { Directory.Delete(tempDir, recursive: true); } catch { }
             }
 
+            bool finalExtentPadded = usedPaddedUiView || usedTempAnchorPadding;
             var fi = new FileInfo(fullOutPath);
             return new Dictionary<string, object>(StringComparer.Ordinal)
             {
@@ -731,7 +844,10 @@ namespace Bimmux.RevitDaemon
                 ["display_style"] = targetView.DisplayStyle.ToString(),
                 ["width_px"] = widthPx,
                 ["margin_px"] = appliedMarginPx,
-                ["export_extent_padded"] = usedPaddedUiView,
+                ["export_extent_padded"] = finalExtentPadded,
+                ["export_extent_strategy"] = usedPaddedUiView
+                    ? "uiview_zoom"
+                    : (usedTempAnchorPadding ? "temporary_margin_anchors" : "none"),
                 ["export_range"] = usedPaddedUiView ? "VisibleRegionOfCurrentView" : "SetOfViews",
                 ["file_size_bytes"] = fi.Exists ? fi.Length : 0L,
                 ["section_box_applied"] = sectionBoxApplied,
@@ -744,47 +860,39 @@ namespace Bimmux.RevitDaemon
             return !double.IsNaN(v) && !double.IsInfinity(v) && Math.Abs(v) < 1e5;
         }
 
-        private static bool TryComputePaddedViewZoomCorners(
+        private static bool TryComputeViewContentExtent2D(
             Document doc,
             View view,
-            double marginFraction,
-            out XYZ corner1,
-            out XYZ corner2)
+            out XYZ origin,
+            out XYZ right,
+            out XYZ up,
+            out XYZ viewDir,
+            out double minU,
+            out double minV,
+            out double maxU,
+            out double maxV,
+            out double planeW,
+            out bool cropActive,
+            out double cropMinU,
+            out double cropMinV,
+            out double cropMaxU,
+            out double cropMaxV)
         {
-            corner1 = null;
-            corner2 = null;
+            origin = XYZ.Zero;
+            right = XYZ.BasisX;
+            up = XYZ.BasisY;
+            viewDir = XYZ.BasisZ;
+            minU = minV = maxU = maxV = planeW = 0.0;
+            cropActive = false;
+            cropMinU = cropMinV = cropMaxU = cropMaxV = 0.0;
+
             if (doc == null || view == null)
                 return false;
 
-            bool cropActive = false;
-            try { cropActive = view.CropBoxActive; } catch { }
-
-            if (cropActive)
-            {
-                try
-                {
-                    var cb = view.CropBox;
-                    if (cb != null && cb.Transform != null && cb.Min != null && cb.Max != null &&
-                        IsReasonableCoordinate(cb.Min.X) && IsReasonableCoordinate(cb.Min.Y) &&
-                        IsReasonableCoordinate(cb.Max.X) && IsReasonableCoordinate(cb.Max.Y))
-                    {
-                        var (expMinX, expMinY, expMaxX, expMaxY) = ExpandViewExtentWithMargin(
-                            cb.Min.X, cb.Min.Y, cb.Max.X, cb.Max.Y, marginFraction);
-                        double midZ = (IsReasonableCoordinate(cb.Min.Z) && IsReasonableCoordinate(cb.Max.Z))
-                            ? 0.5 * (cb.Min.Z + cb.Max.Z)
-                            : 0.0;
-                        corner1 = cb.Transform.OfPoint(new XYZ(expMinX, expMinY, midZ));
-                        corner2 = cb.Transform.OfPoint(new XYZ(expMaxX, expMaxY, midZ));
-                        return true;
-                    }
-                }
-                catch { }
-            }
-
-            XYZ origin = view.Origin ?? XYZ.Zero;
-            XYZ right = view.RightDirection;
-            XYZ up = view.UpDirection;
-            XYZ viewDir = view.ViewDirection;
+            origin = view.Origin ?? XYZ.Zero;
+            right = view.RightDirection;
+            up = view.UpDirection;
+            viewDir = view.ViewDirection;
             if (right == null || up == null || right.GetLength() < 1e-6 || up.GetLength() < 1e-6)
                 return false;
             right = right.Normalize();
@@ -793,27 +901,136 @@ namespace Bimmux.RevitDaemon
                 ? viewDir.Normalize()
                 : right.CrossProduct(up).Normalize();
 
-            double minU = double.PositiveInfinity, maxU = double.NegativeInfinity;
-            double minV = double.PositiveInfinity, maxV = double.NegativeInfinity;
-            double minW = double.PositiveInfinity, maxW = double.NegativeInfinity;
+            try { cropActive = view.CropBoxActive; } catch { cropActive = false; }
+
+            double accMinU = double.PositiveInfinity, accMaxU = double.NegativeInfinity;
+            double accMinV = double.PositiveInfinity, accMaxV = double.NegativeInfinity;
+            double accMinW = double.PositiveInfinity, accMaxW = double.NegativeInfinity;
             int found = 0;
+
+            XYZ vOrigin = origin;
+            XYZ vRight = right;
+            XYZ vUp = up;
+            XYZ vDir = viewDir;
+
+            bool TryProjectBBox(BoundingBoxXYZ bb, out double bMinU, out double bMinV, out double bMaxU, out double bMaxV, out double bMinW, out double bMaxW)
+            {
+                bMinU = bMinV = bMinW = double.PositiveInfinity;
+                bMaxU = bMaxV = bMaxW = double.NegativeInfinity;
+                if (bb == null || bb.Min == null || bb.Max == null ||
+                    !IsReasonableCoordinate(bb.Min.X) || !IsReasonableCoordinate(bb.Min.Y) || !IsReasonableCoordinate(bb.Min.Z) ||
+                    !IsReasonableCoordinate(bb.Max.X) || !IsReasonableCoordinate(bb.Max.Y) || !IsReasonableCoordinate(bb.Max.Z))
+                {
+                    return false;
+                }
+
+                var xf = bb.Transform;
+                bool hasXf = xf != null && !xf.IsIdentity;
+                double[] xs = { bb.Min.X, bb.Max.X };
+                double[] ys = { bb.Min.Y, bb.Max.Y };
+                double[] zs = { bb.Min.Z, bb.Max.Z };
+                int pts = 0;
+                for (int ix = 0; ix < 2; ix++)
+                for (int iy = 0; iy < 2; iy++)
+                for (int iz = 0; iz < 2; iz++)
+                {
+                    XYZ pt = new XYZ(xs[ix], ys[iy], zs[iz]);
+                    if (hasXf) pt = xf.OfPoint(pt);
+                    if (!IsReasonableCoordinate(pt.X) || !IsReasonableCoordinate(pt.Y) || !IsReasonableCoordinate(pt.Z))
+                        continue;
+                    XYZ rel = pt - vOrigin;
+                    double u = rel.DotProduct(vRight);
+                    double v = rel.DotProduct(vUp);
+                    double w = rel.DotProduct(vDir);
+                    if (!IsReasonableCoordinate(u) || !IsReasonableCoordinate(v) || !IsReasonableCoordinate(w))
+                        continue;
+                    if (u < bMinU) bMinU = u;
+                    if (u > bMaxU) bMaxU = u;
+                    if (v < bMinV) bMinV = v;
+                    if (v > bMaxV) bMaxV = v;
+                    if (w < bMinW) bMinW = w;
+                    if (w > bMaxW) bMaxW = w;
+                    pts++;
+                }
+                return pts > 0 && !double.IsInfinity(bMinU) && !double.IsInfinity(bMinV);
+            }
+
+            if (cropActive)
+            {
+                bool hasCropBounds = false;
+                try
+                {
+                    var cb = view.CropBox;
+                    if (TryProjectBBox(cb, out cropMinU, out cropMinV, out cropMaxU, out cropMaxV, out _, out _))
+                    {
+                        accMinU = cropMinU;
+                        accMaxU = cropMaxU;
+                        accMinV = cropMinV;
+                        accMaxV = cropMaxV;
+                        hasCropBounds = true;
+                        found++;
+                    }
+                }
+                catch { }
+
+                if (hasCropBounds)
+                {
+                    // Also union visible view-specific annotations and datums (Grid bubbles, Level heads,
+                    // tags, dimensions, callouts) that legitimately extend beyond the model crop box.
+                    foreach (Element el in new FilteredElementCollector(doc, view.Id).WhereElementIsNotElementType())
+                    {
+                        if (el == null || el.Id == view.Id || el is View || el is Viewport)
+                            continue;
+                        if (el.Category != null)
+                        {
+                            long catId = el.Category.Id.Value;
+                            if (catId == (long)BuiltInCategory.OST_SectionBox ||
+                                catId == (long)BuiltInCategory.OST_Cameras)
+                                continue;
+                        }
+
+                        bool isAnnotationOrDatum = el.ViewSpecific || el is Grid || el is Level;
+                        if (!isAnnotationOrDatum)
+                            continue;
+
+                        BoundingBoxXYZ bb = null;
+                        try { bb = el.get_BoundingBox(view); } catch { }
+                        if (TryProjectBBox(bb, out double eMinU, out double eMinV, out double eMaxU, out double eMaxV, out _, out _) &&
+                            ShouldUnionAnnotationExtentWithCrop(cropMinU, cropMinV, cropMaxU, cropMaxV, eMinU, eMinV, eMaxU, eMaxV))
+                        {
+                            if (eMinU < accMinU) accMinU = eMinU;
+                            if (eMaxU > accMaxU) accMaxU = eMaxU;
+                            if (eMinV < accMinV) accMinV = eMinV;
+                            if (eMaxV > accMaxV) accMaxV = eMaxV;
+                            found++;
+                        }
+                    }
+
+                    minU = accMinU;
+                    minV = accMinV;
+                    maxU = accMaxU;
+                    maxV = accMaxV;
+                    planeW = 0.0;
+                    return true;
+                }
+            }
 
             void AccumulatePoint(XYZ pt)
             {
                 if (pt == null || !IsReasonableCoordinate(pt.X) || !IsReasonableCoordinate(pt.Y) || !IsReasonableCoordinate(pt.Z))
                     return;
-                XYZ rel = pt - origin;
-                double u = rel.DotProduct(right);
-                double v = rel.DotProduct(up);
-                double w = rel.DotProduct(viewDir);
+                XYZ rel = pt - vOrigin;
+                double u = rel.DotProduct(vRight);
+                double v = rel.DotProduct(vUp);
+                double w = rel.DotProduct(vDir);
                 if (!IsReasonableCoordinate(u) || !IsReasonableCoordinate(v) || !IsReasonableCoordinate(w))
                     return;
-                if (u < minU) minU = u;
-                if (u > maxU) maxU = u;
-                if (v < minV) minV = v;
-                if (v > maxV) maxV = v;
-                if (w < minW) minW = w;
-                if (w > maxW) maxW = w;
+                if (u < accMinU) accMinU = u;
+                if (u > accMaxU) accMaxU = u;
+                if (v < accMinV) accMinV = v;
+                if (v > accMaxV) accMaxV = v;
+                if (w < accMinW) accMinW = w;
+                if (w > accMaxW) accMaxW = w;
                 found++;
             }
 
@@ -824,19 +1041,15 @@ namespace Bimmux.RevitDaemon
 
                 BoundingBoxXYZ bb = null;
                 try { bb = el.get_BoundingBox(view); } catch { }
-                if (bb != null && bb.Min != null && bb.Max != null &&
-                    IsReasonableCoordinate(bb.Min.X) && IsReasonableCoordinate(bb.Min.Y) && IsReasonableCoordinate(bb.Min.Z) &&
-                    IsReasonableCoordinate(bb.Max.X) && IsReasonableCoordinate(bb.Max.Y) && IsReasonableCoordinate(bb.Max.Z))
+                if (TryProjectBBox(bb, out double eMinU, out double eMinV, out double eMaxU, out double eMaxV, out double eMinW, out double eMaxW))
                 {
-                    double[] xs = { bb.Min.X, bb.Max.X };
-                    double[] ys = { bb.Min.Y, bb.Max.Y };
-                    double[] zs = { bb.Min.Z, bb.Max.Z };
-                    for (int ix = 0; ix < 2; ix++)
-                    for (int iy = 0; iy < 2; iy++)
-                    for (int iz = 0; iz < 2; iz++)
-                    {
-                        AccumulatePoint(new XYZ(xs[ix], ys[iy], zs[iz]));
-                    }
+                    if (eMinU < accMinU) accMinU = eMinU;
+                    if (eMaxU > accMaxU) accMaxU = eMaxU;
+                    if (eMinV < accMinV) accMinV = eMinV;
+                    if (eMaxV > accMaxV) accMaxV = eMaxV;
+                    if (eMinW < accMinW) accMinW = eMinW;
+                    if (eMaxW > accMaxW) accMaxW = eMaxW;
+                    found++;
                     continue;
                 }
 
@@ -851,14 +1064,282 @@ namespace Bimmux.RevitDaemon
                 }
             }
 
-            if (found == 0 || double.IsInfinity(minU) || double.IsInfinity(minV))
+            if (found == 0 || double.IsInfinity(accMinU) || double.IsInfinity(accMinV))
                 return false;
 
-            var (eMinU, eMinV, eMaxU, eMaxV) = ExpandViewExtentWithMargin(minU, minV, maxU, maxV, marginFraction);
-            double midW = double.IsInfinity(minW) ? 0.0 : 0.5 * (minW + maxW);
-            corner1 = origin + right * eMinU + up * eMinV + viewDir * midW;
-            corner2 = origin + right * eMaxU + up * eMaxV + viewDir * midW;
+            minU = accMinU;
+            minV = accMinV;
+            maxU = accMaxU;
+            maxV = accMaxV;
+            planeW = double.IsInfinity(accMinW) ? 0.0 : 0.5 * (accMinW + accMaxW);
             return true;
+        }
+
+        private static bool TryComputePaddedViewZoomCorners(
+            Document doc,
+            View view,
+            double marginFraction,
+            out XYZ corner1,
+            out XYZ corner2)
+        {
+            corner1 = null;
+            corner2 = null;
+            if (!TryComputeViewContentExtent2D(
+                doc, view,
+                out XYZ origin, out XYZ right, out XYZ up, out XYZ viewDir,
+                out double minU, out double minV, out double maxU, out double maxV,
+                out double planeW, out _, out _, out _, out _, out _))
+            {
+                return false;
+            }
+
+            var (eMinU, eMinV, eMaxU, eMaxV) = ExpandViewExtentWithMargin(minU, minV, maxU, maxV, marginFraction);
+            corner1 = origin + right * eMinU + up * eMinV + viewDir * planeW;
+            corner2 = origin + right * eMaxU + up * eMaxV + viewDir * planeW;
+            return true;
+        }
+
+        private static bool TryPlaceWhiteDetailLineAnchors(
+            Document doc,
+            View targetView,
+            XYZ pMin,
+            XYZ pMax,
+            XYZ right,
+            double spanU)
+        {
+            try
+            {
+                var linesCatId = new ElementId(BuiltInCategory.OST_Lines);
+                if (targetView.GetCategoryHidden(linesCatId))
+                {
+                    if (!targetView.CanCategoryBeHidden(linesCatId))
+                        return false;
+                    targetView.SetCategoryHidden(linesCatId, false);
+                }
+
+                double segLenFt = ComputeAnchorSegmentLengthFeet(spanU, doc.Application.ShortCurveTolerance);
+                var lineMin = Line.CreateBound(pMin, pMin + right * segLenFt);
+                var lineMax = Line.CreateBound(pMax - right * segLenFt, pMax);
+
+                var dcMin = doc.Create.NewDetailCurve(targetView, lineMin);
+                var dcMax = doc.Create.NewDetailCurve(targetView, lineMax);
+                if (dcMin == null || dcMax == null)
+                    return false;
+
+                var whiteOgs = new OverrideGraphicSettings();
+                whiteOgs.SetProjectionLineColor(new Color(255, 255, 255));
+                whiteOgs.SetProjectionLineWeight(1);
+                var solidPatId = LinePatternElement.GetSolidPatternId();
+                if (solidPatId != null && solidPatId != ElementId.InvalidElementId)
+                    whiteOgs.SetProjectionLinePatternId(solidPatId);
+
+                targetView.SetElementOverrides(dcMin.Id, whiteOgs);
+                targetView.SetElementOverrides(dcMax.Id, whiteOgs);
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static bool TryPlaceWhiteTextAnchors(
+            Document doc,
+            View targetView,
+            XYZ pMin,
+            XYZ pMax)
+        {
+            try
+            {
+                var textCatId = new ElementId(BuiltInCategory.OST_TextNotes);
+                if (targetView.GetCategoryHidden(textCatId))
+                {
+                    if (!targetView.CanCategoryBeHidden(textCatId))
+                        return false;
+                    targetView.SetCategoryHidden(textCatId, false);
+                }
+
+                var seedType = new FilteredElementCollector(doc)
+                    .OfClass(typeof(TextNoteType))
+                    .Cast<TextNoteType>()
+                    .FirstOrDefault(t => t != null && t.IsValidObject);
+                if (seedType == null)
+                    return false;
+
+                string tmpTypeName = "__bimmux_cap_pad_" + Guid.NewGuid().ToString("N").Substring(0, 8);
+                if (!(seedType.Duplicate(tmpTypeName) is TextNoteType whiteType))
+                    return false;
+
+                var colParam = whiteType.get_Parameter(BuiltInParameter.LINE_COLOR);
+                if (colParam != null && !colParam.IsReadOnly)
+                    colParam.Set(EncodeRevitColorInt(255, 255, 255));
+
+                var bgParam = whiteType.get_Parameter(BuiltInParameter.TEXT_BACKGROUND);
+                if (bgParam != null && !bgParam.IsReadOnly)
+                    bgParam.Set(1); // Transparent
+
+                var boxParam = whiteType.get_Parameter(BuiltInParameter.TEXT_BOX_VISIBILITY);
+                if (boxParam != null && !boxParam.IsReadOnly)
+                    boxParam.Set(0); // No border
+
+                var sizeParam = whiteType.get_Parameter(BuiltInParameter.TEXT_SIZE);
+                if (sizeParam != null && !sizeParam.IsReadOnly)
+                    sizeParam.Set(0.5 * ViewCoordProjector.FeetPerMm);
+
+                var opts = new TextNoteOptions(whiteType.Id)
+                {
+                    HorizontalAlignment = HorizontalTextAlignment.Center,
+                    VerticalAlignment = VerticalTextAlignment.Middle
+                };
+
+                var n1 = TextNote.Create(doc, targetView.Id, pMin, ".", opts);
+                var n2 = TextNote.Create(doc, targetView.Id, pMax, ".", opts);
+                return n1 != null && n2 != null;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static bool TryExportNonActive2DWithExtentAnchors(
+            Document doc,
+            View targetView,
+            string tempDir,
+            string tempPrefix,
+            int widthPx,
+            double marginFraction,
+            out string producedPng)
+        {
+            producedPng = null;
+            if (doc == null || targetView == null)
+                return false;
+            if (!CanUseTemporaryExtentPadding(isNonSheet2D: true, doc.IsReadOnly, doc.IsModifiable, marginFraction))
+                return false;
+
+            if (!TryComputeViewContentExtent2D(
+                doc, targetView,
+                out XYZ origin, out XYZ right, out XYZ up, out XYZ viewDir,
+                out double minU, out double minV, out double maxU, out double maxV,
+                out double planeW, out bool cropActive,
+                out double cropMinU, out double cropMinV, out double cropMaxU, out double cropMaxV))
+            {
+                return false;
+            }
+
+            var (eMinU, eMinV, eMaxU, eMaxV) = ExpandViewExtentWithMargin(minU, minV, maxU, maxV, marginFraction);
+            XYZ pMin = origin + right * eMinU + up * eMinV + viewDir * planeW;
+            XYZ pMax = origin + right * eMaxU + up * eMaxV + viewDir * planeW;
+
+            using (var txGroup = new TransactionGroup(doc, "bimmux: temporary capture extent padding"))
+            {
+                try
+                {
+                    txGroup.Start();
+                    bool anchorsPlaced = false;
+
+                    using (var tx = new Transaction(doc, "bimmux: place temporary capture margin anchors"))
+                    {
+                        tx.Start();
+
+                        if (cropActive)
+                        {
+                            // DetailCurves are clipped by model CropBox, whereas TextNotes are only clipped
+                            // by Annotation Crop. Ensure Annotation Crop does not clip our white corner anchors.
+                            var annCropParam = targetView.get_Parameter(BuiltInParameter.VIEWER_ANNOTATION_CROP_ACTIVE);
+                            if (annCropParam != null && annCropParam.AsInteger() != 0)
+                            {
+                                if (!annCropParam.IsReadOnly)
+                                {
+                                    annCropParam.Set(0);
+                                }
+                                else
+                                {
+                                    try
+                                    {
+                                        var csm = targetView.GetCropRegionShapeManager();
+                                        if (csm != null && csm.CanHaveAnnotationCrop)
+                                        {
+                                            double scale = Math.Max(1.0, (double)targetView.Scale);
+                                            double bufPaperFt = 10.0 * ViewCoordProjector.FeetPerMm;
+                                            double needLeft = Math.Max(0.0, cropMinU - eMinU) / scale + bufPaperFt;
+                                            double needRight = Math.Max(0.0, eMaxU - cropMaxU) / scale + bufPaperFt;
+                                            double needBottom = Math.Max(0.0, cropMinV - eMinV) / scale + bufPaperFt;
+                                            double needTop = Math.Max(0.0, eMaxV - cropMaxV) / scale + bufPaperFt;
+                                            if (csm.LeftAnnotationCropOffset < needLeft) csm.LeftAnnotationCropOffset = needLeft;
+                                            if (csm.RightAnnotationCropOffset < needRight) csm.RightAnnotationCropOffset = needRight;
+                                            if (csm.BottomAnnotationCropOffset < needBottom) csm.BottomAnnotationCropOffset = needBottom;
+                                            if (csm.TopAnnotationCropOffset < needTop) csm.TopAnnotationCropOffset = needTop;
+                                        }
+                                    }
+                                    catch { }
+                                }
+                            }
+
+                            anchorsPlaced = TryPlaceWhiteTextAnchors(doc, targetView, pMin, pMax);
+                        }
+                        else
+                        {
+                            // Uncropped 2D views (e.g. DraftingView): prefer symmetric white DetailCurve corner
+                            // anchors (no type duplication), falling back to white TextNote anchors if needed.
+                            anchorsPlaced = TryPlaceWhiteDetailLineAnchors(doc, targetView, pMin, pMax, right, eMaxU - eMinU);
+                            if (!anchorsPlaced)
+                                anchorsPlaced = TryPlaceWhiteTextAnchors(doc, targetView, pMin, pMax);
+                        }
+
+                        if (!anchorsPlaced)
+                        {
+                            tx.RollBack();
+                            return false;
+                        }
+
+                        doc.Regenerate();
+                        tx.Commit();
+                    }
+
+                    // Transaction is now closed while TransactionGroup stays open, so ExportImage succeeds
+                    // and finally rolls back the entire TransactionGroup cleanly (zero undo pollution).
+                    var opts = new ImageExportOptions
+                    {
+                        FilePath = tempPrefix,
+                        ExportRange = ExportRange.SetOfViews,
+                        ZoomType = ZoomFitType.FitToPage,
+                        FitDirection = FitDirectionType.Horizontal,
+                        PixelSize = widthPx,
+                        ImageResolution = ImageResolution.DPI_150,
+                        HLRandWFViewsFileType = ImageFileType.PNG,
+                        ShadowViewsFileType = ImageFileType.PNG,
+                        ShouldCreateWebSite = false
+                    };
+                    opts.SetViewsAndSheets(new List<ElementId> { targetView.Id });
+
+                    doc.ExportImage(opts);
+
+                    producedPng = Directory.GetFiles(tempDir, "*.png")
+                        .OrderByDescending(f => new FileInfo(f).Length)
+                        .FirstOrDefault();
+
+                    return !string.IsNullOrEmpty(producedPng) && File.Exists(producedPng);
+                }
+                catch
+                {
+                    producedPng = null;
+                    try
+                    {
+                        foreach (var leftover in Directory.GetFiles(tempDir, "*.png"))
+                            File.Delete(leftover);
+                    }
+                    catch { }
+                    return false;
+                }
+                finally
+                {
+                    if (txGroup.HasStarted() && !txGroup.HasEnded())
+                    {
+                        try { txGroup.RollBack(); } catch { }
+                    }
+                }
+            }
         }
 
         private static bool TryExportViaPaddedUiView(

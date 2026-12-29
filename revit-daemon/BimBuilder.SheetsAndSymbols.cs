@@ -28,6 +28,154 @@ namespace Bimmux.RevitDaemon
             }
         }
 
+        /// <summary>
+        /// Computes the projected sheet-space center (in Revit paper feet, <c>Z = 0</c>) of
+        /// <paramref name="placedView"/>'s active model <c>CropBox</c> on its sheet using Revit's
+        /// exact <c>View.GetModelToProjectionTransforms()</c> and
+        /// <c>Viewport.GetProjectionToSheetTransform()</c> (available in Revit 2023+ / 2024–2026).
+        /// Returns <c>false</c> for drafting views, uncropped views, or views without viewport transforms,
+        /// in which case callers fall back cleanly to <c>Viewport.GetBoxCenter()</c>.
+        /// </summary>
+        internal static bool TryGetProjectedCropCenterSheetFeet(
+            Viewport vp,
+            View placedView,
+            out XYZ sheetCenterFt)
+        {
+            sheetCenterFt = null;
+            if (vp == null || !vp.IsValidObject || placedView == null || !placedView.IsValidObject)
+                return false;
+
+            if (!ViewCoordProjector.IsCropRegisteredViewportViewType(placedView.ViewType.ToString()))
+                return false;
+
+            bool cropActive = false;
+            try { cropActive = placedView.CropBoxActive; } catch { }
+            if (!cropActive)
+                return false;
+
+            try
+            {
+                if (!vp.HasViewportTransforms() || !placedView.HasViewTransforms())
+                    return false;
+
+                Transform projToSheet = vp.GetProjectionToSheetTransform();
+                if (projToSheet == null)
+                    return false;
+
+                IList<TransformWithBoundary> m2pList = placedView.GetModelToProjectionTransforms();
+                if (m2pList == null || m2pList.Count == 0)
+                    return false;
+
+                // Collect projected sheet-space vertices from crop boundary CurveLoop(s) when present
+                // (handles rotated plan crops, non-rectangular crops, and split crop regions accurately).
+                var boundarySheetPts = new List<(double X, double Y)>();
+                foreach (var twb in m2pList)
+                {
+                    if (twb == null) continue;
+                    Transform modelToProj = twb.GetModelToProjectionTransform();
+                    CurveLoop boundary = twb.GetBoundary();
+                    if (modelToProj == null || boundary == null)
+                        continue;
+
+                    foreach (Curve c in boundary)
+                    {
+                        if (c == null || !c.IsBound) continue;
+                        IList<XYZ> pts = null;
+                        try { pts = c.Tessellate(); } catch { }
+                        if (pts != null && pts.Count > 0)
+                        {
+                            for (int i = 0; i < pts.Count; i++)
+                            {
+                                XYZ sp = projToSheet.OfPoint(modelToProj.OfPoint(pts[i]));
+                                boundarySheetPts.Add((sp.X, sp.Y));
+                            }
+                        }
+                        else
+                        {
+                            XYZ sp0 = projToSheet.OfPoint(modelToProj.OfPoint(c.GetEndPoint(0)));
+                            XYZ sp1 = projToSheet.OfPoint(modelToProj.OfPoint(c.GetEndPoint(1)));
+                            boundarySheetPts.Add((sp0.X, sp0.Y));
+                            boundarySheetPts.Add((sp1.X, sp1.Y));
+                        }
+                    }
+                }
+
+                if (ViewCoordProjector.TryCompute2DBoundsCenter(boundarySheetPts, out double bx, out double by))
+                {
+                    sheetCenterFt = new XYZ(bx, by, 0.0);
+                    return true;
+                }
+
+                // Fallback for single unsplit crop when GetBoundary() is null: transform CropBox midpoint directly
+                if (m2pList.Count == 1)
+                {
+                    Transform modelToProj = m2pList[0]?.GetModelToProjectionTransform();
+                    BoundingBoxXYZ cb = placedView.CropBox;
+                    if (modelToProj != null && cb != null && cb.Min != null && cb.Max != null)
+                    {
+                        XYZ localCenter = new XYZ(
+                            0.5 * (cb.Min.X + cb.Max.X),
+                            0.5 * (cb.Min.Y + cb.Max.Y),
+                            0.5 * (cb.Min.Z + cb.Max.Z));
+                        XYZ modelCenter = cb.Transform != null ? cb.Transform.OfPoint(localCenter) : localCenter;
+                        XYZ sp = projToSheet.OfPoint(modelToProj.OfPoint(modelCenter));
+                        if (!double.IsNaN(sp.X) && !double.IsInfinity(sp.X) &&
+                            !double.IsNaN(sp.Y) && !double.IsInfinity(sp.Y))
+                        {
+                            sheetCenterFt = new XYZ(sp.X, sp.Y, 0.0);
+                            return true;
+                        }
+                    }
+                }
+
+                return false;
+            }
+            catch
+            {
+                sheetCenterFt = null;
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// Returns the canonical sheet registration center (in Revit paper feet) for <paramref name="vp"/>:
+        /// the projected model <c>CropBox</c> center for cropped 2D model views (plans, sections,
+        /// elevations, details) so grid bubbles and level heads never skew sheet registration, falling
+        /// back to <c>vp.GetBoxCenter()</c> for drafting or uncropped views.
+        /// </summary>
+        internal static XYZ GetViewportRegistrationCenterSheetFeet(Viewport vp, View placedView)
+        {
+            if (TryGetProjectedCropCenterSheetFeet(vp, placedView, out XYZ cropCenterFt))
+                return cropCenterFt;
+            return vp.GetBoxCenter();
+        }
+
+        private static void AlignViewportToTargetSheetCenter(
+            Document doc,
+            Viewport vp,
+            View placedView,
+            XYZ targetCenterFt,
+            bool fallbackSetBoxCenter)
+        {
+            if (TryGetProjectedCropCenterSheetFeet(vp, placedView, out XYZ currentCropCenterFt))
+            {
+                XYZ currentBoxCenterFt = vp.GetBoxCenter();
+                var (adjX, adjY) = ViewCoordProjector.ComputeAdjustedViewportBoxCenter(
+                    (currentBoxCenterFt.X, currentBoxCenterFt.Y),
+                    (currentCropCenterFt.X, currentCropCenterFt.Y),
+                    (targetCenterFt.X, targetCenterFt.Y));
+                if (Math.Abs(adjX - currentBoxCenterFt.X) > 1e-6 || Math.Abs(adjY - currentBoxCenterFt.Y) > 1e-6)
+                {
+                    vp.SetBoxCenter(new XYZ(adjX, adjY, 0.0));
+                    doc.Regenerate();
+                }
+            }
+            else if (fallbackSetBoxCenter)
+            {
+                vp.SetBoxCenter(targetCenterFt);
+            }
+        }
+
         // ------------------------------------------------------------------
         // Phase 2b Item: viewport
         // ------------------------------------------------------------------
@@ -147,7 +295,7 @@ namespace Bimmux.RevitDaemon
                     vp.Rotation = revitRot;
                     doc.Regenerate();
                 }
-                vp.SetBoxCenter(centerXyz);
+                AlignViewportToTargetSheetCenter(doc, vp, targetView, centerXyz, fallbackSetBoxCenter: true);
                 action = "updated_in_place";
             }
             else
@@ -181,12 +329,14 @@ namespace Bimmux.RevitDaemon
                         field: "view_key");
                 }
 
+                bool rotated = false;
                 if (vp.Rotation != revitRot)
                 {
                     vp.Rotation = revitRot;
-                    doc.Regenerate();
-                    vp.SetBoxCenter(centerXyz);
+                    rotated = true;
                 }
+                doc.Regenerate();
+                AlignViewportToTargetSheetCenter(doc, vp, targetView, centerXyz, fallbackSetBoxCenter: rotated);
 
                 action = hadExisting ? "recreated" : "created";
             }

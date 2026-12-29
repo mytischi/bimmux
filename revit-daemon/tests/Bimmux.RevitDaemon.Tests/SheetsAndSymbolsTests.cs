@@ -892,5 +892,122 @@ namespace Bimmux.RevitDaemon.Tests
                 expectedSkip,
                 ViewCoordProjector.ShouldSkipFamilyInstanceIn3DPull(viewSpecific, categoryId, isAnnotationCategory));
         }
+
+        // ------------------------------------------------------------------
+        // 14. Sheet viewport projected crop-center registration (#63)
+        // ------------------------------------------------------------------
+
+        [Theory]
+        [InlineData("FloorPlan", true)]
+        [InlineData("CeilingPlan", true)]
+        [InlineData("Section", true)]
+        [InlineData("Elevation", true)]
+        [InlineData("Detail", true)]
+        [InlineData("DraftingView", false)]
+        [InlineData("DrawingSheet", false)]
+        [InlineData("ThreeD", false)]
+        [InlineData("Legend", false)]
+        [InlineData("Schedule", false)]
+        [InlineData("", false)]
+        [InlineData(null, false)]
+        public void IsCropRegisteredViewportViewType_MatchesCroppedModel2DViewsOnly(string viewTypeName, bool expected)
+        {
+            Assert.Equal(expected, ViewCoordProjector.IsCropRegisteredViewportViewType(viewTypeName));
+        }
+
+        [Theory]
+        // Section A-A: Level head protrudes +6 mm right (+3.0 mm half-shift), Grid bubbles +17 mm top (+8.5 mm half-shift)
+        [InlineData(250.0, 420.0, 3.0, 8.5)]
+        // South Elevation: Level head protrudes +7 mm right (+3.5 mm half-shift), Grid bubbles +18 mm top (+9.0 mm half-shift)
+        [InlineData(780.0, 420.0, 3.5, 9.0)]
+        // Floor Plan: mild asymmetry (+0.5 mm, +2.5 mm)
+        [InlineData(300.0, 620.0, 0.5, 2.5)]
+        // Rotated 90 deg CCW section viewport: protrusion rotates (-9.0 mm X, +3.5 mm Y)
+        [InlineData(600.0, 300.0, -9.0, 3.5)]
+        // Symmetric view (0 protrusion): zero shift needed
+        [InlineData(210.0, 148.5, 0.0, 0.0)]
+        public void ComputeAdjustedViewportBoxCenter_EliminatesRegistrationOffsetAndIsRoundTripIdempotent(
+            double targetCenterXMm,
+            double targetCenterYMm,
+            double boxMinusCropOffsetXMm,
+            double boxMinusCropOffsetYMm)
+        {
+            const double p0XFt = 0.125;
+            const double p0YFt = -0.25;
+            double fpm = ViewCoordProjector.FeetPerMm;
+
+            var targetFt = ViewCoordProjector.SheetMmToWorldFeet(targetCenterXMm, targetCenterYMm, p0XFt, p0YFt);
+            double offsetXFt = boxMinusCropOffsetXMm * fpm;
+            double offsetYFt = boxMinusCropOffsetYMm * fpm;
+
+            // Step 1: Initial Viewport.Create(doc, sheetId, viewId, targetFt) places GetBoxCenter() at targetFt.
+            // Because annotations/grid bubbles/level heads shift BoxCenter by +offset from the model CropBox center,
+            // the projected crop center initially lands at (targetFt - offset) — reproducing Issue #63's ~9 mm drift!
+            var initialBoxCenterFt = (targetFt.X, targetFt.Y);
+            var initialCropCenterFt = (initialBoxCenterFt.X - offsetXFt, initialBoxCenterFt.Y - offsetYFt);
+
+            // Step 2: Apply computes adjusted SetBoxCenter target
+            var adjustedBoxCenterFt = ViewCoordProjector.ComputeAdjustedViewportBoxCenter(
+                initialBoxCenterFt,
+                initialCropCenterFt,
+                (targetFt.X, targetFt.Y));
+
+            Assert.Equal(targetFt.X + offsetXFt, adjustedBoxCenterFt.X, 9);
+            Assert.Equal(targetFt.Y + offsetYFt, adjustedBoxCenterFt.Y, 9);
+
+            // Step 3: After vp.SetBoxCenter(adjustedBoxCenterFt), projected crop center sits at (adjustedBoxCenterFt - offset)
+            var alignedCropCenterFt = (X: adjustedBoxCenterFt.X - offsetXFt, Y: adjustedBoxCenterFt.Y - offsetYFt);
+            var pulledMm = ViewCoordProjector.WorldFeetToSheetMm(alignedCropCenterFt.X, alignedCropCenterFt.Y, p0XFt, p0YFt);
+            Assert.Equal(targetCenterXMm, pulledMm.UMm, 6);
+            Assert.Equal(targetCenterYMm, pulledMm.VMm, 6);
+
+            // Step 4: Round-trip idempotency (Apply -> Pull -> Apply): second apply computes 0 delta!
+            var secondTargetFt = ViewCoordProjector.SheetMmToWorldFeet(pulledMm.UMm, pulledMm.VMm, p0XFt, p0YFt);
+            var secondBoxCenterFt = ViewCoordProjector.ComputeAdjustedViewportBoxCenter(
+                adjustedBoxCenterFt,
+                alignedCropCenterFt,
+                (secondTargetFt.X, secondTargetFt.Y));
+            Assert.Equal(adjustedBoxCenterFt.X, secondBoxCenterFt.X, 9);
+            Assert.Equal(adjustedBoxCenterFt.Y, secondBoxCenterFt.Y, 9);
+        }
+
+        [Fact]
+        public void TryCompute2DBoundsCenter_HandlesRotatedAndSplitCropBoundariesAndRejectsInvalidInput()
+        {
+            // Standard rectangle [10..30, 5..15] -> center (20, 10)
+            var rectPts = new (double X, double Y)[]
+            {
+                (10.0, 5.0), (30.0, 5.0), (30.0, 15.0), (10.0, 15.0)
+            };
+            Assert.True(ViewCoordProjector.TryCompute2DBoundsCenter(rectPts, out double rx, out double ry));
+            Assert.Equal(20.0, rx, 9);
+            Assert.Equal(10.0, ry, 9);
+
+            // 30-degree rotated rectangle centered at (20, 10) -> AABB center is still exact (20, 10)
+            double rad = 30.0 * (Math.PI / 180.0);
+            var rotPts = rectPts.Select(p =>
+            {
+                var (dx, dy) = ViewCoordProjector.Rotate2D(p.X - 20.0, p.Y - 10.0, rad);
+                return (20.0 + dx, 10.0 + dy);
+            }).ToList();
+            Assert.True(ViewCoordProjector.TryCompute2DBoundsCenter(rotPts, out double rtx, out double rty));
+            Assert.Equal(20.0, rtx, 9);
+            Assert.Equal(10.0, rty, 9);
+
+            // Split crop (two disjoint regions [0..10, 0..10] and [20..30, 0..10]) -> combined center (15, 5)
+            var splitPts = new (double X, double Y)[]
+            {
+                (0.0, 0.0), (10.0, 10.0),
+                (20.0, 0.0), (30.0, 10.0),
+                (double.NaN, 5.0) // non-finite entries skipped safely
+            };
+            Assert.True(ViewCoordProjector.TryCompute2DBoundsCenter(splitPts, out double sx, out double sy));
+            Assert.Equal(15.0, sx, 9);
+            Assert.Equal(5.0, sy, 9);
+
+            // Empty or all-invalid input returns false
+            Assert.False(ViewCoordProjector.TryCompute2DBoundsCenter(Array.Empty<(double, double)>(), out _, out _));
+            Assert.False(ViewCoordProjector.TryCompute2DBoundsCenter(new[] { (double.NaN, 0.0), (double.PositiveInfinity, 1.0) }, out _, out _));
+        }
     }
 }

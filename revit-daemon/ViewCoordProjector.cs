@@ -1399,5 +1399,91 @@ namespace Bimmux.RevitDaemon
                 (viewOriginWorldFt.Y - lineStartWorldFt.Y) * lookDirUnit.Y;
             return (originShiftFt + farOffsetFt) / toFeetFactor;
         }
+
+        // ------------------------------------------------------------------
+        // Viewport projected crop-center registration helpers (#63)
+        // ------------------------------------------------------------------
+
+        /// <summary>
+        /// Returns <c>true</c> for orthographic cropped model 2D view types whose sheet viewport
+        /// registration should align to the projected model <c>CropBox</c> center rather than
+        /// <c>Viewport.GetBoxCenter()</c> (which is shifted asymmetrically by grid bubbles, level
+        /// heads, and protruding annotations outside the crop box).
+        /// Drafting views, sheets, schedules, legends, and 3D views return <c>false</c>.
+        /// </summary>
+        public static bool IsCropRegisteredViewportViewType(string viewTypeName)
+        {
+            if (string.IsNullOrWhiteSpace(viewTypeName))
+                return false;
+            switch (viewTypeName.Trim().ToLowerInvariant())
+            {
+                case "floorplan":
+                case "ceilingplan":
+                case "section":
+                case "elevation":
+                case "detail":
+                    return true;
+                default:
+                    return false;
+            }
+        }
+
+        /// <summary>
+        /// Computes the adjusted Revit <c>Viewport.SetBoxCenter</c> coordinate (in sheet feet)
+        /// so that the viewport's projected model crop center lands exactly at
+        /// <paramref name="targetCropCenterFt"/>:
+        /// <c>adjustedBoxCenter = currentBoxCenter + (targetCropCenter - currentProjectedCropCenter)</c>.
+        /// Compensates for asymmetric annotation/datum protrusions (e.g. grid bubbles at top and
+        /// level heads on the right of section/elevation viewports) while preserving exact round-trip
+        /// idempotency (<c>delta == 0</c> once aligned).
+        /// </summary>
+        public static (double X, double Y) ComputeAdjustedViewportBoxCenter(
+            (double X, double Y) currentBoxCenterFt,
+            (double X, double Y) currentProjectedCropCenterFt,
+            (double X, double Y) targetCropCenterFt)
+        {
+            double dx = targetCropCenterFt.X - currentProjectedCropCenterFt.X;
+            double dy = targetCropCenterFt.Y - currentProjectedCropCenterFt.Y;
+            return (currentBoxCenterFt.X + dx, currentBoxCenterFt.Y + dy);
+        }
+
+        /// <summary>
+        /// Computes the 2D AABB midpoint <c>(0.5*(minX+maxX), 0.5*(minY+maxY))</c> of finite 2D points.
+        /// Returns <c>false</c> when no finite points exist.
+        /// </summary>
+        public static bool TryCompute2DBoundsCenter(
+            IReadOnlyList<(double X, double Y)> points,
+            out double centerX,
+            out double centerY)
+        {
+            centerX = 0.0;
+            centerY = 0.0;
+            if (points == null || points.Count == 0)
+                return false;
+
+            double minX = double.PositiveInfinity, maxX = double.NegativeInfinity;
+            double minY = double.PositiveInfinity, maxY = double.NegativeInfinity;
+            int valid = 0;
+
+            for (int i = 0; i < points.Count; i++)
+            {
+                double x = points[i].X;
+                double y = points[i].Y;
+                if (double.IsNaN(x) || double.IsInfinity(x) || double.IsNaN(y) || double.IsInfinity(y))
+                    continue;
+                if (x < minX) minX = x;
+                if (x > maxX) maxX = x;
+                if (y < minY) minY = y;
+                if (y > maxY) maxY = y;
+                valid++;
+            }
+
+            if (valid == 0 || double.IsInfinity(minX) || double.IsInfinity(minY))
+                return false;
+
+            centerX = 0.5 * (minX + maxX);
+            centerY = 0.5 * (minY + maxY);
+            return true;
+        }
     }
 }

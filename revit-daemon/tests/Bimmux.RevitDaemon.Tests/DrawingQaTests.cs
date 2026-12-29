@@ -899,5 +899,222 @@ namespace Bimmux.RevitDaemon.Tests
             Assert.Equal(5.0, zx1, 6);
             Assert.Equal(8.0, zy1, 6);
         }
+
+        [Theory]
+        [InlineData(true, false, false, 0.12, true)]
+        [InlineData(false, false, false, 0.12, false)] // Sheet or 3D -> never place temporary anchors
+        [InlineData(true, true, false, 0.12, false)]   // Read-only doc -> never mutate
+        [InlineData(true, false, true, 0.12, false)]   // Open transaction -> skip
+        [InlineData(true, false, false, 0.0, false)]   // Zero margin -> skip
+        [InlineData(true, false, false, -0.1, false)]
+        [InlineData(true, false, false, double.NaN, false)]
+        public void CanUseTemporaryExtentPadding_RespectsDocumentAndMarginGuards(
+            bool isNonSheet2D,
+            bool isReadOnly,
+            bool isModifiable,
+            double marginFraction,
+            bool expected)
+        {
+            Assert.Equal(
+                expected,
+                ViewCapturer.CanUseTemporaryExtentPadding(isNonSheet2D, isReadOnly, isModifiable, marginFraction));
+        }
+
+        [Fact]
+        public void ShouldUnionAnnotationExtentWithCrop_IncludesProtrudingDatumsAndRejectsStrayOutliers()
+        {
+            // Cropped section [0..30, 0..20] ft; Level head extending +5 ft right and Grid bubble +6 ft top -> include
+            Assert.True(ViewCapturer.ShouldUnionAnnotationExtentWithCrop(
+                cropMinU: 0.0, cropMinV: 0.0, cropMaxU: 30.0, cropMaxV: 20.0,
+                annMinU: -2.0, annMinV: 0.0, annMaxU: 35.0, annMaxV: 26.0));
+
+            // Stray distant element 500 ft away -> reject so framing stays tight
+            Assert.False(ViewCapturer.ShouldUnionAnnotationExtentWithCrop(
+                cropMinU: 0.0, cropMinV: 0.0, cropMaxU: 30.0, cropMaxV: 20.0,
+                annMinU: 500.0, annMinV: 0.0, annMaxU: 510.0, annMaxV: 20.0));
+
+            // Non-finite or absurd sentinel coordinates -> reject
+            Assert.False(ViewCapturer.ShouldUnionAnnotationExtentWithCrop(
+                cropMinU: 0.0, cropMinV: 0.0, cropMaxU: 30.0, cropMaxV: 20.0,
+                annMinU: double.NaN, annMinV: 0.0, annMaxU: 10.0, annMaxV: 10.0));
+        }
+
+        [Fact]
+        public void ComputeAnchorSegmentLengthFeet_And_EncodeRevitColorInt_AreValid()
+        {
+            const double shortTol = 0.00256; // Revit default ~0.78 mm
+            double lenNormal = ViewCapturer.ComputeAnchorSegmentLengthFeet(spanU: 20.0, shortCurveToleranceFt: shortTol);
+            Assert.True(lenNormal >= shortTol * 4.0);
+            Assert.True(lenNormal <= 0.05);
+
+            double lenTiny = ViewCapturer.ComputeAnchorSegmentLengthFeet(spanU: 0.02, shortCurveToleranceFt: shortTol);
+            Assert.True(lenTiny >= shortTol * 4.0);
+
+            Assert.Equal(0x00FFFFFF, ViewCapturer.EncodeRevitColorInt(255, 255, 255));
+            Assert.Equal(0x00332211, ViewCapturer.EncodeRevitColorInt(0x11, 0x22, 0x33));
+        }
+
+        // ------------------------------------------------------------------
+        // 11. R8 (#60): Callout head extraction, oriented wall overlap & QA
+        // ------------------------------------------------------------------
+
+        [Fact]
+        public void ExtractCalloutHeadRects_SeparatesProtrudingHeadFromCropBoxAndLocalizesCorners()
+        {
+            var crop = new Rect2D(10.0, -6.0, 25.0, 6.0);
+
+            // 1. Pure right protrusion (callout bubble on right middle -> [25..34, -6..6])
+            var rightViewer = new Rect2D(10.0, -6.0, 34.0, 6.0);
+            var rightHeads = DrawingQaEngine.ExtractCalloutHeadRects(rightViewer, crop);
+            Assert.Single(rightHeads);
+            Assert.Equal(25.0, rightHeads[0].MinX, 4);
+            Assert.Equal(34.0, rightHeads[0].MaxX, 4);
+            Assert.Equal(-6.0, rightHeads[0].MinY, 4);
+            Assert.Equal(6.0, rightHeads[0].MaxY, 4);
+
+            // 2. Top-right corner protrusion: must localize near top-right (NOT down to y=-6 where south wall is!)
+            var topRightViewer = new Rect2D(10.0, -6.0, 33.0, 11.0);
+            var trHeads = DrawingQaEngine.ExtractCalloutHeadRects(topRightViewer, crop);
+            Assert.NotEmpty(trHeads);
+            // None of the localized top-right head boxes should reach y = -5 (far below top-right corner)
+            Assert.All(trHeads, r => Assert.True(r.MinY >= -3.0, $"Expected top-right head MinY >= -3, got {r.MinY}"));
+
+            // 3. Viewer box equal to crop box (no protrusion) -> empty so framed walls are never false-positived
+            var noProtrusion = DrawingQaEngine.ExtractCalloutHeadRects(crop, crop);
+            Assert.Empty(noProtrusion);
+
+            // 4. Null crop fallback returns full viewer box
+            var fallback = DrawingQaEngine.ExtractCalloutHeadRects(rightViewer, null);
+            Assert.Single(fallback);
+            Assert.Equal(rightViewer.Area, fallback[0].Area, 4);
+        }
+
+        [Fact]
+        public void ComputeOrientedWallRectOverlapAreaMm2_ExactForAxisAlignedAndZeroFalsePositiveOnDiagonalWall()
+        {
+            // Horizontal wall y=0, thickness=2 mm, spanning x=[0..50] vs head box [25..33, -4..4] -> 8 x 2 = 16 mm²
+            var head = new Rect2D(25.0, -4.0, 33.0, 4.0);
+            double horizArea = DrawingQaEngine.ComputeOrientedWallRectOverlapAreaMm2((0.0, 0.0, 50.0, 0.0), 2.0, head);
+            Assert.Equal(16.0, horizArea, 4);
+
+            // 45-degree diagonal wall from (0, 0) to (40, 40) with thickness 2 mm:
+            // AABB is [0..40, 0..40], which contains head box [30..38, 2..10] —
+            // yet the actual diagonal strip (y == x) is ~20 mm away, so true overlap MUST be 0!
+            var offDiagonalHead = new Rect2D(30.0, 2.0, 38.0, 10.0);
+            double diagMiss = DrawingQaEngine.ComputeOrientedWallRectOverlapAreaMm2((0.0, 0.0, 40.0, 40.0), 2.0, offDiagonalHead);
+            Assert.Equal(0.0, diagMiss, 6);
+
+            // Head box straddling the 45-degree wall centerline at (20, 20) -> positive overlap
+            var onDiagonalHead = new Rect2D(16.0, 16.0, 24.0, 24.0);
+            double diagHit = DrawingQaEngine.ComputeOrientedWallRectOverlapAreaMm2((0.0, 0.0, 40.0, 40.0), 2.0, onDiagonalHead);
+            Assert.True(diagHit > 15.0, $"Expected > 15 mm² overlap on diagonal wall, got {diagHit}");
+        }
+
+        [Fact]
+        public void DrawingQa_R8_FlagsCalloutHeadOverlappingHostWallAndRevisionCloudOnly()
+        {
+            // Synthetic Issue #60 repro:
+            // Callout crop frames door on south wall [10..25, -6..6]; callout head protrudes right [25..34, -4..4].
+            var crop = new Rect2D(10.0, -6.0, 25.0, 6.0);
+            var head = new QaCalloutHeadInfo
+            {
+                SyncKey = "detail/door_jamb",
+                ElementId = 9001,
+                CalloutName = "Detail 1"
+            };
+            head.HeadBoxesMm.AddRange(DrawingQaEngine.ExtractCalloutHeadRects(new Rect2D(10.0, -6.0, 34.0, 6.0), crop));
+
+            var obstacles = new List<QaCalloutObstacleInfo>
+            {
+                // South wall runs horizontally along y=0 from x=0 to x=60 (strikes straight through head [25..34])
+                new QaCalloutObstacleInfo
+                {
+                    SyncKey = "wall/south",
+                    ElementId = 1001,
+                    Kind = "wall",
+                    PaperBoxMm = new Rect2D(0.0, -1.0, 60.0, 1.0),
+                    SegmentMm = (0.0, 0.0, 60.0, 0.0),
+                    SegmentThicknessMm = 2.0
+                },
+                // Revision cloud sits adjacent to door and overlaps callout head [27..38, -2..8]
+                new QaCalloutObstacleInfo
+                {
+                    SyncKey = "cloud/rev_1",
+                    ElementId = 2001,
+                    Kind = "revision_cloud",
+                    PaperBoxMm = new Rect2D(27.0, -2.0, 38.0, 8.0)
+                },
+                // Partition wall ONLY inside the callout crop box [15..17, -4..4] -> must NOT trigger head overlap
+                new QaCalloutObstacleInfo
+                {
+                    SyncKey = "wall/inside_crop_only",
+                    ElementId = 1002,
+                    Kind = "wall",
+                    PaperBoxMm = new Rect2D(15.0, -4.0, 17.0, 4.0),
+                    SegmentMm = (16.0, -4.0, 16.0, 4.0),
+                    SegmentThicknessMm = 2.0
+                },
+                // Distant text note -> must NOT trigger
+                new QaCalloutObstacleInfo
+                {
+                    SyncKey = "note/far",
+                    ElementId = 3001,
+                    Kind = "text_note",
+                    PaperBoxMm = new Rect2D(60.0, 40.0, 80.0, 45.0)
+                }
+            };
+
+            var findings = DrawingQaEngine.CheckCalloutHeadOverlaps("view/plan_l1", "Level 1", new[] { head }, obstacles);
+            Assert.Equal(2, findings.Count);
+            Assert.Contains(findings, f =>
+                (string)f["code"] == "DRAWING_QA_CALLOUT_HEAD_OVERLAP" &&
+                (string)f["rule"] == "R8" &&
+                (string)f["severity"] == "warning" &&
+                (string)f["sync_key"] == "detail/door_jamb" &&
+                (string)f["other_sync_key"] == "wall/south" &&
+                (string)f["other_kind"] == "wall");
+            Assert.Contains(findings, f =>
+                (string)f["code"] == "DRAWING_QA_CALLOUT_HEAD_OVERLAP" &&
+                (string)f["other_sync_key"] == "cloud/rev_1" &&
+                (string)f["other_kind"] == "revision_cloud");
+
+            // Report counts R8 findings as warnings (passed remains true when 0 errors)
+            var report = DrawingQaEngine.BuildQaReport(sheetsChecked: 0, viewsChecked: 1, findings);
+            Assert.Equal(true, report["passed"]);
+            var summary = Assert.IsType<Dictionary<string, object>>(report["summary"]);
+            Assert.Equal(0, summary["errors"]);
+            Assert.Equal(2, summary["warnings"]);
+        }
+
+        [Fact]
+        public void SelectBestCalloutDiagonalCorner_AvoidsBlockedCornersAndHonorsExplicitMark()
+        {
+            var region = new Rect2D(1000.0, -600.0, 2500.0, 600.0);
+
+            // 1. No obstacles -> defaults to bottom-left -> top-right
+            var (defP1, defP2) = DrawingQaEngine.SelectBestCalloutDiagonalCorner(region, null, preferredMark: null, headReach: 1200.0);
+            Assert.Equal((1000.0, -600.0), defP1);
+            Assert.Equal((2500.0, 600.0), defP2);
+
+            // 2. Obstacles blocking Top-Right (e.g. revision cloud right of callout top-right) -> picks clear Top-Left corner
+            var obstacles = new List<QaCalloutObstacleInfo>
+            {
+                new QaCalloutObstacleInfo
+                {
+                    SyncKey = "cloud/right",
+                    Kind = "revision_cloud",
+                    PaperBoxMm = new Rect2D(2400.0, 0.0, 4000.0, 1500.0)
+                }
+            };
+            var (avoidP1, avoidP2) = DrawingQaEngine.SelectBestCalloutDiagonalCorner(region, obstacles, preferredMark: null, headReach: 1200.0);
+            Assert.Equal((2500.0, -600.0), avoidP1);
+            Assert.Equal((1000.0, 600.0), avoidP2);
+
+            // 3. Explicit IR `mark` near Bottom-Left -> chooses Top-Right -> Bottom-Left diagonal
+            var (markP1, markP2) = DrawingQaEngine.SelectBestCalloutDiagonalCorner(
+                region, obstacles, preferredMark: (500.0, -1000.0), headReach: 1200.0);
+            Assert.Equal((2500.0, 600.0), markP1);
+            Assert.Equal((1000.0, -600.0), markP2);
+        }
     }
 }
