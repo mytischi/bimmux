@@ -1037,6 +1037,9 @@ pub struct AppliedViews {
     /// Sync keys of views intentionally skipped as unsupported in BIMCraft,
     /// so items and viewports referencing them emit `BIMCRAFT_DRAWING_UNSUPPORTED`.
     pub unsupported_view_keys: HashSet<String>,
+    /// Drafting view sync keys whose `crop` came explicitly from IR or a native `--base` BIMCraft
+    /// record and must therefore NOT be replaced with an auto-computed content crop on viewport placement.
+    pub explicit_crop_drafting_keys: HashSet<String>,
     pub written: usize,
     pub updated: usize,
     pub touched_keys: HashSet<String>,
@@ -1410,6 +1413,7 @@ pub fn apply_views(
 ) -> Result<AppliedViews, CliError> {
     let mut by_sync_key: HashMap<String, WrittenViewTarget> = HashMap::new();
     let mut unsupported_view_keys: HashSet<String> = HashSet::new();
+    let mut explicit_crop_drafting_keys: HashSet<String> = HashSet::new();
     let mut written = 0usize;
     let mut updated = 0usize;
     let mut touched_keys: HashSet<String> = HashSet::new();
@@ -2227,6 +2231,12 @@ pub fn apply_views(
                     }
                 };
 
+                let had_explicit_crop = parsed_crop_mm.is_some()
+                    || (existing_rec.is_some() && sync_key.starts_with("bimcraft/"));
+                if had_explicit_crop {
+                    explicit_crop_drafting_keys.insert(sync_key.to_string());
+                }
+
                 let old_name = existing_rec
                     .as_ref()
                     .and_then(|b| b.get("name"))
@@ -2928,6 +2938,7 @@ pub fn apply_views(
     Ok(AppliedViews {
         by_sync_key,
         unsupported_view_keys,
+        explicit_crop_drafting_keys,
         written,
         updated,
         touched_keys,

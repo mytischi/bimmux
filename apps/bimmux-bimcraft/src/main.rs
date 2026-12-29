@@ -1,4 +1,4 @@
-//! `bimmux-bimcraft`: First external Rust host plugin for bimmux (BIMCraft `.bimc` <-> Scene/BIM IR v0.3).
+//! `bimmux-bimcraft`: First external Rust host plugin for bimmux (BIMCraft `.bimc` <-> Scene/BIM IR v0.4).
 //!
 //! Invocable directly as `bimmux-bimcraft read|write|init-map ...` OR transparently via
 //! git-style plugin dispatch as `bimmux bimcraft read|write|init-map ...`.
@@ -29,7 +29,7 @@ use std::process::ExitCode;
 #[command(
     name = "bimmux-bimcraft",
     version,
-    about = "Read or write BIMCraft .bimc projects and Scene/BIM IR v0.3."
+    about = "Read or write BIMCraft .bimc projects and Scene/BIM IR v0.4."
 )]
 struct Cli {
     /// Emit compact machine-readable JSON on stdout
@@ -48,7 +48,7 @@ pub struct BimcraftArgs {
 
 #[derive(Subcommand)]
 pub enum BimcraftAction {
-    /// Convert a BIMCraft .bimc project (ZIP or JSON) into Scene/BIM IR v0.3
+    /// Convert a BIMCraft .bimc project (ZIP or JSON) into Scene/BIM IR v0.4
     Read {
         /// Path to input .bimc (or .bimcraft) project file
         file: PathBuf,
@@ -167,7 +167,8 @@ fn main() -> ExitCode {
             if json_mode {
                 println!(
                     "{}",
-                    serde_json::to_string(&err.to_json_envelope()).unwrap()
+                    serde_json::to_string(&err.to_json_envelope())
+                        .unwrap_or_else(|_| r#"{"ok":false}"#.to_string())
                 );
             } else {
                 err.print_human();

@@ -1524,6 +1524,25 @@ def test_bimmux_bimcraft_native_drafting_view_roundtrip_validates_schema_v04(tmp
     assert rt_vp["sheet_key"] == "revit/sheet/A501"
 
 
+def test_bimmux_bimcraft_help_reports_ir_v04():
+    """#67: bimmux-bimcraft --help and read --help must advertise Scene/BIM IR v0.4."""
+    plugin = _find_bimcraft_plugin_bin()
+    if plugin is None:
+        pytest.skip("bimmux-bimcraft binary not available in this environment")
+
+    for cmd in ([str(plugin), "--help"], [str(plugin), "read", "--help"]):
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=True,
+        )
+        assert "Scene/BIM IR v0.4" in proc.stdout, f"expected 'Scene/BIM IR v0.4' in {cmd} output:\n{proc.stdout}"
+        assert "Scene/BIM IR v0.3" not in proc.stdout, f"stale 'Scene/BIM IR v0.3' in {cmd} output:\n{proc.stdout}"
+
+
+
 
 
 
