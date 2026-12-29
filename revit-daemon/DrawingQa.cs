@@ -1017,7 +1017,7 @@ namespace Bimmux.RevitDaemon
     }
 
     /// <summary>
-    /// Revit API collector executing R1–R7 checks on a live <see cref="Document"/> without mutating the model.
+    /// Revit API collector executing R1–R8 checks on a live <see cref="Document"/> without mutating the model.
     /// </summary>
     internal static class DrawingQa
     {
