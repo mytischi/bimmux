@@ -3731,6 +3731,10 @@ fn phase2b_viewport_duplicate_placement_and_non_section_detail_number_guarded() 
         vps[0].get("detail_number").is_none(),
         "detail_number on non-section viewport must be omitted for BIMCraft Model::check()"
     );
+    assert_eq!(
+        vps[0]["title_text"], "3 {View Name}",
+        "floor_plan viewport must preserve detail_number=3 in title_text (#61)"
+    );
     assert!(res
         .diagnostics
         .iter()
@@ -4557,7 +4561,7 @@ fn s5_titleblock_populates_project_info_drawn_checked_and_issue_date() {
     //    `category: "project"` element with `number`, `client`, etc. so BIMCraft renders
     //    `Project Name` and `Project Number` in the starter ISO title block.
     // 2. Both English (`Drawn By`, `Checked By`, `Sheet Issue Date`) and localized Russian
-    //    (`Разработал`, `Проверил`, `Дата утверждения листа`) sheet parameters populate
+    //    (`Чертил`, `Проверил`, `Дата утверждения листа`) sheet parameters populate
     //    BIMCraft's sheet-scoped project parameters, `sheet.params`, and `sheet.fields["DATE"]`.
     let ir = json!({
         "schema_version": "0.4",
@@ -4599,8 +4603,8 @@ fn s5_titleblock_populates_project_info_drawn_checked_and_issue_date() {
                     "height_mm": 297.0,
                     "titleblock": { "family_name": "A3 Metric Title Block", "type_name": "A3" },
                     "parameters": {
-                        "Разработал": "Иванов И.И.",
-                        "Проверил": "Петров П.П.",
+                        "Чертил": "Author C",
+                        "Проверил": "Reviewer D",
                         "Дата утверждения листа": "2026-07-01"
                     }
                 }
@@ -4660,8 +4664,8 @@ fn s5_titleblock_populates_project_info_drawn_checked_and_issue_date() {
         .values()
         .find(|e| e["category"] == "sheet" && e["number"] == "A102")
         .expect("sheet A102");
-    assert_eq!(sh_ru["params"][&drawn_guid], "Иванов И.И.");
-    assert_eq!(sh_ru["params"][&checked_guid], "Петров П.П.");
+    assert_eq!(sh_ru["params"][&drawn_guid], "Author C");
+    assert_eq!(sh_ru["params"][&checked_guid], "Reviewer D");
     assert_eq!(sh_ru["fields"]["DATE"], "2026-07-01");
 }
 
@@ -5402,10 +5406,11 @@ fn russian_sheet_drawn_by_priority_prefers_chertil_over_razrabotal_both_orders()
         "Утвердил": "Утверждающий"
     });
 
-    // Order 4: Fallback only ("Разработал" and "Утвердил" when higher-priority keys absent)
+    // Order 4: Designed By ("Разработал") and Approved By ("Утвердил") MUST NOT cross-role
+    // fall back to Drawn By / Checked By when true aliases are absent (#57).
     let map_d = json!({
-        "Разработал": "Fallback Designer",
-        "Утвердил": "Fallback Approver"
+        "Разработал": "Designer B",
+        "Утвердил": "Approver A"
     });
 
     let ir = build_ir(Value::Object(map_a), Value::Object(map_b), map_c, map_d);
@@ -5448,8 +5453,440 @@ fn russian_sheet_drawn_by_priority_prefers_chertil_over_razrabotal_both_orders()
     assert_eq!(sh_en["params"][&checked_guid], "Lead Checker");
 
     let sh_fb = sheet_by_num("A104");
-    assert_eq!(sh_fb["params"][&drawn_guid], "Fallback Designer");
-    assert_eq!(sh_fb["params"][&checked_guid], "Fallback Approver");
+    assert!(
+        sh_fb["params"].get(&drawn_guid).is_none(),
+        "sheet A104: 'Разработал' must NOT fall back to 'Drawn By' (#57)"
+    );
+    assert!(
+        sh_fb["params"].get(&checked_guid).is_none(),
+        "sheet A104: 'Утвердил' must NOT fall back to 'Checked By' (#57)"
+    );
+}
+
+#[test]
+fn issue_57_blank_checked_by_and_drawn_by_never_fall_back_to_approved_or_designed_by() {
+    let ir = json!({
+        "schema_version": "0.4",
+        "units": "mm",
+        "source": { "id": "revit:issue_57_no_cross_role_fallback" },
+        "elements": [
+            { "sync_key": "lvl/1", "kind": "level", "name": "Level 1", "elevation": 0.0 }
+        ],
+        "drawings": {
+            "views": [
+                {
+                    "sync_key": "revit/sheet/S101",
+                    "kind": "sheet",
+                    "number": "S101",
+                    "name": "Blank Russian Roles With Approver And Designer",
+                    "width_mm": 420.0,
+                    "height_mm": 297.0,
+                    "parameters": {
+                        "Проверил": "",
+                        "Утвердил": "Approver A",
+                        "Чертил": "",
+                        "Разработал": "Designer B"
+                    }
+                },
+                {
+                    "sync_key": "revit/sheet/S102",
+                    "kind": "sheet",
+                    "number": "S102",
+                    "name": "Whitespace Roles With Other Aliases",
+                    "width_mm": 420.0,
+                    "height_mm": 297.0,
+                    "parameters": {
+                        "Кем проверено": "   ",
+                        "Approved By": "Approver C",
+                        "Чертил": "  ",
+                        "Designed By": "Designer C",
+                        "Кем разработано": "Designer D",
+                        "Выполнил": "Designer E"
+                    }
+                },
+                {
+                    "sync_key": "revit/sheet/S103",
+                    "kind": "sheet",
+                    "number": "S103",
+                    "name": "Omitted Roles With Only Approver And Designer",
+                    "width_mm": 420.0,
+                    "height_mm": 297.0,
+                    "parameters": {
+                        "Approved By": "Approver F",
+                        "Designed By": "Designer F",
+                        "Утвердил": "Approver G",
+                        "Разработал": "Designer G",
+                        "Кем разработано": "Designer H",
+                        "Выполнил": "Designer I"
+                    }
+                },
+                {
+                    "sync_key": "revit/sheet/S104",
+                    "kind": "sheet",
+                    "number": "S104",
+                    "name": "True Aliases Still Populate",
+                    "width_mm": 420.0,
+                    "height_mm": 297.0,
+                    "parameters": {
+                        "Кем проверено": "Checker K",
+                        "Чертил": "Drafter L"
+                    }
+                }
+            ],
+            "items": []
+        }
+    });
+
+    let res = convert_ir_to_bimc_project_with_diagnostics(&ir, None, None).unwrap();
+    let elems = res.project["elements"].as_object().unwrap();
+    let lib = res.project["library"].as_object().unwrap();
+
+    let find_param_guid = |want_name: &str| -> Option<String> {
+        lib.values()
+            .find(|e| e["kind"] == "parameter" && e["name"] == want_name)
+            .and_then(|e| e["guid"].as_str())
+            .map(str::to_string)
+    };
+    let drawn_guid = find_param_guid("Drawn By").expect("Drawn By library entry");
+    let checked_guid = find_param_guid("Checked By").expect("Checked By library entry");
+
+    let sheet_by_num = |num: &str| -> &Value {
+        elems
+            .values()
+            .find(|e| e["category"] == "sheet" && e["number"] == num)
+            .unwrap_or_else(|| panic!("missing sheet {num}"))
+    };
+
+    // S101: blank "Проверил": "" + "Утвердил": "Approver A" -> Checked By empty;
+    //       blank "Чертил": "" + "Разработал": "Designer B" -> Drawn By empty.
+    let s101 = sheet_by_num("S101");
+    assert_eq!(
+        s101["params"].get(&checked_guid).and_then(Value::as_str).unwrap_or(""),
+        "",
+        "blank 'Проверил' must leave Checked By empty and NOT fall back to 'Утвердил'"
+    );
+    assert_eq!(
+        s101["params"].get(&drawn_guid).and_then(Value::as_str).unwrap_or(""),
+        "",
+        "blank 'Чертил' must leave Drawn By empty and NOT fall back to 'Разработал'"
+    );
+
+    // S102: whitespace-only true aliases -> normalized to empty string, never cross-role fallback
+    let s102 = sheet_by_num("S102");
+    assert_eq!(
+        s102["params"].get(&checked_guid).and_then(Value::as_str).unwrap_or(""),
+        "",
+        "whitespace-only 'Кем проверено' must leave Checked By empty"
+    );
+    assert_eq!(
+        s102["params"].get(&drawn_guid).and_then(Value::as_str).unwrap_or(""),
+        "",
+        "whitespace-only 'Чертил' must leave Drawn By empty"
+    );
+
+    // S103: omitted Checked By / Drawn By -> absent (blank) even when Approver/Designer are populated
+    let s103 = sheet_by_num("S103");
+    assert!(
+        s103["params"].get(&checked_guid).is_none(),
+        "omitted Checked By must stay absent when only Approved By / Утвердил exist"
+    );
+    assert!(
+        s103["params"].get(&drawn_guid).is_none(),
+        "omitted Drawn By must stay absent when only Designed By / Разработал / Кем разработано / Выполнил exist"
+    );
+
+    // S104: true same-role aliases still populate Drawn By / Checked By
+    let s104 = sheet_by_num("S104");
+    assert_eq!(s104["params"][&checked_guid], "Checker K");
+    assert_eq!(s104["params"][&drawn_guid], "Drafter L");
+}
+
+#[test]
+fn issue_59_uncropped_drafting_viewport_synthesizes_crop_including_text_note_extent() {
+    // Regression for #59: an uncropped Revit drafting view with detail lines on the left
+    // and right-extending text notes previously had `crop: None` in BIMCraft, causing
+    // `render::drafting_extent` to ignore text glyph width (only using `Note.at`) and
+    // shifting the viewport ~22 mm horizontally on the sheet.
+    let ir = json!({
+        "schema_version": "0.4",
+        "units": "mm",
+        "source": { "id": "revit:issue_59_drafting_crop" },
+        "annotation_types": [
+            { "kind": "text", "name": "Note 2.5", "font": "Arial", "size_mm": 2.5 },
+            { "kind": "line_style", "name": "Detail Thin", "pen": 2, "color_rgb": [0, 0, 0] }
+        ],
+        "elements": [
+            { "sync_key": "lvl/1", "kind": "level", "name": "Level 1", "elevation": 0.0 }
+        ],
+        "drawings": {
+            "complete": true,
+            "views": [
+                {
+                    "sync_key": "revit/drafting/D-AUTO",
+                    "kind": "drafting",
+                    "name": "Detail With Right Text",
+                    "scale": 10.0
+                },
+                {
+                    "sync_key": "revit/drafting/D-LINE-ONLY",
+                    "kind": "drafting",
+                    "name": "Single Horizontal Line",
+                    "scale": 10.0
+                },
+                {
+                    "sync_key": "revit/sheet/A501",
+                    "kind": "sheet",
+                    "number": "A-501",
+                    "name": "Drafting Alignment Sheet",
+                    "size": "A3",
+                    "width_mm": 420.0,
+                    "height_mm": 297.0
+                }
+            ],
+            "items": [
+                {
+                    "sync_key": "revit/detail_line/d-box-bot",
+                    "kind": "detail_line",
+                    "view_key": "revit/drafting/D-AUTO",
+                    "style": "Detail Thin",
+                    "curves": [{ "type": "line", "start": [0.0, 0.0], "end": [400.0, 0.0] }]
+                },
+                {
+                    "sync_key": "revit/detail_line/d-box-top",
+                    "kind": "detail_line",
+                    "view_key": "revit/drafting/D-AUTO",
+                    "style": "Detail Thin",
+                    "curves": [{ "type": "line", "start": [0.0, 300.0], "end": [400.0, 300.0] }]
+                },
+                {
+                    "sync_key": "revit/text_note/d-right-label",
+                    "kind": "text_note",
+                    "view_key": "revit/drafting/D-AUTO",
+                    "at": [420.0, 220.0],
+                    "text": "Waterproofing membrane layer\nSecond callout line",
+                    "type_name": "Note 2.5"
+                },
+                {
+                    "sync_key": "revit/detail_line/d-flat",
+                    "kind": "detail_line",
+                    "view_key": "revit/drafting/D-LINE-ONLY",
+                    "style": "Detail Thin",
+                    "curves": [{ "type": "line", "start": [100.0, 200.0], "end": [600.0, 200.0] }]
+                },
+                {
+                    "sync_key": "revit/viewport/vp-auto",
+                    "kind": "viewport",
+                    "sheet_key": "revit/sheet/A501",
+                    "view_key": "revit/drafting/D-AUTO",
+                    "center_mm": [150.0, 150.0],
+                    "scale": 10.0,
+                    "detail_number": 1
+                },
+                {
+                    "sync_key": "revit/viewport/vp-flat",
+                    "kind": "viewport",
+                    "sheet_key": "revit/sheet/A501",
+                    "view_key": "revit/drafting/D-LINE-ONLY",
+                    "center_mm": [300.0, 150.0],
+                    "scale": 10.0
+                }
+            ]
+        }
+    });
+
+    let res = convert_ir_to_bimc_project_with_diagnostics(&ir, None, None).unwrap();
+    let elems = res.project["elements"].as_object().unwrap();
+
+    let draft_auto = elems
+        .values()
+        .find(|e| e["category"] == "drafting" && e["name"] == "Detail With Right Text")
+        .expect("D-AUTO drafting view");
+    let crop = draft_auto["crop"]
+        .as_array()
+        .expect("uncropped drafting view placed on sheet must receive synthesized content crop");
+    let lo = crop[0].as_array().unwrap();
+    let hi = crop[1].as_array().unwrap();
+    let x0 = lo[0].as_f64().unwrap();
+    let y0 = lo[1].as_f64().unwrap();
+    let x1 = hi[0].as_f64().unwrap();
+    let y1 = hi[1].as_f64().unwrap();
+
+    // Left edge starts at the detail line (x=0); right edge must extend well past Note.at.x (420 mm)
+    // by the ~450-550 mm scaled text width (45-55 mm on paper at 1:10).
+    assert!((x0 - 0.0).abs() < 1e-3, "expected x0 == 0, got {x0}");
+    assert!(
+        x1 > 800.0 && x1 < 1100.0,
+        "expected x1 to include right-extending text width (800..1100 mm), got {x1}"
+    );
+    assert!((y0 - 0.0).abs() < 1e-3, "expected y0 == 0, got {y0}");
+    assert!((y1 - 300.0).abs() < 1e-3, "expected y1 == 300, got {y1}");
+
+    // Midpoint X must be shifted right by ~200+ drafting mm (~20+ paper mm at 1:10) compared to
+    // BIMCraft's Note.at-only midpoint of 210 mm, eliminating the ~22 mm horizontal shift.
+    let cx = 0.5 * (x0 + x1);
+    assert!(
+        cx > 400.0,
+        "synthesized crop midpoint X ({cx}) must account for text width beyond Note.at-only midpoint 210 mm"
+    );
+
+    // Single horizontal line drafting view must still get a valid strictly non-degenerate crop centered on y=200
+    let draft_flat = elems
+        .values()
+        .find(|e| e["category"] == "drafting" && e["name"] == "Single Horizontal Line")
+        .expect("D-LINE-ONLY drafting view");
+    let fcrop = draft_flat["crop"].as_array().expect("synthesized flat crop");
+    let fx0 = fcrop[0][0].as_f64().unwrap();
+    let fy0 = fcrop[0][1].as_f64().unwrap();
+    let fx1 = fcrop[1][0].as_f64().unwrap();
+    let fy1 = fcrop[1][1].as_f64().unwrap();
+    assert!((fx0 - 100.0).abs() < 1e-3 && (fx1 - 600.0).abs() < 1e-3);
+    assert!(fy0 < fy1 - 1e-3, "crop must be strictly non-degenerate in Y");
+    assert!(((fy0 + fy1) * 0.5 - 200.0).abs() < 1e-6, "symmetric Y expansion preserves midpoint");
+}
+
+#[test]
+fn issue_61_floor_plan_and_ceiling_plan_viewports_preserve_detail_number_in_title_text() {
+    let ir = json!({
+        "schema_version": "0.4",
+        "units": "mm",
+        "source": { "id": "revit:issue_61_plan_detail_number" },
+        "elements": [
+            { "sync_key": "lvl/1", "kind": "level", "name": "Level 1", "elevation": 0.0 },
+            { "sync_key": "lvl/2", "kind": "level", "name": "Level 2", "elevation": 3000.0 }
+        ],
+        "drawings": {
+            "complete": true,
+            "views": [
+                { "sync_key": "revit/floor_plan/L1", "kind": "floor_plan", "name": "Level 1", "level": "Level 1", "primary": true },
+                { "sync_key": "revit/floor_plan/L1-dep", "kind": "floor_plan", "name": "Level 1 - Enlarged", "level": "Level 1", "primary": false, "parent_view_key": "revit/floor_plan/L1" },
+                { "sync_key": "revit/ceiling_plan/L1-rcp", "kind": "ceiling_plan", "name": "Level 1 RCP", "level": "Level 1", "primary": true },
+                { "sync_key": "revit/floor_plan/L2", "kind": "floor_plan", "name": "Level 2", "level": "Level 2", "primary": true },
+                {
+                    "sync_key": "revit/section/S1",
+                    "kind": "section",
+                    "name": "Section A-A",
+                    "line": { "start": [0.0, 0.0], "end": [5000.0, 0.0] },
+                    "z_range": [-500.0, 3500.0]
+                },
+                {
+                    "sync_key": "revit/sheet/A101",
+                    "kind": "sheet",
+                    "number": "A-101",
+                    "name": "Plans and Sections",
+                    "size": "A2",
+                    "width_mm": 594.0,
+                    "height_mm": 420.0
+                }
+            ],
+            "items": [
+                {
+                    "sync_key": "revit/viewport/vp-l1",
+                    "kind": "viewport",
+                    "sheet_key": "revit/sheet/A101",
+                    "view_key": "revit/floor_plan/L1",
+                    "center_mm": [150.0, 260.0],
+                    "scale": 100.0,
+                    "detail_number": 1
+                },
+                {
+                    "sync_key": "revit/viewport/vp-sec",
+                    "kind": "viewport",
+                    "sheet_key": "revit/sheet/A101",
+                    "view_key": "revit/section/S1",
+                    "center_mm": [400.0, 260.0],
+                    "scale": 100.0,
+                    "detail_number": 2
+                },
+                {
+                    "sync_key": "revit/viewport/vp-l1-dep",
+                    "kind": "viewport",
+                    "sheet_key": "revit/sheet/A101",
+                    "view_key": "revit/floor_plan/L1-dep",
+                    "center_mm": [150.0, 120.0],
+                    "scale": 50.0,
+                    "detail_number": 3
+                },
+                {
+                    "sync_key": "revit/viewport/vp-rcp",
+                    "kind": "viewport",
+                    "sheet_key": "revit/sheet/A101",
+                    "view_key": "revit/ceiling_plan/L1-rcp",
+                    "center_mm": [400.0, 120.0],
+                    "scale": 100.0,
+                    "detail_number": 4
+                },
+                {
+                    "sync_key": "revit/viewport/vp-l2-custom",
+                    "kind": "viewport",
+                    "sheet_key": "revit/sheet/A101",
+                    "view_key": "revit/floor_plan/L2",
+                    "center_mm": [280.0, 190.0],
+                    "scale": 100.0,
+                    "detail_number": 5,
+                    "title": { "visible": true, "text": "Custom Plan Title" }
+                }
+            ]
+        }
+    });
+
+    let res = convert_ir_to_bimc_project_with_diagnostics(&ir, None, None).unwrap();
+    let elems = res.project["elements"].as_object().unwrap();
+
+    // Level & PlanView elements must NEVER receive an invalid `number` field
+    for el in elems.values() {
+        if matches!(el["category"].as_str(), Some("level" | "planview")) {
+            assert!(
+                el.get("number").is_none(),
+                "BIMCraft level/planview does not support `number` field: {el}"
+            );
+        }
+    }
+
+    let vps: Vec<&Value> = elems
+        .values()
+        .filter(|e| e["category"] == "viewport")
+        .collect();
+    assert_eq!(vps.len(), 5);
+
+    let vp_for_cat_and_name = |want_cat: &str, want_name: &str| -> &Value {
+        let view_guid = elems
+            .values()
+            .find(|e| e["category"] == want_cat && e["name"] == want_name)
+            .and_then(|e| e["guid"].as_str())
+            .unwrap_or_else(|| panic!("missing {want_cat} '{want_name}'"));
+        vps.iter()
+            .copied()
+            .find(|vp| vp["view"].as_str() == Some(view_guid))
+            .unwrap_or_else(|| panic!("missing viewport for {want_cat} '{want_name}'"))
+    };
+
+    // Primary floor_plan (targeting Level): omits detail_number, populates title_text "1 {View Name}"
+    let vp_l1 = vp_for_cat_and_name("level", "Level 1");
+    assert!(vp_l1.get("detail_number").is_none());
+    assert_eq!(vp_l1["title_text"], "1 {View Name}");
+
+    // Section keeps native detail_number=2 (BIMCraft prepends "2 " automatically)
+    let vp_sec = vp_for_cat_and_name("section", "Section A-A");
+    assert_eq!(vp_sec["detail_number"], 2);
+    assert!(vp_sec.get("title_text").is_none());
+
+    // Non-primary PlanView: omits detail_number, populates title_text "3 {View Name}"
+    let vp_dep = vp_for_cat_and_name("planview", "Level 1 - Enlarged");
+    assert!(vp_dep.get("detail_number").is_none());
+    assert_eq!(vp_dep["title_text"], "3 {View Name}");
+
+    // Primary ceiling_plan (materialized PlanView): omits detail_number, populates title_text "4 {View Name}"
+    let vp_rcp = vps
+        .iter()
+        .copied()
+        .find(|vp| vp.get("title_text").and_then(Value::as_str) == Some("4 {View Name}"))
+        .expect("ceiling_plan viewport with title_text '4 {View Name}'");
+    assert!(vp_rcp.get("detail_number").is_none());
+
+    // Explicit custom title text on floor_plan is preserved untouched
+    let vp_l2 = vp_for_cat_and_name("level", "Level 2");
+    assert!(vp_l2.get("detail_number").is_none());
+    assert_eq!(vp_l2["title_text"], "Custom Plan Title");
 }
 
 #[test]

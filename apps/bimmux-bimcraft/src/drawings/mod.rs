@@ -1491,6 +1491,7 @@ pub fn apply_drawings_doc(
             &guid,
             existing_id.as_deref(),
             existing_rec.as_ref(),
+            base_guid_to_name,
             project,
             next_id,
             &source_id,
