@@ -847,28 +847,7 @@ input[type="checkbox"] {
   display: flex;
   align-items: center;
   gap: 4px;
-  padding: 0 8px 0 16px;
-}
-
-.brand {
-  display: inline-flex;
-  align-items: baseline;
-  gap: 7px;
-  flex-shrink: 0;
-  margin-right: 6px;
-  font-size: 14px;
-}
-.brand > * {
-  pointer-events: none;
-}
-.brand-mark {
-  color: var(--fg-3);
-  font-size: 12.5px;
-  letter-spacing: -0.04em;
-}
-.brand-name {
-  font-weight: 600;
-  letter-spacing: -0.02em;
+  padding: 0 8px 0 10px;
 }
 
 .tab-strip {
@@ -3278,10 +3257,7 @@ input[type="range"]::-webkit-slider-thumb {
 
 @media (max-width: 680px) {
   .topbar {
-    padding: 0 6px 0 10px;
-  }
-  .brand-name {
-    display: none;
+    padding: 0 6px 0 8px;
   }
   .utilities .btn > span:not(.live-dot) {
     display: none;

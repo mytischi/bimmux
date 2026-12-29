@@ -5276,7 +5276,7 @@ async function tryCreateWebGPUViewer(mount) {
         updateViewCubeFromBasis(rx, ry, rz, ux, uy, uz, bx, by, bz);
       },
       onEngineReady: (info) => {
-        postHostEvent({ type: "bimmux:engineReady", engine: "webgpu", ...(info || {}) });
+        postHostEvent({ type: "bimmux:engineReady", ...(info || {}), engine: "webgpu" });
       },
     };
     const inst = await mod.createWebGPUViewer(mount, hooks);

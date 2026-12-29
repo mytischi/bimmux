@@ -109,6 +109,11 @@ const ENGINE_LABEL: Record<string, string> = {
   canvas: "Canvas 2D",
 };
 
+function formatEngineLabel(raw: string): string {
+  const key = raw.replace(/\s*\([^)]*\)/g, "").trim().toLowerCase();
+  return ENGINE_LABEL[key] || raw.replace(/\s*\([^)]*\)/g, "").trim();
+}
+
 const MODEL_FORMATS = ".ifc, .bimc, .skp, .3dm, .ir.json";
 
 /** Places where the browser's own context menu (copy, paste, spelling) is still useful. */
@@ -1209,7 +1214,7 @@ export function App() {
         cmds.push({
           id: "switch-engine",
           title: t("cmd.switchEngine"),
-          subtitle: t("cmd.switchEngineSub", { engine: ENGINE_LABEL[engine] || engine }),
+          subtitle: t("cmd.switchEngineSub", { engine: formatEngineLabel(engine) }),
           keywords: "webgpu webgl engine renderer",
           run: () => viewportRef.current?.switchEngine(),
         });
@@ -1432,10 +1437,6 @@ export function App() {
 
       {/* Top header: projects on the left, utilities on the right */}
       <header className="topbar" data-tauri-drag-region>
-        <div className="brand" data-tauri-drag-region title={`bimmux Cockpit v${boot.version}`}>
-          <span className="brand-mark mono">{"{++}"}</span>
-        </div>
-
         {activeProject ? (
           <button
             type="button"
@@ -2170,10 +2171,10 @@ export function App() {
         </div>
         <div className="sb-right">
           {engine ? (
-            <span className="hud-engine-pill">{ENGINE_LABEL[engine] || engine}</span>
+            <span className="hud-engine-pill">{formatEngineLabel(engine)}</span>
           ) : null}
           <AsciiMascot mood={mascotState.mood} title={mascotState.label} />
-          <span className="num">v{boot.version}</span>
+          <span className="num">cockpit v{boot.version}</span>
         </div>
       </footer>
 
