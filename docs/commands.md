@@ -96,17 +96,18 @@ bimmux --target 2026 --doc MyModel apply house.ir.json --fallback-types
 # without a reference GLB the IR file is still written, but the command exits with code 2)
 bimmux bimcraft read house.bimc -o house.ir.json --verify
 
-# Live watch: save in BIMCraft -> auto-sync Revit + update live IR for Cockpit
+# Live watch: save in BIMCraft -> auto-sync Revit (+ 2D drawings & apply filters) + update live IR for Cockpit
 bimmux watch house.bimc --apply --target 2026 --emit-ir live.ir.json --fallback-types
+bimmux watch house.bimc --apply --drawings --only "wall/*" --no-annotations --colors --target 2026 --fallback-types
 
 # Pull back from Revit into a BIMCraft .bimc project preserving sync_key & UniqueId
 bimmux --target 2026 --doc MyModel pull --origin internal -o pulled.ir.json
 bimmux bimcraft write updated.bimc pulled.ir.json --base house.bimc
 bimmux bimcraft write updated.bimc pulled.ir.json --no-annotations
 ```
-`bimmux bimcraft write` puts `annotations[].write_parameters` into BIMCraft element parameters; `--no-annotations` skips them. Annotation colors and messages have no place in a `.bimc` file and are reported in one note. BIMCraft has no area element, so IR `area` elements are skipped with a warning.
+`bimmux watch` accepts `--drawings` (forwards `--drawings` to `bimmux-bimcraft read` for `.bimc` files), repeatable `--only <mask>`, `--no-annotations`, and `--colors` (with `--apply`), matching `bimmux apply`. The bundled BIMCraft PyAddins (`Sync to Revit - bimmux.py` and `Pull from Revit - bimmux.py`) also expose `drawings`, `no_annotations`, and `colors` options. `bimmux bimcraft write` puts `annotations[].write_parameters` into BIMCraft element parameters; `--no-annotations` skips them. Annotation colors and messages have no place in a `.bimc` file and are reported in one note. BIMCraft has no area element, so IR `area` elements are skipped with a warning.
 
-2D drawings and annotation types (Scene/BIM IR v0.4): pass `--drawings` to `bimmux pull` or `bimmux bimcraft read` to include top-level `annotation_types[]` (`text`, `line_pattern`, `line_style`, `fill_pattern`, `filled_region`) and `drawings` (views: `floor_plan`, `ceiling_plan`, `section`, `elevation`, `detail`, `drafting`, `sheet`; items: `text_note`, `detail_line`, `filled_region`, `revision_cloud`, `tag`, `spot`, `dimension`, `viewport`, `annotation_symbol`). Drawings are tracked under `<source.id>#drawings`, adopted primary plans are never renamed, re-cropped, or pruned, sheets with untracked viewports or annotations are never pruned, and drawing pruning (`bimmux apply --prune` or `bimmux bimcraft write --prune-drawings`) runs only when `drawings.complete` is `true` and zero drawing items failed.
+2D drawings and annotation types (Scene/BIM IR v0.4): pass `--drawings` to `bimmux pull`, `bimmux bimcraft read`, or `bimmux watch` to include top-level `annotation_types[]` (`text`, `line_pattern`, `line_style`, `fill_pattern`, `filled_region`) and `drawings` (views: `floor_plan`, `ceiling_plan`, `section`, `elevation`, `detail`, `drafting`, `sheet`; items: `text_note`, `detail_line`, `filled_region`, `revision_cloud`, `tag`, `spot`, `dimension`, `viewport`, `annotation_symbol`). Drawings are tracked under `<source.id>#drawings`, adopted primary plans are never renamed, re-cropped, or pruned, sheets with untracked viewports or annotations are never pruned, and drawing pruning (`bimmux apply --prune` or `bimmux bimcraft write --prune-drawings`) runs only when `drawings.complete` is `true` and zero drawing items failed.
 
 When running `bimmux bimcraft read --verify` without `--verify-glb`, `bimmux-bimcraft` looks for `bimcraft-cli` in `--bimcraft-cli`, then in the `BIMCRAFT_CLI` environment variable, then on `PATH`. Curtain wall user parameters whose names start with `mullion__`, `panel__`, or `panel__<type>__` are mapped to `curtain.mullion_parameters`, `curtain.panel_parameters`, and `curtain.panel_parameters_by_type` without the prefix, and restored with those prefixes on `bimmux bimcraft write`. BIMCraft allows only letters, digits, `_`, and spaces in a parameter name, so in `<type>` write `plus` for `+`, `minus` for `-`, and `_` for any other character.
 
@@ -172,12 +173,25 @@ Missing or unreadable files, or a property sets file with no `PropertySet:` line
 Revit writes elements of the class `IfcExternalSpatialElement` (site boundaries) to the IFC4 Reference View as `IfcBuildingElementProxy` and skips their property sets. `bimmux export` puts the class and the sets back; all other elements keep exactly the sets of your file.
 
 ### 6. MCP Server (`bimmux mcp`)
-For hosts without a shell. The `bimmux_sync` tool runs `plan` or `apply` from an IR file (`ir_path`) or a producer command (`producer_cmd`):
+For hosts without a shell. Exposes 4 compact tools (`bimmux_status`, `bimmux_sync`, `bimmux_inspect`, `bimmux_export`) without pushing raw geometry arrays through LLM context:
+
+- **`bimmux_sync`** runs `plan` or `apply` from an IR or `.bimc` file (`ir_path`, with `drawings: true` to include IR v0.4 drawings from `.bimc`) or a producer command (`producer_cmd`). Supports `only`, `prune`, `fallback_types`, `no_annotations`, `colors`, `batch_seconds`, `timeout_ms`, and `shared_params`:
 
 ```json
-{ "mode": "apply", "ir_path": "model.ir.json", "target": "2026", "doc": "MyModel", "only": ["wall/*"] }
+{ "mode": "apply", "ir_path": "model.ir.json", "target": "2026", "doc": "MyModel", "only": ["wall/*"], "no_annotations": true, "batch_seconds": 30, "timeout_ms": 120000 }
 ```
 `doc` is required for `apply`, `only` works like `--only`, and `target.mode` in `.bimmux/project.yaml` applies as above (with `producer_cmd`, to the server's current directory).
+
+- **`bimmux_inspect`** covers read-only verification and analysis across 10 modes:
+  - `audit` (`profile: "standard" | "bim-ready"`, `fail_on`, `prev_ir_path`)
+  - `render` (headless PNG with `view`, `section`, `plan_cut`, `crop`, `show_zones`, `clash`, `size`, `theme`, `ortho`)
+  - `inspect_6view` and `revit_capture`
+  - `pull` (`catalog: true` or out-of-band IR/drawings written to `out_path` with `drawings`, `categories`, `tracked_only`, `include_links`, `quantities`, `origin`)
+  - `clash` (offline `ir_path`, `set_a`/`set_b`, incremental `base_ir_path`, live `revit: true`, `gaps`, `bcf_path`/`html_path`/`csv_path`)
+  - `verify` (3D geometry verification and/or standalone live `drawing_qa` RPC R1–R7 via `drawings: true`, `origin`, `bbox_tol_mm`, `volume_tol_pct`, `no_materials`, `timeout_ms`)
+  - `metrics` (`preset`, `prev_ir_path`, `source_scope`, `only`, `no_keys`, `fail_on`)
+  - `zones` (`bimmux zones derive` written out-of-band to `out_path` with `filter`, `gross_scheme`, `net_scheme`, `only_gross`, `only_net`, `above_grade_only`)
+  - `guard` (read-only `bimmux guard status`)
 
 ### 7. Multi-3D Adapters, Optional IDS 1.0 Check & Logs
 ```powershell

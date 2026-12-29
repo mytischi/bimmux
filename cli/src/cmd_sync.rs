@@ -2400,11 +2400,11 @@ mod tests {
             .unwrap_err()
         };
         let watch_apply = || {
-            crate::cmd_misc::run_watch(
-                &cli, &ir_path, None, true, false, false, 500, &[], true, None, false, &[], true,
-                None,
-            )
-            .unwrap_err()
+            let mut opts = crate::cmd_misc::WatchOptions::new(&ir_path);
+            opts.apply = true;
+            opts.no_auto_map = true;
+            opts.once = true;
+            crate::cmd_misc::run_watch(&cli, &opts).unwrap_err()
         };
 
         set_mode("read_only");

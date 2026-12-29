@@ -68,6 +68,126 @@ def test_bimcraft_pyaddin_script_names_match_bimcraft_rule():
         )
 
 
+def test_pyaddin_sync_unwraps_rpc_envelope_with_drawings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Sync PyAddin must unwrap `result` and `error` from bimmux plan/apply --json RPC envelopes."""
+    import importlib.util
+    import sys
+    import types
+
+    bimc_file = tmp_path / "sample.bimc"
+    bimc_file.write_text("{}", encoding="utf-8")
+
+    selected_ids: list[list[int]] = []
+    fake_bc = types.ModuleType("bimcraft")
+    fake_bc.project_info = lambda: {"path": str(bimc_file)}
+    fake_bc.select = lambda ids: selected_ids.append(list(ids))
+    fake_bc.selection = lambda: []
+    monkeypatch.setitem(sys.modules, "bimcraft", fake_bc)
+
+    spec = importlib.util.spec_from_file_location("bimmux_sync_pyaddin", PYADDIN_PATH)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    monkeypatch.setattr(mod, "_find_bimmux", lambda: "bimmux")
+
+    recorded_cmds: list[list[str]] = []
+
+    def _run_with_envelope(sync_returncode: int, sync_stdout: str):
+        recorded_cmds.clear()
+
+        def fake_run(cmd, **kwargs):
+            recorded_cmds.append(list(cmd))
+            if cmd[1:3] == ["bimcraft", "read"]:
+                out_idx = cmd.index("--out") + 1
+                Path(cmd[out_idx]).write_text(
+                    json.dumps(
+                        {
+                            "schema_version": "0.4",
+                            "elements": [
+                                {"sync_key": "wall/W1", "extensions": {"bimcraft_id": 42}},
+                            ],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout=json.dumps(
+                        {
+                            "ok": True,
+                            "schema_version": "0.4",
+                            "elements": 1,
+                            "family_definitions": 0,
+                            "system_types": 1,
+                            "drawing_views": 2,
+                            "drawing_items": 5,
+                        }
+                    ),
+                    stderr="",
+                )
+            return subprocess.CompletedProcess(cmd, sync_returncode, stdout=sync_stdout, stderr="")
+
+        monkeypatch.setattr(mod.subprocess, "run", fake_run)
+
+    # 1. Plan mode with wrapped RPC envelope and drawings=True
+    plan_envelope = json.dumps(
+        {
+            "id": 1,
+            "ok": True,
+            "latency_ms": 12.5,
+            "result": {
+                "document": "SampleRevitDoc",
+                "summary": {"create": 3, "update": 1, "delete": 0, "noop": 4},
+                "family_plan": [{"name": "DoorA"}],
+                "drawings": {"summary": {"create": 2, "update": 1, "delete": 0, "noop": 3}},
+            },
+        }
+    )
+    _run_with_envelope(0, plan_envelope)
+    plan_msg = mod.main(mode="plan", target="2026", drawings=True, no_annotations=True)
+    assert "--drawings" in recorded_cmds[0]
+    assert "--no-annotations" in recorded_cmds[1]
+    assert "Plan (SampleRevitDoc):" in plan_msg
+    assert "+3 create, ~1 update, -0 delete, =4 noop" in plan_msg
+    assert "families planned: 1" in plan_msg
+    assert "drawings: +2 ~1 -0 =3" in plan_msg
+
+    # 2. Apply mode with wrapped RPC envelope, drawings=True, colors=True, and failed element highlight
+    selected_ids.clear()
+    apply_envelope = json.dumps(
+        {
+            "id": 2,
+            "ok": True,
+            "latency_ms": 48.0,
+            "result": {
+                "document": "SampleRevitDoc",
+                "summary": {"created": 2, "updated": 1, "skipped": 0, "failed": 1},
+                "results": [{"sync_key": "wall/W1", "action": "failed"}],
+                "drawings": {"summary": {"created": 4, "updated": 2, "skipped": 1, "failed": 0}},
+            },
+        }
+    )
+    _run_with_envelope(5, apply_envelope)
+    apply_msg = mod.main(mode="apply", target="2026", drawings=True, colors=True)
+    assert "--colors" in recorded_cmds[1]
+    assert "Applied to Revit (SampleRevitDoc):" in apply_msg
+    assert "+2 created, ~1 updated, =0 noop, !1 failed" in apply_msg
+    assert "(drawings: +4 ~2 =1 !0)" in apply_msg
+    assert selected_ids == [[42]]
+
+    # 3. Error RPC envelope unwraps error.message
+    error_envelope = json.dumps(
+        {
+            "ok": False,
+            "error": {"code": "DOC_MISMATCH", "message": "Active document does not match."},
+        }
+    )
+    _run_with_envelope(4, error_envelope)
+    err_msg = mod.main(mode="apply", target="2026", doc="OtherDoc", drawings=True)
+    assert "bimmux apply failed (4): Active document does not match." == err_msg
+
+
 def test_schema_v03_is_valid_draft202012():
     jsonschema = pytest.importorskip("jsonschema")
     schema = json.loads(SCHEMA_V03_PATH.read_text(encoding="utf-8"))
