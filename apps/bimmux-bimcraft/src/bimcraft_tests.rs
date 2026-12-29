@@ -6149,3 +6149,461 @@ fn pr50_review_base_type_change_and_zero_inch_imperial_type_names() {
     // Top-level zero dimension must still be rejected
     assert_eq!(parse_opening_dims_from_type_name("0 x 2100"), None);
 }
+
+#[test]
+fn localized_revit_doors_and_windows_write_as_native_openings_without_base() {
+    // Regression test for localized Russian (and other non-English) Revit round-trip without --base:
+    // 1. `revit.category` ("Двери"/"Окна"/"Türen") must NOT shadow top-level BuiltInCategory
+    //    (`OST_Doors`/`OST_Windows`).
+    // 2. Localized-only capitalized Cyrillic `revit.category` ("Двери"/"Окна") must match via
+    //    Unicode `.to_lowercase()`, writing native BIMCraft "door"/"window" (NOT "component"),
+    //    while preserving opening dimensions and `flip_hand`.
+    let ir = json!({
+        "schema_version": "0.4",
+        "units": "mm",
+        "source": { "id": "revit:ru-localized-openings" },
+        "elements": [
+            { "sync_key": "lvl/1", "kind": "level", "name": "Уровень 1", "elevation": 0.0 },
+            {
+                "sync_key": "wall/south",
+                "kind": "wall",
+                "level": "Уровень 1",
+                "type_name": "Стена 200",
+                "height": 3000.0,
+                "curve": { "type": "line", "start": [0.0, 0.0, 0.0], "end": [12000.0, 0.0, 0.0] }
+            },
+            {
+                // Both language-invariant BuiltInCategory and localized Russian revit.category
+                "sync_key": "door/ru-both",
+                "kind": "family_instance",
+                "category": "OST_Doors",
+                "revit": { "category": "Двери", "unique_id": "ru-door-1" },
+                "family_name": "Дверь однопольная",
+                "type_name": "0900 x 2100 мм",
+                "host_sync_key": "wall/south",
+                "level": "Уровень 1",
+                "location": [2000.0, 0.0, 0.0],
+                "facing": [0.0, 1.0, 0.0],
+                "hand": [1.0, 0.0, 0.0],
+                "parameters": { "Ширина": 910.0, "Высота": 2110.0 }
+            },
+            {
+                // Both language-invariant BuiltInCategory and localized Russian revit.category
+                "sync_key": "win/ru-both",
+                "kind": "family_instance",
+                "category": "OST_Windows",
+                "revit": { "category": "Окна", "unique_id": "ru-win-1" },
+                "family_name": "Окно глухое",
+                "type_name": "1200 x 1500 мм",
+                "host_sync_key": "wall/south",
+                "level": "Уровень 1",
+                "location": [4500.0, 0.0, 880.0],
+                "sill_height": 880.0,
+                "facing": [0.0, 1.0, 0.0],
+                "hand": [-1.0, 0.0, 0.0],
+                "parameters": { "Ширина": 1220.0, "Высота": 1520.0, "Высота нижнего бруса": 880.0 }
+            },
+            {
+                // Localized-only capitalized Cyrillic revit.category (no top-level category)
+                "sync_key": "door/ru-only",
+                "kind": "family_instance",
+                "revit": { "category": "Двери", "unique_id": "ru-door-2" },
+                "family_name": "Дверь входная",
+                "type_name": "1000 x 2200 мм",
+                "host_sync_key": "wall/south",
+                "level": "Уровень 1",
+                "location": [7000.0, 0.0, 0.0],
+                "facing": [0.0, 1.0, 0.0],
+                "hand": [-1.0, 0.0, 0.0]
+            },
+            {
+                // Localized-only capitalized Cyrillic revit.category (no top-level category)
+                "sync_key": "win/ru-only",
+                "kind": "family_instance",
+                "revit": { "category": "Окна", "unique_id": "ru-win-2" },
+                "family_name": "Окно поворотное",
+                "type_name": "1400 x 1600 мм",
+                "host_sync_key": "wall/south",
+                "level": "Уровень 1",
+                "location": [9000.0, 0.0, 850.0],
+                "sill_height": 850.0,
+                "facing": [0.0, 1.0, 0.0],
+                "hand": [1.0, 0.0, 0.0]
+            },
+            {
+                // Non-English/non-Russian locale with language-invariant OST_Doors
+                "sync_key": "door/de-both",
+                "kind": "family_instance",
+                "category": "OST_Doors",
+                "revit": { "category": "Türen", "unique_id": "de-door-1" },
+                "family_name": "Einzeltür",
+                "type_name": "0850 x 2050 mm",
+                "host_sync_key": "wall/south",
+                "level": "Уровень 1",
+                "location": [10800.0, 0.0, 0.0],
+                "facing": [0.0, 1.0, 0.0],
+                "hand": [1.0, 0.0, 0.0]
+            }
+        ]
+    });
+
+    let res = convert_ir_to_bimc_project_with_diagnostics(&ir, None, None).unwrap();
+    let elems = res.project["elements"].as_object().unwrap();
+
+    // None of the five hosted openings may fall back to "component"
+    assert!(
+        !elems.values().any(|el| el["category"] == "component"),
+        "localized doors/windows must not be written as components: {elems:#?}"
+    );
+
+    let find_at_offset = |want_offset: f64| -> &Value {
+        elems
+            .values()
+            .find(|el| {
+                el.get("offset")
+                    .and_then(Value::as_f64)
+                    .is_some_and(|off| (off - want_offset).abs() < 1.0)
+            })
+            .unwrap_or_else(|| panic!("missing opening at offset {want_offset}"))
+    };
+
+    let d_ru_both = find_at_offset(2000.0);
+    assert_eq!(d_ru_both["category"], "door");
+    assert_eq!(d_ru_both["flip_hand"], true);
+
+    let w_ru_both = find_at_offset(4500.0);
+    assert_eq!(w_ru_both["category"], "window");
+    assert_eq!(w_ru_both["flip_hand"], false);
+    assert!((w_ru_both["sill"].as_f64().unwrap() - 880.0).abs() < 1e-6);
+
+    let d_ru_only = find_at_offset(7000.0);
+    assert_eq!(d_ru_only["category"], "door");
+    assert_eq!(d_ru_only["flip_hand"], false);
+
+    let w_ru_only = find_at_offset(9000.0);
+    assert_eq!(w_ru_only["category"], "window");
+    assert_eq!(w_ru_only["flip_hand"], true);
+    assert!((w_ru_only["sill"].as_f64().unwrap() - 850.0).abs() < 1e-6);
+
+    let d_de_both = find_at_offset(10800.0);
+    assert_eq!(d_de_both["category"], "door");
+    assert_eq!(d_de_both["flip_hand"], true);
+
+    // Dimensions are preserved in BIMCraft opening types
+    let door_types = res.project["types"]["door"].as_object().unwrap();
+    let win_types = res.project["types"]["window"].as_object().unwrap();
+
+    assert!((door_types["0900 x 2100 мм"]["width"].as_f64().unwrap() - 910.0).abs() < 1e-6);
+    assert!((door_types["0900 x 2100 мм"]["height"].as_f64().unwrap() - 2110.0).abs() < 1e-6);
+    assert!((door_types["1000 x 2200 мм"]["width"].as_f64().unwrap() - 1000.0).abs() < 1e-6);
+    assert!((door_types["1000 x 2200 мм"]["height"].as_f64().unwrap() - 2200.0).abs() < 1e-6);
+    assert!((door_types["0850 x 2050 mm"]["width"].as_f64().unwrap() - 850.0).abs() < 1e-6);
+    assert!((door_types["0850 x 2050 mm"]["height"].as_f64().unwrap() - 2050.0).abs() < 1e-6);
+
+    assert!((win_types["1200 x 1500 мм"]["width"].as_f64().unwrap() - 1220.0).abs() < 1e-6);
+    assert!((win_types["1200 x 1500 мм"]["height"].as_f64().unwrap() - 1520.0).abs() < 1e-6);
+    assert!((win_types["1200 x 1500 мм"]["sill"].as_f64().unwrap() - 880.0).abs() < 1e-6);
+    assert!((win_types["1400 x 1600 мм"]["width"].as_f64().unwrap() - 1400.0).abs() < 1e-6);
+    assert!((win_types["1400 x 1600 мм"]["height"].as_f64().unwrap() - 1600.0).abs() < 1e-6);
+
+    assert!(
+        !res.diagnostics
+            .iter()
+            .any(|d| d["code"] == "BIMCRAFT_OPENING_DIMS_FALLBACK"),
+        "unexpected opening dims fallback warning: {:?}",
+        res.diagnostics
+    );
+}
+
+#[test]
+fn wall_and_floor_type_thickness_resolution_and_fallback_warning() {
+    // N1 regression test:
+    // 1. Wall with `thickness_mm: 150.0` writes `types.wall["Generic - 150mm"].thickness == 150.0`
+    //    even when a second wall sharing the same type omits `thickness_mm`.
+    // 2. Floor with `thickness_mm: 400.0` writes `400.0`, and floor backed by `system_types[]`
+    //    writes `320.0`.
+    // 3. Floor without `thickness_mm` or `system_types[]` parses `400.0` from `"Generic Floor - 400mm"`
+    //    (plus Cyrillic `"Плита 250 мм"` -> `250.0` and Imperial `"Deck - 12\""` -> `304.8`).
+    // 4. Unparseable wall/floor types without thickness fall back to `200.0` AND emit
+    //    `BIMCRAFT_TYPE_THICKNESS_FALLBACK` warnings naming `kind`, `type_name`, and `200.0`.
+    let rect_loop = |x0: f64, y0: f64, x1: f64, y1: f64| {
+        json!([
+            { "type": "line", "start": [x0, y0, 0.0], "end": [x1, y0, 0.0] },
+            { "type": "line", "start": [x1, y0, 0.0], "end": [x1, y1, 0.0] },
+            { "type": "line", "start": [x1, y1, 0.0], "end": [x0, y1, 0.0] },
+            { "type": "line", "start": [x0, y1, 0.0], "end": [x0, y0, 0.0] }
+        ])
+    };
+
+    let ir = json!({
+        "schema_version": "0.4",
+        "units": "mm",
+        "source": { "id": "revit:n1-thickness-audit" },
+        "system_types": [
+            { "kind": "floor", "name": "Sys Slab Custom", "thickness_mm": 320.0 }
+        ],
+        "elements": [
+            { "sync_key": "lvl/1", "kind": "level", "name": "Level 1", "elevation": 0.0 },
+            {
+                // First wall of shared type omits thickness_mm; second supplies 150.0 -> must resolve 150.0!
+                "sync_key": "wall/p1",
+                "kind": "wall",
+                "level": "Level 1",
+                "type_name": "Generic - 150mm",
+                "height": 3000.0,
+                "curve": { "type": "line", "start": [0.0, 0.0, 0.0], "end": [4000.0, 0.0, 0.0] }
+            },
+            {
+                "sync_key": "wall/p2",
+                "kind": "wall",
+                "level": "Level 1",
+                "type_name": "Generic - 150mm",
+                "thickness_mm": 150.0,
+                "height": 3000.0,
+                "curve": { "type": "line", "start": [0.0, 2000.0, 0.0], "end": [4000.0, 2000.0, 0.0] }
+            },
+            {
+                // Explicit thickness_mm overrides any name number
+                "sync_key": "wall/p3",
+                "kind": "wall",
+                "level": "Level 1",
+                "type_name": "Partition Named",
+                "thickness_mm": 125.0,
+                "height": 3000.0,
+                "curve": { "type": "line", "start": [0.0, 4000.0, 0.0], "end": [4000.0, 4000.0, 0.0] }
+            },
+            {
+                // Unparseable wall name without thickness -> fallback 200.0 + warning
+                "sync_key": "wall/unknown",
+                "kind": "wall",
+                "level": "Level 1",
+                "type_name": "Mystery Partition C25",
+                "height": 3000.0,
+                "curve": { "type": "line", "start": [0.0, 6000.0, 0.0], "end": [4000.0, 6000.0, 0.0] }
+            },
+            {
+                // Floor with explicit thickness_mm
+                "sync_key": "floor/explicit",
+                "kind": "floor",
+                "level": "Level 1",
+                "type_name": "Explicit Slab",
+                "thickness_mm": 400.0,
+                "boundary": rect_loop(0.0, 0.0, 3000.0, 3000.0)
+            },
+            {
+                // Floor backed by system_types[]
+                "sync_key": "floor/systype",
+                "kind": "floor",
+                "level": "Level 1",
+                "type_name": "Sys Slab Custom",
+                "boundary": rect_loop(4000.0, 0.0, 7000.0, 3000.0)
+            },
+            {
+                // Floor without thickness_mm -> parsed from type name "Generic Floor - 400mm"
+                "sync_key": "floor/parsed-en",
+                "kind": "floor",
+                "level": "Level 1",
+                "type_name": "Generic Floor - 400mm",
+                "boundary": rect_loop(8000.0, 0.0, 11000.0, 3000.0)
+            },
+            {
+                // Floor without thickness_mm -> parsed from Cyrillic type name "Плита 250 мм"
+                "sync_key": "floor/parsed-ru",
+                "kind": "floor",
+                "level": "Level 1",
+                "type_name": "Плита 250 мм",
+                "boundary": rect_loop(12000.0, 0.0, 15000.0, 3000.0)
+            },
+            {
+                // Floor without thickness_mm -> parsed from Imperial type name "Deck - 12\""
+                "sync_key": "floor/parsed-in",
+                "kind": "floor",
+                "level": "Level 1",
+                "type_name": "Deck - 12\"",
+                "boundary": rect_loop(16000.0, 0.0, 19000.0, 3000.0)
+            },
+            {
+                // Unparseable floor name without thickness -> fallback 200.0 + warning
+                "sync_key": "floor/unknown",
+                "kind": "floor",
+                "level": "Level 1",
+                "type_name": "Custom Slab Type 2",
+                "boundary": rect_loop(20000.0, 0.0, 23000.0, 3000.0)
+            }
+        ]
+    });
+
+    let res = convert_ir_to_bimc_project_with_diagnostics(&ir, None, None).unwrap();
+    let wall_types = res.project["types"]["wall"].as_object().unwrap();
+    let floor_types = res.project["types"]["floor"].as_object().unwrap();
+
+    assert!((wall_types["Generic - 150mm"]["thickness"].as_f64().unwrap() - 150.0).abs() < 1e-6);
+    assert!((wall_types["Partition Named"]["thickness"].as_f64().unwrap() - 125.0).abs() < 1e-6);
+    assert!((wall_types["Mystery Partition C25"]["thickness"].as_f64().unwrap() - 200.0).abs() < 1e-6);
+
+    assert!((floor_types["Explicit Slab"]["thickness"].as_f64().unwrap() - 400.0).abs() < 1e-6);
+    assert!((floor_types["Sys Slab Custom"]["thickness"].as_f64().unwrap() - 320.0).abs() < 1e-6);
+    assert!((floor_types["Generic Floor - 400mm"]["thickness"].as_f64().unwrap() - 400.0).abs() < 1e-6);
+    assert!((floor_types["Плита 250 мм"]["thickness"].as_f64().unwrap() - 250.0).abs() < 1e-6);
+    assert!((floor_types["Deck - 12\""]["thickness"].as_f64().unwrap() - 304.8).abs() < 1e-6);
+    assert!((floor_types["Custom Slab Type 2"]["thickness"].as_f64().unwrap() - 200.0).abs() < 1e-6);
+
+    let fb_warns: Vec<&Value> = res
+        .diagnostics
+        .iter()
+        .filter(|d| d["code"] == "BIMCRAFT_TYPE_THICKNESS_FALLBACK" && d["level"] == "warn")
+        .collect();
+    assert_eq!(
+        fb_warns.len(),
+        2,
+        "only the 2 unparseable types should emit BIMCRAFT_TYPE_THICKNESS_FALLBACK: {fb_warns:#?}"
+    );
+    assert!(fb_warns.iter().any(|d| {
+        d["metrics"]["kind"] == "wall"
+            && d["metrics"]["type_name"] == "Mystery Partition C25"
+            && (d["metrics"]["fallback_mm"].as_f64().unwrap() - 200.0).abs() < 1e-6
+    }));
+    assert!(fb_warns.iter().any(|d| {
+        d["metrics"]["kind"] == "floor"
+            && d["metrics"]["type_name"] == "Custom Slab Type 2"
+            && (d["metrics"]["fallback_mm"].as_f64().unwrap() - 200.0).abs() < 1e-6
+    }));
+
+    // Existing --base thickness is preserved when IR omits thickness_mm and system_types
+    let base = json!({
+        "uid": 91001,
+        "types": {
+            "floor": { "Custom Slab Type 2": { "thickness": 275.0 } }
+        },
+        "library": {
+            "1": { "kind": "type:floor", "name": "Custom Slab Type 2", "guid": "ft-275" }
+        },
+        "elements": {
+            "10": { "guid": "lvl-1", "category": "level", "name": "Level 1", "elevation": 0.0 }
+        }
+    });
+    let ir_base = json!({
+        "schema_version": "0.4",
+        "units": "mm",
+        "source": { "id": "revit:n1-base-preserve" },
+        "elements": [
+            { "sync_key": "lvl/1", "kind": "level", "name": "Level 1", "elevation": 0.0 },
+            {
+                "sync_key": "floor/base",
+                "kind": "floor",
+                "level": "Level 1",
+                "type_name": "Custom Slab Type 2",
+                "boundary": rect_loop(0.0, 0.0, 3000.0, 3000.0)
+            }
+        ]
+    });
+    let res_base = convert_ir_to_bimc_project_with_diagnostics(&ir_base, Some(base), None).unwrap();
+    assert!(
+        (res_base.project["types"]["floor"]["Custom Slab Type 2"]["thickness"].as_f64().unwrap()
+            - 275.0)
+            .abs()
+            < 1e-6
+    );
+    assert!(
+        !res_base
+            .diagnostics
+            .iter()
+            .any(|d| d["code"] == "BIMCRAFT_TYPE_THICKNESS_FALLBACK"),
+        "existing --base thickness must not emit fallback warning"
+    );
+
+    // PR #52 review Findings 1 & 2:
+    // - 2D W x H pairs (Revit ceiling grids, tiles, imperial pairs) must NEVER parse their second
+    //   dimension as thickness, while words ending in 'x' ("Box 200mm") still parse.
+    // - Kind-specific fallbacks must hold: ceiling => 20.0 mm, roof => 300.0 mm, wall/floor => 200.0 mm.
+    for pair_name in [
+        "600 x 600mm Grid",
+        "600 x 1200mm Grid",
+        "2' x 4' ACT System",
+        "Tile 300mm x 600mm",
+        "Floor 200mm x 300mm",
+        "Grid 600 × 600mm",
+        "Grid 600 * 600mm",
+    ] {
+        assert_eq!(
+            parse_thickness_from_type_name(pair_name),
+            None,
+            "2D dimension pair '{pair_name}' must not be parsed as thickness"
+        );
+    }
+    assert_eq!(parse_thickness_from_type_name("Box 200mm"), Some(200.0));
+    assert_eq!(
+        parse_thickness_from_type_name("Generic Floor - 400mm"),
+        Some(400.0)
+    );
+
+    let ir_ceil_roof = json!({
+        "schema_version": "0.4",
+        "units": "mm",
+        "source": { "id": "revit:n1-ceil-roof-fallback" },
+        "system_types": [
+            { "kind": "ceiling", "name": "600 x 1200mm Grid" },
+            { "kind": "roof", "name": "Unlabeled Pitched Roof" }
+        ],
+        "elements": [
+            { "sync_key": "lvl/1", "kind": "level", "name": "Level 1", "elevation": 0.0 },
+            {
+                "sync_key": "ceil/grid-1",
+                "kind": "ceiling",
+                "level": "Level 1",
+                "type_name": "600 x 600mm Grid",
+                "offset": 2700.0,
+                "boundary": rect_loop(0.0, 0.0, 4000.0, 4000.0)
+            },
+            {
+                "sync_key": "ceil/grid-2",
+                "kind": "ceiling",
+                "level": "Level 1",
+                "type_name": "600 x 1200mm Grid",
+                "offset": 2700.0,
+                "boundary": rect_loop(5000.0, 0.0, 9000.0, 4000.0)
+            },
+            {
+                "sync_key": "roof/plain",
+                "kind": "roof",
+                "level": "Level 1",
+                "type_name": "Unlabeled Pitched Roof",
+                "boundary": rect_loop(0.0, 0.0, 4000.0, 4000.0)
+            },
+            {
+                "sync_key": "roof/direct",
+                "kind": "roof",
+                "level": "Level 1",
+                "type_name": "Generic Standing Seam",
+                "boundary": rect_loop(5000.0, 0.0, 9000.0, 4000.0)
+            }
+        ]
+    });
+    let res_cr = convert_ir_to_bimc_project_with_diagnostics(&ir_ceil_roof, None, None).unwrap();
+    let ceil_types = res_cr.project["types"]["ceiling"].as_object().unwrap();
+    let roof_types = res_cr.project["types"]["roof"].as_object().unwrap();
+    assert!((ceil_types["600 x 600mm Grid"]["thickness"].as_f64().unwrap() - 20.0).abs() < 1e-6);
+    assert!((ceil_types["600 x 1200mm Grid"]["thickness"].as_f64().unwrap() - 20.0).abs() < 1e-6);
+    assert!(
+        (roof_types["Unlabeled Pitched Roof"]["thickness"].as_f64().unwrap() - 300.0).abs() < 1e-6
+    );
+    assert!(
+        (roof_types["Generic Standing Seam"]["thickness"].as_f64().unwrap() - 300.0).abs() < 1e-6
+    );
+    let cr_warns: Vec<&Value> = res_cr
+        .diagnostics
+        .iter()
+        .filter(|d| d["code"] == "BIMCRAFT_TYPE_THICKNESS_FALLBACK" && d["level"] == "warn")
+        .collect();
+    assert_eq!(cr_warns.len(), 4, "expected 4 kind-specific fallbacks: {cr_warns:#?}");
+    assert!(cr_warns.iter().any(|d| {
+        d["metrics"]["kind"] == "ceiling"
+            && d["metrics"]["type_name"] == "600 x 600mm Grid"
+            && (d["metrics"]["fallback_mm"].as_f64().unwrap() - 20.0).abs() < 1e-6
+    }));
+    assert!(cr_warns.iter().any(|d| {
+        d["metrics"]["kind"] == "roof"
+            && d["metrics"]["type_name"] == "Generic Standing Seam"
+            && (d["metrics"]["fallback_mm"].as_f64().unwrap() - 300.0).abs() < 1e-6
+    }));
+}

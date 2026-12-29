@@ -4508,3 +4508,303 @@ fn pr50_review_rotated_site_transforms_hinge_side_vector_and_bbox_mm_axis() {
         );
     }
 }
+
+#[test]
+fn s5_titleblock_populates_project_info_drawn_checked_and_issue_date() {
+    // S5 regression test:
+    // 1. `project_info` populates `project.name` (instead of `source.id`) and writes the singleton
+    //    `category: "project"` element with `number`, `client`, etc. so BIMCraft renders
+    //    `Project Name` and `Project Number` in the starter ISO title block.
+    // 2. Both English (`Drawn By`, `Checked By`, `Sheet Issue Date`) and localized Russian
+    //    (`Разработал`, `Проверил`, `Дата утверждения листа`) sheet parameters populate
+    //    BIMCraft's sheet-scoped project parameters, `sheet.params`, and `sheet.fields["DATE"]`.
+    let ir = json!({
+        "schema_version": "0.4",
+        "units": "mm",
+        "source": { "id": "revit:verify_v3_enu" },
+        "project_info": {
+            "parameters": {
+                "Project Name": "Office Pavilion",
+                "Project Number": "PRJ-2026-07",
+                "Client Name": "City Corp",
+                "Project Status": "Schematic"
+            }
+        },
+        "elements": [
+            { "sync_key": "lvl/1", "kind": "level", "name": "Level 1", "elevation": 0.0 }
+        ],
+        "drawings": {
+            "views": [
+                {
+                    "sync_key": "revit/sheet/A101",
+                    "kind": "sheet",
+                    "number": "A101",
+                    "name": "Ground Floor Plan",
+                    "width_mm": 420.0,
+                    "height_mm": 297.0,
+                    "titleblock": { "family_name": "A3 Metric Title Block", "type_name": "A3" },
+                    "parameters": {
+                        "Drawn By": "Architect A",
+                        "Checked By": "Reviewer B",
+                        "Sheet Issue Date": "2026-06-15"
+                    }
+                },
+                {
+                    "sync_key": "revit/sheet/A102",
+                    "kind": "sheet",
+                    "number": "A102",
+                    "name": "План этажа",
+                    "width_mm": 420.0,
+                    "height_mm": 297.0,
+                    "titleblock": { "family_name": "A3 Metric Title Block", "type_name": "A3" },
+                    "parameters": {
+                        "Разработал": "Иванов И.И.",
+                        "Проверил": "Петров П.П.",
+                        "Дата утверждения листа": "2026-07-01"
+                    }
+                }
+            ],
+            "items": []
+        }
+    });
+
+    let res = convert_ir_to_bimc_project_with_diagnostics(&ir, None, None).unwrap();
+    let proj = &res.project;
+
+    // Project Name comes from project_info (NOT source.id "revit:verify_v3_enu")
+    assert_eq!(proj["name"], "Office Pavilion");
+
+    // Singleton ProjectInfo element (`category: "project"`) holds Project Number & Client Name
+    let elems = proj["elements"].as_object().unwrap();
+    let proj_infos: Vec<&Value> = elems
+        .values()
+        .filter(|e| e["category"] == "project")
+        .collect();
+    assert_eq!(proj_infos.len(), 1, "must emit exactly one project info element");
+    assert_eq!(proj_infos[0]["number"], "PRJ-2026-07");
+    assert_eq!(proj_infos[0]["client"], "City Corp");
+    assert_eq!(proj_infos[0]["status"], "Schematic");
+
+    // `Drawn By` and `Checked By` are registered as sheet-scoped project parameters
+    let pdefs = proj["parameters"].as_object().unwrap();
+    for pname in ["Drawn By", "Checked By"] {
+        let cats = pdefs[pname]["categories"].as_array().unwrap();
+        assert!(
+            cats.iter().any(|c| c == "sheet"),
+            "parameter '{pname}' must target 'sheet' category so BIMCraft title_block::values_on binds it"
+        );
+    }
+
+    // Resolve parameter GUIDs from library
+    let lib = proj["library"].as_object().unwrap();
+    let param_guid = |want_name: &str| -> String {
+        lib.values()
+            .find(|e| e["kind"] == "parameter" && e["name"] == want_name)
+            .and_then(|e| e["guid"].as_str())
+            .unwrap_or_else(|| panic!("missing library parameter entry for '{want_name}'"))
+            .to_string()
+    };
+    let drawn_guid = param_guid("Drawn By");
+    let checked_guid = param_guid("Checked By");
+
+    let sh_en = elems
+        .values()
+        .find(|e| e["category"] == "sheet" && e["number"] == "A101")
+        .expect("sheet A101");
+    assert_eq!(sh_en["params"][&drawn_guid], "Architect A");
+    assert_eq!(sh_en["params"][&checked_guid], "Reviewer B");
+    assert_eq!(sh_en["fields"]["DATE"], "2026-06-15");
+
+    let sh_ru = elems
+        .values()
+        .find(|e| e["category"] == "sheet" && e["number"] == "A102")
+        .expect("sheet A102");
+    assert_eq!(sh_ru["params"][&drawn_guid], "Иванов И.И.");
+    assert_eq!(sh_ru["params"][&checked_guid], "Петров П.П.");
+    assert_eq!(sh_ru["fields"]["DATE"], "2026-07-01");
+}
+
+#[test]
+fn s5_base_titleblock_param_binding_validates_scope_kind_and_roundtrips() {
+    // PR #52 review Finding 3:
+    // - `--base` titleblock-scoped parameters must validate `scope == "instance"` on the project
+    //   parameter, `instance == true` on the titleblock family parameter, and `kind` compatibility,
+    //   emitting `BIMCRAFT_DRAWING_SKIPPED` on mismatch.
+    // - Updating a `titleblock`-only parameter removes any stale `sheet.params` value; updating a
+    //   dual `["titleblock", "sheet"]` parameter keeps `sheet.params` in sync so round-trip
+    //   `extract_sheet` reads back the updated values rather than stale ones.
+    let base = json!({
+        "format": 22,
+        "name": "Office Base",
+        "uid": 95203,
+        "next_id": 100100,
+        "units": "mm",
+        "materials": {},
+        "types": {
+            "wall": {}, "floor": {}, "door": {}, "window": {},
+            "column": {}, "roof": {}, "ceiling": {}, "railing": {}, "toposolid": {}
+        },
+        "parameters": {
+            "Drawn By": { "kind": "text", "scope": "instance", "categories": ["titleblock"] },
+            "Checked By": { "kind": "text", "scope": "instance", "categories": ["titleblock", "sheet"] },
+            "TB Code": { "kind": "integer", "scope": "instance", "categories": ["titleblock"] },
+            "Fixed Stamp": { "kind": "text", "scope": "instance", "categories": ["titleblock"] },
+            "Type Scoped": { "kind": "text", "scope": "type", "categories": ["titleblock"] }
+        },
+        "families": {
+            "Office TB": {
+                "category": "title_block",
+                "parameters": [
+                    { "name": "Sheet Width", "kind": "length", "value": 420.0 },
+                    { "name": "Sheet Height", "kind": "length", "value": 297.0 },
+                    { "name": "Drawn By", "kind": "text", "instance": true, "value": "" },
+                    { "name": "Checked By", "kind": "text", "instance": true, "value": "" },
+                    { "name": "TB Code", "kind": "integer", "instance": true, "value": 0 },
+                    { "name": "Fixed Stamp", "kind": "text", "instance": false, "value": "ISSUED" },
+                    { "name": "Type Scoped", "kind": "text", "instance": true, "value": "" }
+                ],
+                "types": { "A3": { "Sheet Width": 420.0, "Sheet Height": 297.0 } },
+                "symbols": []
+            }
+        },
+        "library": {
+            "1": { "kind": "family", "name": "Office TB", "guid": "fam-tb" },
+            "2": { "kind": "family-type", "name": "Office TB: A3", "guid": "ft-tb-a3" },
+            "3": { "kind": "parameter", "name": "Drawn By", "guid": "p-drawn" },
+            "4": { "kind": "parameter", "name": "Checked By", "guid": "p-checked" },
+            "5": { "kind": "family-parameter", "name": "Office TB: Drawn By", "guid": "fp-drawn" },
+            "6": { "kind": "family-parameter", "name": "Office TB: Checked By", "guid": "fp-checked" }
+        },
+        "elements": {
+            "10": { "guid": "11111111-1111-5111-8111-111111111110", "category": "level", "name": "Level 1", "elevation": 0.0 },
+            "20": {
+                "guid": "11111111-1111-5111-8111-111111111120",
+                "category": "sheet",
+                "number": "A101",
+                "name": "Ground Floor",
+                "size": "A3",
+                "params": {
+                    "p-checked": "Stale Checked"
+                }
+            },
+            "21": {
+                "guid": "11111111-1111-5111-8111-111111111121",
+                "category": "annotation",
+                "view": "11111111-1111-5111-8111-111111111120",
+                "family": "fam-tb",
+                "type": "ft-tb-a3",
+                "at": [0.0, 0.0],
+                "params": {
+                    "fp-drawn": "Stale Drawn",
+                    "fp-checked": "Stale Checked"
+                }
+            }
+        }
+    });
+
+    let mut base_sidecar = DrawingSidecar::default();
+    base_sidecar.upsert(
+        "revit/sheet/A101".to_string(),
+        "sheet".to_string(),
+        "11111111-1111-5111-8111-111111111120".to_string(),
+        None,
+        None,
+    );
+
+    let ir = json!({
+        "schema_version": "0.4",
+        "units": "mm",
+        "source": { "id": "revit:tb-base-binding" },
+        "elements": [
+            { "sync_key": "lvl/1", "kind": "level", "name": "Level 1", "elevation": 0.0 }
+        ],
+        "drawings": {
+            "views": [
+                {
+                    "sync_key": "revit/sheet/A101",
+                    "kind": "sheet",
+                    "number": "A101",
+                    "name": "Ground Floor",
+                    "width_mm": 420.0,
+                    "height_mm": 297.0,
+                    "titleblock": { "family_name": "Office TB", "type_name": "A3" },
+                    "parameters": {
+                        "Drawn By": "New Architect",
+                        "Checked By": "New Reviewer",
+                        "TB Code": "not-an-integer",
+                        "Fixed Stamp": "Should Skip Type Param",
+                        "Type Scoped": "Should Skip Project Scope"
+                    }
+                }
+            ],
+            "items": []
+        }
+    });
+
+    let res = convert_ir_to_bimc_project_with_options(
+        &ir,
+        Some(base),
+        None,
+        BimcWriteOptions {
+            base_sidecar: Some(base_sidecar),
+            prune_drawings: false,
+        },
+    )
+    .unwrap();
+
+    let elems = res.project["elements"].as_object().unwrap();
+    let sheet_el = &elems["20"];
+    let tb_el = &elems["21"];
+
+    // 1. Valid titleblock instance params updated on tb_el; stale sheet.params cleaned/synced
+    assert_eq!(tb_el["params"]["fp-drawn"], "New Architect");
+    assert_eq!(tb_el["params"]["fp-checked"], "New Reviewer");
+    assert!(
+        sheet_el["params"].get("p-drawn").is_none(),
+        "titleblock-only stale sheet param must be removed: {:?}",
+        sheet_el["params"]
+    );
+    assert_eq!(
+        sheet_el["params"]["p-checked"], "New Reviewer",
+        "dual titleblock+sheet param must stay synced on sheet.params"
+    );
+
+    // 2. Invalid scope/kind params must NOT be written and must emit BIMCRAFT_DRAWING_SKIPPED
+    assert_eq!(
+        tb_el["params"].as_object().unwrap().len(),
+        2,
+        "invalid scope/kind params must not be written to tb_el.params: {:?}",
+        tb_el["params"]
+    );
+    let skipped: Vec<&Value> = res
+        .diagnostics
+        .iter()
+        .filter(|d| d["code"] == "BIMCRAFT_DRAWING_SKIPPED")
+        .collect();
+    for bad_param in ["TB Code", "Fixed Stamp", "Type Scoped"] {
+        assert!(
+            skipped.iter().any(|d| d["metrics"]["parameter"] == bad_param),
+            "expected BIMCRAFT_DRAWING_SKIPPED for '{bad_param}'; got {skipped:#?}"
+        );
+    }
+
+    // 3. Round-trip read back through convert_bimc_project_with_drawings must report updated values
+    let read_ir = convert_bimc_project_with_drawings(
+        &res.project,
+        None,
+        None,
+        "origin",
+        None,
+        false,
+        true,
+        res.sidecar.as_ref(),
+    )
+    .unwrap();
+    let views = read_ir["drawings"]["views"].as_array().unwrap();
+    let rt_sheet = views
+        .iter()
+        .find(|v| v["kind"] == "sheet" && v["number"] == "A101")
+        .expect("roundtrip sheet A101");
+    assert_eq!(rt_sheet["parameters"]["Drawn By"], "New Architect");
+    assert_eq!(rt_sheet["parameters"]["Checked By"], "New Reviewer");
+}
