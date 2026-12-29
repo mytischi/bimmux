@@ -5,6 +5,7 @@ A forgotten one makes `plan` and `apply` print a false STALE_CONVERTER_VERSION w
 
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 
@@ -20,7 +21,9 @@ VERSION_FILES = {
     "adapters/sketchup/ruby_bridge/bimmux_bridge/main.rb": r"^\s*BIMMUX_VERSION = '([^']+)'",
     "cockpit/package.json": r'^\s*"version": "([^"]+)"',
     "cockpit/src-tauri/tauri.conf.json": r'^\s*"version": "([^"]+)"',
+    "cockpit/src/api.ts": r'^\s*let version = "([^"]+)";',
     "revit-daemon/Bimmux.RevitDaemon.csproj": r"<Version>([^<]+)</Version>",
+    "revit-daemon/InstanceRegistry.cs": r'return ver != null \? .*? : "([^"]+)";',
 }
 
 
@@ -34,3 +37,10 @@ def _version(rel: str, pattern: str) -> str:
 def test_component_version_matches_cargo_toml(rel: str):
     expected = _version("Cargo.toml", r'^version = "([^"]+)"')
     assert _version(rel, VERSION_FILES[rel]) == expected
+
+
+def test_cockpit_package_lock_version_matches_cargo_toml():
+    expected = _version("Cargo.toml", r'^version = "([^"]+)"')
+    lock = json.loads((ROOT / "cockpit/package-lock.json").read_text(encoding="utf-8"))
+    assert lock.get("version") == expected
+    assert (lock.get("packages") or {}).get("", {}).get("version") == expected

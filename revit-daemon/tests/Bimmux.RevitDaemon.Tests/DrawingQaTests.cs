@@ -1140,5 +1140,23 @@ namespace Bimmux.RevitDaemon.Tests
             Assert.Equal((2500.0, 600.0), markP1);
             Assert.Equal((1000.0, -600.0), markP2);
         }
+
+        [Fact]
+        public void ComputeOrientedWallRectOverlapAreaMm2_HandlesBoundaryAlignedAndNearDegenerateEdges()
+        {
+            var rect = new Rect2D(100.0, 200.0, 300.0, 400.0);
+
+            // Nearly vertical wall grazing MinX with sub-1e-12 X delta across its edge
+            double areaNearVertical = DrawingQaEngine.ComputeOrientedWallRectOverlapAreaMm2(
+                (100.0, 150.0, 100.0 + 1e-13, 450.0), thicknessMm: 20.0, rect);
+            Assert.False(double.IsNaN(areaNearVertical) || double.IsInfinity(areaNearVertical));
+            Assert.True(areaNearVertical > 1900.0 && areaNearVertical < 2100.0, $"Expected ~2000 mm², got {areaNearVertical}");
+
+            // Nearly horizontal wall grazing MaxY with sub-1e-12 Y delta across its edge
+            double areaNearHorizontal = DrawingQaEngine.ComputeOrientedWallRectOverlapAreaMm2(
+                (50.0, 400.0, 350.0, 400.0 - 1e-13), thicknessMm: 20.0, rect);
+            Assert.False(double.IsNaN(areaNearHorizontal) || double.IsInfinity(areaNearHorizontal));
+            Assert.True(areaNearHorizontal > 1900.0 && areaNearHorizontal < 2100.0, $"Expected ~2000 mm², got {areaNearHorizontal}");
+        }
     }
 }
