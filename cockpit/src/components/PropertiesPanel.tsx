@@ -1,17 +1,28 @@
 import { useMemo, useState } from "react";
 import {
   AlertTriangle,
+  ArrowLeft,
   Check,
   ChevronDown,
+  ChevronLeft,
   ChevronRight,
   Copy,
   Crosshair,
   Search,
+  Sparkles,
   X,
 } from "lucide-react";
 import { readClashReport } from "../checks";
 import { useI18n, type MsgKey } from "../i18n";
-import type { DrawingsSummary, ProjectTabSummary, SceneElement } from "../types";
+import { aggregateCurtainAudit, filterCurtainSubparts } from "../sceneHelpers";
+import type {
+  CurtainSubpart,
+  CurtainTypeCount,
+  DrawingsSummary,
+  LossyReasonItem,
+  ProjectTabSummary,
+  SceneElement,
+} from "../types";
 import { Stat } from "./ui";
 
 const FORMAT_LABEL: Record<string, string> = {
@@ -27,9 +38,14 @@ interface Props {
   elements: SceneElement[] | null;
   storeysCount: number;
   selectedKeys: string[];
+  selectedSubpart: CurtainSubpart | null;
+  activeHighlightId: string | null;
+  lossyByElementKey: Map<string, LossyReasonItem[]>;
   clashReport: Record<string, unknown> | null;
   drawings?: DrawingsSummary | null;
   onFocusElement: (syncKey: string) => void;
+  onSelectSubpart: (parentSyncKey: string, subpartId: string | null, focus?: boolean) => void;
+  onHighlightSubparts: (highlightId: string, subpartIds: string[]) => void;
   onFocusClash: (a: string, b: string) => void;
   onDeselectKey: (syncKey: string) => void;
   onClearSelection: () => void;
@@ -162,14 +178,230 @@ function splitPropertySets(
   return { psets, instanceGeneral: instGeneral, typeGeneral, totalCount };
 }
 
+const CW_LIST_LIMIT = 24;
+
+function CurtainAuditSection({
+  title,
+  gridLabel,
+  hint,
+  subparts,
+  mullionsByType,
+  panelsByType,
+  mullionsTotal,
+  panelsTotal,
+  selectedSubpartId,
+  activeHighlightId,
+  highlightScopePrefix,
+  onSelectSubpart,
+  onHighlightSubparts,
+}: {
+  title: string;
+  gridLabel?: string;
+  hint?: string;
+  subparts: CurtainSubpart[];
+  mullionsByType: CurtainTypeCount[];
+  panelsByType: CurtainTypeCount[];
+  mullionsTotal: number;
+  panelsTotal: number;
+  selectedSubpartId: string | null;
+  activeHighlightId: string | null;
+  highlightScopePrefix: string;
+  onSelectSubpart: (parentSyncKey: string, subpartId: string | null, focus?: boolean) => void;
+  onHighlightSubparts: (highlightId: string, subpartIds: string[]) => void;
+}) {
+  const { t } = useI18n();
+  const [kindFilter, setKindFilter] = useState<"all" | "mullion" | "panel">("all");
+  const [typeFilter, setTypeFilter] = useState<string | null>(null);
+  const [query, setQuery] = useState("");
+  const [showAllRows, setShowAllRows] = useState(false);
+
+  const filtered = useMemo(
+    () => filterCurtainSubparts(subparts, kindFilter, typeFilter, query),
+    [subparts, kindFilter, typeFilter, query]
+  );
+  const visibleRows = showAllRows ? filtered : filtered.slice(0, CW_LIST_LIMIT);
+
+  const renderTypeRows = (kind: "mullion" | "panel", list: CurtainTypeCount[]) =>
+    list.map((item) => {
+      const hid = `${highlightScopePrefix}:${kind}:${item.type_name}`;
+      const highlighted = activeHighlightId === hid;
+      const filteredOn = typeFilter === item.type_name && kindFilter === kind;
+      return (
+        <div key={`${kind}:${item.type_name}`} className={`cw-type-row ${highlighted ? "active" : ""}`}>
+          <span className="swatch" style={{ background: swatchCss(item.color_rgb) }} />
+          <button
+            type="button"
+            className="cw-type-main"
+            title={t("cw.filterTypeHint")}
+            onClick={() => {
+              if (filteredOn) {
+                setTypeFilter(null);
+              } else {
+                setKindFilter(kind);
+                setTypeFilter(item.type_name);
+              }
+            }}
+          >
+            <span className="cw-type-name ellipsis">{item.type_name}</span>
+            {item.material ? <span className="cw-type-mat ellipsis">{item.material}</span> : null}
+          </button>
+          <span className="cw-type-count num">{item.count}</span>
+          <button
+            type="button"
+            className={`icon-btn sm ${highlighted ? "active" : ""}`}
+            aria-pressed={highlighted}
+            title={t("cw.highlightTypeHint", { type: item.type_name, n: item.count })}
+            aria-label={t("cw.highlightTypeHint", { type: item.type_name, n: item.count })}
+            onClick={() => onHighlightSubparts(hid, item.subpart_ids)}
+          >
+            <Sparkles size={12} />
+          </button>
+        </div>
+      );
+    });
+
+  return (
+    <section className="card cw-audit-card">
+      <div className="card-head">
+        <h2>{title}</h2>
+        <div className="cw-head-meta">
+          {gridLabel ? <span className="prop-badge mono">{gridLabel}</span> : null}
+          <span className="muted num">{subparts.length}</span>
+        </div>
+      </div>
+
+      {hint ? <p className="muted cw-hint">{hint}</p> : null}
+
+      <div className="cw-filter-tabs" role="tablist" aria-label={t("cw.filterLabel")}>
+        {(
+          [
+            ["all", `${t("cw.all")} (${subparts.length})`],
+            ["mullion", `${t("cw.mullions")} (${mullionsTotal})`],
+            ["panel", `${t("cw.panels")} (${panelsTotal})`],
+          ] as const
+        ).map(([id, label]) => (
+          <button
+            key={id}
+            type="button"
+            role="tab"
+            aria-selected={kindFilter === id && !typeFilter}
+            className={`cw-filter-tab ${kindFilter === id ? "active" : ""}`}
+            onClick={() => {
+              setKindFilter(id);
+              setTypeFilter(null);
+            }}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+
+      {(kindFilter === "all" || kindFilter === "mullion") && mullionsByType.length > 0 ? (
+        <div className="cw-type-group">
+          <div className="prop-section-label">{t("cw.mullionTypes")}</div>
+          <div className="cw-type-list">{renderTypeRows("mullion", mullionsByType)}</div>
+        </div>
+      ) : null}
+
+      {(kindFilter === "all" || kindFilter === "panel") && panelsByType.length > 0 ? (
+        <div className="cw-type-group">
+          <div className="prop-section-label">{t("cw.panelTypes")}</div>
+          <div className="cw-type-list">{renderTypeRows("panel", panelsByType)}</div>
+        </div>
+      ) : null}
+
+      {subparts.length > 10 ? (
+        <div className="prop-filter">
+          <Search size={13} aria-hidden="true" />
+          <input
+            className="input"
+            type="text"
+            value={query}
+            placeholder={t("cw.searchSubparts")}
+            aria-label={t("cw.searchSubparts")}
+            onChange={(e) => setQuery(e.target.value)}
+          />
+          {query || typeFilter ? (
+            <button
+              type="button"
+              className="icon-btn sm prop-filter-clear"
+              aria-label={t("search.clear")}
+              onClick={() => {
+                setQuery("");
+                setTypeFilter(null);
+              }}
+            >
+              <X size={12} />
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+
+      {typeFilter ? (
+        <div className="cw-active-filter">
+          <span className="muted">
+            {t("cw.filteredByType", { type: typeFilter, n: filtered.length })}
+          </span>
+          <button type="button" className="link" onClick={() => setTypeFilter(null)}>
+            {t("v.showAll")}
+          </button>
+        </div>
+      ) : null}
+
+      <div className="cw-subpart-list">
+        {visibleRows.map((sp) => {
+          const isPicked = selectedSubpartId === sp.subpart_id;
+          const loc =
+            sp.kind === "panel" && sp.cell
+              ? `(${sp.cell.column}, ${sp.cell.row})`
+              : [sp.side, sp.cell ? `(${sp.cell.column}, ${sp.cell.row})` : null]
+                  .filter(Boolean)
+                  .join(" ");
+          return (
+            <button
+              key={sp.subpart_id}
+              type="button"
+              className={`cw-subpart-row ${isPicked ? "active" : ""}`}
+              title={sp.subpart_id}
+              onClick={() => onSelectSubpart(sp.parent_sync_key, sp.subpart_id, true)}
+            >
+              <span className="swatch" style={{ background: swatchCss(sp.color_rgb) }} />
+              <span className="cw-subpart-name ellipsis">{sp.type_name}</span>
+              <span className="prop-badge">{sp.kind === "mullion" ? t("cw.mullionShort") : t("cw.panelShort")}</span>
+              {loc ? <span className="cw-subpart-loc mono muted">{loc}</span> : null}
+            </button>
+          );
+        })}
+      </div>
+
+      {filtered.length > CW_LIST_LIMIT ? (
+        <button
+          type="button"
+          className="link cw-more-btn"
+          onClick={() => setShowAllRows((v) => !v)}
+        >
+          {showAllRows
+            ? t("m.showFewer")
+            : t("m.showAll", { n: filtered.length })}
+        </button>
+      ) : null}
+    </section>
+  );
+}
+
 export function PropertiesPanel({
   project,
   elements,
   storeysCount,
   selectedKeys,
+  selectedSubpart,
+  activeHighlightId,
+  lossyByElementKey,
   clashReport,
   drawings,
   onFocusElement,
+  onSelectSubpart,
+  onHighlightSubparts,
   onFocusClash,
   onDeselectKey,
   onClearSelection,
@@ -209,9 +441,10 @@ export function PropertiesPanel({
   );
 
   const allClashes = useMemo(() => readClashReport(clashReport).clashes, [clashReport]);
+  const modelCurtainAudit = useMemo(() => aggregateCurtainAudit(elements), [elements]);
 
   // -------------------------------------------------------------------------
-  // 1. Empty state: concise model summary
+  // 1. Empty state: concise model summary (+ model-wide curtain audit if present)
   // -------------------------------------------------------------------------
   if (resolved.length === 0) {
     const modelElCount = elements
@@ -233,6 +466,25 @@ export function PropertiesPanel({
           </div>
           <p className="muted">{t("p.emptyHint")}</p>
         </section>
+
+        {modelCurtainAudit.subparts.length > 0 ? (
+          <CurtainAuditSection
+            key="cw:model"
+            title={t("cw.modelBreakdown")}
+            gridLabel={t("cw.wallsCount", { n: modelCurtainAudit.wallCount })}
+            hint={t("cw.pickHint")}
+            subparts={modelCurtainAudit.subparts}
+            mullionsByType={modelCurtainAudit.mullionsByType}
+            panelsByType={modelCurtainAudit.panelsByType}
+            mullionsTotal={modelCurtainAudit.mullionsTotal}
+            panelsTotal={modelCurtainAudit.panelsTotal}
+            selectedSubpartId={null}
+            activeHighlightId={activeHighlightId}
+            highlightScopePrefix="cw:model"
+            onSelectSubpart={onSelectSubpart}
+            onHighlightSubparts={onHighlightSubparts}
+          />
+        ) : null}
       </div>
     );
   }
@@ -412,9 +664,231 @@ export function PropertiesPanel({
   }
 
   // -------------------------------------------------------------------------
-  // 3. Single element rich property inspector
+  // 3. Single element rich property inspector (+ Curtain Sub-Element view)
   // -------------------------------------------------------------------------
   const el = resolved[0];
+  const activeSubpart =
+    selectedSubpart && selectedSubpart.parent_sync_key === el.sync_key
+      ? el.curtain_subparts?.find((s) => s.subpart_id === selectedSubpart.subpart_id) ||
+        selectedSubpart
+      : null;
+
+  const renderCopyRow = (
+    token: string,
+    label: string,
+    value: string,
+    opts: { mono?: boolean; copyText?: string } = {}
+  ) => (
+    <div key={token} className="prop-kv-row">
+      <span className="prop-k" title={label}>
+        {label}
+      </span>
+      <button
+        type="button"
+        className={`prop-v-btn ${opts.mono ? "mono" : ""}`}
+        title={copiedKey === token ? t("p.copied") : `${t("p.copyVal")}: ${value}`}
+        onClick={() => copyValue(token, opts.copyText ?? value)}
+      >
+        <span className="prop-v-text">{value}</span>
+        <span className="prop-copy-icon" aria-hidden="true">
+          {copiedKey === token ? <Check size={11} /> : <Copy size={11} />}
+        </span>
+      </button>
+    </div>
+  );
+
+  // Dedicated Curtain Sub-Element Inspector (mullion or panel)
+  if (activeSubpart) {
+    const parentSubparts = el.curtain_subparts || [];
+    const curIdx = parentSubparts.findIndex((s) => s.subpart_id === activeSubpart.subpart_id);
+    const stepSubpart = (delta: number) => {
+      if (parentSubparts.length === 0) return;
+      const next = (curIdx + delta + parentSubparts.length) % parentSubparts.length;
+      onSelectSubpart(el.sync_key, parentSubparts[next].subpart_id, false);
+    };
+    const spDims = activeSubpart.dimensions_mm || {};
+    const spDimRows: Array<{ label: string; value: string; copyRaw: string }> = [];
+    const spDimSpecs: Array<[keyof typeof spDims, MsgKey]> = [
+      ["width_mm", "p.width"],
+      ["depth_mm", "p.depth"],
+      ["thickness_mm", "p.thickness"],
+      ["height_mm", "p.height"],
+      ["length_mm", "p.length"],
+    ];
+    for (const [k, labelKey] of spDimSpecs) {
+      const v = spDims[k];
+      if (typeof v === "number" && Number.isFinite(v)) {
+        spDimRows.push({
+          label: t(labelKey),
+          value: `${formatNumber(v, 1)} ${t("p.unit.mm")}`,
+          copyRaw: String(v),
+        });
+      }
+    }
+    const wallAudit = aggregateCurtainAudit([el]);
+    const bd = el.curtain_breakdown;
+    const gridLabel = bd ? `${bd.columns} × ${bd.rows}` : undefined;
+
+    return (
+      <div className="panel-body">
+        <button
+          type="button"
+          className="cw-parent-back"
+          onClick={() => onSelectSubpart(el.sync_key, null, false)}
+        >
+          <ArrowLeft size={13} />
+          <span>{t("cw.backToParent")}</span>
+          <span className="mono muted ellipsis">{el.sync_key}</span>
+        </button>
+
+        <section className="card prop-head-card">
+          <div className="prop-header">
+            <span
+              className="swatch prop-swatch-lg"
+              style={{ background: swatchCss(activeSubpart.color_rgb || el.color_rgb) }}
+            />
+            <div className="prop-header-text">
+              <div className="prop-title" title={activeSubpart.type_name}>
+                {activeSubpart.type_name}
+              </div>
+              <div className="prop-sub">
+                <span className="prop-badge">
+                  {activeSubpart.kind === "mullion" ? t("cw.kindMullion") : t("cw.kindPanel")}
+                </span>
+                {activeSubpart.side ? <span className="prop-badge mono">{activeSubpart.side}</span> : null}
+                {activeSubpart.cell ? (
+                  <span className="mono">
+                    ({activeSubpart.cell.column}, {activeSubpart.cell.row})
+                  </span>
+                ) : null}
+              </div>
+            </div>
+            <div className="prop-header-actions">
+              {parentSubparts.length > 1 ? (
+                <>
+                  <button
+                    type="button"
+                    className="icon-btn sm"
+                    title={t("cw.prevSubpart")}
+                    aria-label={t("cw.prevSubpart")}
+                    onClick={() => stepSubpart(-1)}
+                  >
+                    <ChevronLeft size={14} />
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-btn sm"
+                    title={t("cw.nextSubpart")}
+                    aria-label={t("cw.nextSubpart")}
+                    onClick={() => stepSubpart(1)}
+                  >
+                    <ChevronRight size={14} />
+                  </button>
+                </>
+              ) : null}
+              <button
+                type="button"
+                className="icon-btn sm"
+                title={t("p.focus")}
+                aria-label={t("p.focus")}
+                onClick={() => onSelectSubpart(el.sync_key, activeSubpart.subpart_id, true)}
+              >
+                <Crosshair size={14} />
+              </button>
+              <button
+                type="button"
+                className="icon-btn sm"
+                title={copiedKey === "sp-id" ? t("p.copied") : t("p.copyId")}
+                aria-label={t("p.copyId")}
+                onClick={() => copyValue("sp-id", activeSubpart.subpart_id)}
+              >
+                {copiedKey === "sp-id" ? <Check size={13} /> : <Copy size={13} />}
+              </button>
+            </div>
+          </div>
+        </section>
+
+        <section className="card">
+          <div className="card-head">
+            <h2>{t("cw.subpartProps")}</h2>
+            {curIdx >= 0 ? (
+              <span className="muted num">
+                {curIdx + 1} / {parentSubparts.length}
+              </span>
+            ) : null}
+          </div>
+          <div className="prop-kv-list">
+            {renderCopyRow(
+              "sp-kind",
+              t("cw.subpartKind"),
+              activeSubpart.kind === "mullion" ? t("cw.kindMullion") : t("cw.kindPanel")
+            )}
+            {renderCopyRow("sp-type", t("p.type"), activeSubpart.type_name)}
+            {activeSubpart.material
+              ? renderCopyRow("sp-mat", t("p.material"), activeSubpart.material)
+              : null}
+            {activeSubpart.orientation
+              ? renderCopyRow("sp-ori", t("cw.orientation"), activeSubpart.orientation)
+              : null}
+            {activeSubpart.side
+              ? renderCopyRow("sp-side", t("cw.gridSide"), activeSubpart.side)
+              : null}
+            {activeSubpart.cell
+              ? renderCopyRow(
+                  "sp-cell",
+                  t("cw.cell"),
+                  `(${activeSubpart.cell.column}, ${activeSubpart.cell.row})`,
+                  { mono: true }
+                )
+              : null}
+            <div className="prop-kv-row">
+              <span className="prop-k">{t("cw.parentWall")}</span>
+              <button
+                type="button"
+                className="prop-link-btn mono"
+                onClick={() => onSelectSubpart(el.sync_key, null, false)}
+              >
+                {el.sync_key}
+              </button>
+            </div>
+            {renderCopyRow("sp-subid", t("cw.subpartId"), activeSubpart.subpart_id, { mono: true })}
+          </div>
+        </section>
+
+        {spDimRows.length > 0 ? (
+          <section className="card">
+            <div className="card-head">
+              <h2>{t("p.dimensions")}</h2>
+            </div>
+            <div className="prop-kv-list">
+              {spDimRows.map((d, idx) =>
+                renderCopyRow(`sp-dim-${idx}`, d.label, d.value, { mono: true, copyText: d.copyRaw })
+              )}
+            </div>
+          </section>
+        ) : null}
+
+        {wallAudit.subparts.length > 0 ? (
+          <CurtainAuditSection
+            key={`cw:${el.sync_key}`}
+            title={t("cw.wallBreakdown")}
+            gridLabel={gridLabel}
+            subparts={wallAudit.subparts}
+            mullionsByType={wallAudit.mullionsByType}
+            panelsByType={wallAudit.panelsByType}
+            mullionsTotal={wallAudit.mullionsTotal}
+            panelsTotal={wallAudit.panelsTotal}
+            selectedSubpartId={activeSubpart.subpart_id}
+            activeHighlightId={activeHighlightId}
+            highlightScopePrefix={`cw:${el.sync_key}`}
+            onSelectSubpart={onSelectSubpart}
+            onHighlightSubparts={onHighlightSubparts}
+          />
+        ) : null}
+      </div>
+    );
+  }
+
   const title = el.name || el.type_name || el.sync_key;
   const primaryId = el.ifc_guid || el.unique_id || el.revit?.unique_id || el.sync_key;
   const subtitleParts = [
@@ -444,6 +918,11 @@ export function PropertiesPanel({
     .join(" / ") || (el.kind ? el.kind.replace(/_/g, " ") : "");
 
   const elClashes = allClashes.filter((c) => c.a === el.sync_key || c.b === el.sync_key);
+  const elLossyReasons = lossyByElementKey.get(el.sync_key) || [];
+  const wallCurtainSubparts = Array.isArray(el.curtain_subparts) ? el.curtain_subparts : [];
+  const wallCurtainAudit =
+    wallCurtainSubparts.length > 0 ? aggregateCurtainAudit([el]) : null;
+  const meshPartsMeta = Array.isArray(el.mesh_parts_meta) ? el.mesh_parts_meta : [];
 
   // Dimensions & Quantities
   const dimRows: Array<{ label: string; value: string; copyRaw: string }> = [];
@@ -537,30 +1016,6 @@ export function PropertiesPanel({
   const annotations = el.annotations || [];
   const hostKey = el.host_sync_key && elMap.has(el.host_sync_key) ? el.host_sync_key : "";
 
-  const renderCopyRow = (
-    token: string,
-    label: string,
-    value: string,
-    opts: { mono?: boolean; copyText?: string } = {}
-  ) => (
-    <div key={token} className="prop-kv-row">
-      <span className="prop-k" title={label}>
-        {label}
-      </span>
-      <button
-        type="button"
-        className={`prop-v-btn ${opts.mono ? "mono" : ""}`}
-        title={copiedKey === token ? t("p.copied") : `${t("p.copyVal")}: ${value}`}
-        onClick={() => copyValue(token, opts.copyText ?? value)}
-      >
-        <span className="prop-v-text">{value}</span>
-        <span className="prop-copy-icon" aria-hidden="true">
-          {copiedKey === token ? <Check size={11} /> : <Copy size={11} />}
-        </span>
-      </button>
-    </div>
-  );
-
   return (
     <div className="panel-body">
       {/* Header card */}
@@ -610,6 +1065,91 @@ export function PropertiesPanel({
           </div>
         </div>
       </section>
+
+      {/* Lossy / Simplified callout */}
+      {elLossyReasons.length > 0 ? (
+        <section className="card prop-lossy-card">
+          <div className="card-head">
+            <div className="prop-clash-head">
+              <AlertTriangle size={14} className="txt-warn" />
+              <h2>{t("lossy.elementCardTitle")}</h2>
+            </div>
+            <span className="prop-badge">{elLossyReasons.length}</span>
+          </div>
+          <div className="prop-lossy-list">
+            {elLossyReasons.map((lr, i) => (
+              <div key={`${lr.code}-${i}`} className="prop-lossy-row">
+                <div className="prop-lossy-head">
+                  <span>{lr.reason}</span>
+                  {lr.code && lr.code !== "LOSSY_ELEMENT" ? (
+                    <span className="prop-badge mono">{lr.code}</span>
+                  ) : null}
+                </div>
+                {lr.detail && lr.detail !== lr.reason ? (
+                  <div className="prop-lossy-detail muted">{lr.detail}</div>
+                ) : null}
+              </div>
+            ))}
+          </div>
+        </section>
+      ) : null}
+
+      {/* Curtain wall sub-part filter & breakdown */}
+      {wallCurtainAudit && wallCurtainAudit.subparts.length > 0 ? (
+        <CurtainAuditSection
+          key={`cw:${el.sync_key}`}
+          title={t("cw.wallBreakdown")}
+          gridLabel={
+            el.curtain_breakdown
+              ? `${el.curtain_breakdown.columns} × ${el.curtain_breakdown.rows}`
+              : undefined
+          }
+          hint={t("cw.pickHint")}
+          subparts={wallCurtainAudit.subparts}
+          mullionsByType={wallCurtainAudit.mullionsByType}
+          panelsByType={wallCurtainAudit.panelsByType}
+          mullionsTotal={wallCurtainAudit.mullionsTotal}
+          panelsTotal={wallCurtainAudit.panelsTotal}
+          selectedSubpartId={null}
+          activeHighlightId={activeHighlightId}
+          highlightScopePrefix={`cw:${el.sync_key}`}
+          onSelectSubpart={onSelectSubpart}
+          onHighlightSubparts={onHighlightSubparts}
+        />
+      ) : null}
+
+      {/* Multi-material DirectShape parts */}
+      {meshPartsMeta.length > 0 ? (
+        <section className="card">
+          <div className="card-head">
+            <h2>{t("p.meshParts")}</h2>
+            <span className="muted num">{meshPartsMeta.length}</span>
+          </div>
+          <div className="prop-layer-list">
+            {meshPartsMeta.map((mp) => (
+              <div key={mp.index} className="ds-part-row">
+                <span className="swatch" style={{ background: swatchCss(mp.color_rgb) }} />
+                <div className="ds-part-main">
+                  <span className="ds-part-name ellipsis">{mp.name}</span>
+                  {mp.material ? (
+                    <span className="ds-part-mat ellipsis muted">{mp.material}</span>
+                  ) : null}
+                </div>
+                <div className="ds-part-meta">
+                  {typeof mp.opacity === "number" && mp.opacity < 0.99 ? (
+                    <span className="prop-badge mono">
+                      {Math.round(mp.opacity * 100)}%
+                    </span>
+                  ) : null}
+                  {typeof mp.triangles_count === "number" && mp.triangles_count > 0 ? (
+                    <span className="mono num muted">{mp.triangles_count}Δ</span>
+                  ) : null}
+                </div>
+              </div>
+            ))}
+          </div>
+        </section>
+      ) : null}
 
       {/* Element Clashes */}
       {elClashes.length > 0 ? (

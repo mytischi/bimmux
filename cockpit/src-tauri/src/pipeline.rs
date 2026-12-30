@@ -3,6 +3,7 @@
 
 pub use bimmux_ir::paths::clean_windows_path;
 use crate::issues;
+use crate::scene_enrich;
 use crate::state::{
     bimmux_data_dir, compute_script_trust_hash, is_script_trusted, now_ms, sha256_hex, AppState,
     CachedSourceFacts, DrawingDefectSummary, DrawingSheetSummary, DrawingsSummary,
@@ -1808,13 +1809,21 @@ async fn refresh_project_with_target(
                     ..Default::default()
                 };
                 let sc = tokio::task::spawn_blocking(move || {
-                    Ok::<Value, String>(bimmux_geom::scene::ir_to_viewer_scene_with_prebuilt(
-                        &ir_c,
+                    let prepped = scene_enrich::prepare_ir_for_geometry(&ir_c);
+                    let mut out = bimmux_geom::scene::ir_to_viewer_scene_with_prebuilt(
+                        prepped.as_ref(),
                         cmp_c.as_deref(),
                         None,
                         pb_c.as_deref(),
                         &opts,
-                    ))
+                    );
+                    scene_enrich::enrich_scene_from_ir(
+                        &mut out,
+                        prepped.as_ref(),
+                        pb_c.as_deref(),
+                        &opts,
+                    );
+                    Ok::<Value, String>(out)
                 })
                 .await
                 .map_err(|e| e.to_string())??;
@@ -1892,8 +1901,9 @@ async fn refresh_project_with_target(
                     ..Default::default()
                 };
                 let bpv_res = tokio::task::spawn_blocking(move || {
+                    let prepped = scene_enrich::prepare_ir_for_geometry(&ir_c);
                     bimmux_geom::bpv1::pack_ir_to_bpv1_with_prebuilt(
-                        &ir_c,
+                        prepped.as_ref(),
                         pb_c.as_deref(),
                         &pack_opts,
                     )
@@ -1925,13 +1935,21 @@ async fn refresh_project_with_target(
                             ..Default::default()
                         };
                         let fb_scene = tokio::task::spawn_blocking(move || {
-                            bimmux_geom::scene::ir_to_viewer_scene_with_prebuilt(
-                                &ir_fb,
+                            let prepped = scene_enrich::prepare_ir_for_geometry(&ir_fb);
+                            let mut out = bimmux_geom::scene::ir_to_viewer_scene_with_prebuilt(
+                                prepped.as_ref(),
                                 cmp_fb.as_deref(),
                                 None,
                                 pb_fb.as_deref(),
                                 &sc_opts,
-                            )
+                            );
+                            scene_enrich::enrich_scene_from_ir(
+                                &mut out,
+                                prepped.as_ref(),
+                                pb_fb.as_deref(),
+                                &sc_opts,
+                            );
+                            out
                         })
                         .await
                         .ok();
@@ -3520,6 +3538,10 @@ fn build_combined_scene_json(
         ],
     });
 
+    let lossy_summary = scene_enrich::merge_lossy_summaries(
+        sources.iter().filter_map(|s| s.scene_json.as_ref()),
+    );
+
     json!({
         "viewer_schema_version": bimmux_geom::scene::VIEWER_SCHEMA_VERSION,
         "title": format!("bimmux — {}", project_name),
@@ -3568,6 +3590,7 @@ fn build_combined_scene_json(
         "issues": issues,
         "elements": elements,
         "diagnostics": diagnostics,
+        "lossy_summary": lossy_summary,
         "v03": {},
     })
 }
@@ -3890,13 +3913,21 @@ pub(crate) fn build_project_scene_with_meshes(
             ..Default::default()
         };
         let cmp = if !is_multi { compare_ir } else { None };
-        src.scene_json = Some(bimmux_geom::scene::ir_to_viewer_scene_with_prebuilt(
-            ir,
+        let prepped = scene_enrich::prepare_ir_for_geometry(ir);
+        let mut sc = bimmux_geom::scene::ir_to_viewer_scene_with_prebuilt(
+            prepped.as_ref(),
             cmp,
             None,
             src.prebuilt_meshes.as_deref(),
             &opts,
-        ));
+        );
+        scene_enrich::enrich_scene_from_ir(
+            &mut sc,
+            prepped.as_ref(),
+            src.prebuilt_meshes.as_deref(),
+            &opts,
+        );
+        src.scene_json = Some(sc);
     }
     Ok(build_combined_scene_json(
         &rt.summary.name,
@@ -4857,12 +4888,15 @@ pub(crate) fn build_viewer_scene_json(
         include_meshes,
         ..Default::default()
     };
-    Ok(bimmux_geom::scene::ir_to_viewer_scene(
-        ir_doc,
+    let prepped = scene_enrich::prepare_ir_for_geometry(ir_doc);
+    let mut out = bimmux_geom::scene::ir_to_viewer_scene(
+        prepped.as_ref(),
         compare_ir,
         None,
         &opts,
-    ))
+    );
+    scene_enrich::enrich_scene_from_ir(&mut out, prepped.as_ref(), None, &opts);
+    Ok(out)
 }
 
 #[allow(dead_code)]

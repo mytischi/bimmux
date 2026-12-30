@@ -22,10 +22,13 @@ import { toViewerClashes } from "../checks";
 import { useI18n } from "../i18n";
 import type {
   CameraStateZup,
+  CurtainSubpart,
   LensRule,
   LoadingProgress,
+  LossySummary,
   MultiSelectKey,
   ProjectTabSummary,
+  SceneDiagnostic,
   SceneElement,
   SceneLevel,
   SunState,
@@ -44,6 +47,8 @@ export interface ViewportHostHandle {
   hideKeys: (keys: string[], opts?: { toggle?: boolean }) => void;
   isolateKeys: (keys: string[] | null, opts?: KeyOptions) => void;
   highlightKeys: (keys: string[], opts?: KeyOptions) => void;
+  selectSubpart: (parentSyncKey: string, subpartId: string | null, focus?: boolean) => void;
+  highlightSubparts: (subpartIds: string[], opts?: KeyOptions) => void;
   setSourceVisibility: (sourceId: string, visible: boolean) => void;
   setSourceGhost: (sourceId: string, ghost: boolean) => void;
   isolateSource: (sourceId: string | null) => void;
@@ -109,7 +114,7 @@ interface Props {
   hiddenCount: number;
   allSelectedHidden: boolean;
   selectionIsolated: boolean;
-  onSelectionChanged: (keys: string[]) => void;
+  onSelectionChanged: (keys: string[], selectedSubpart: CurtainSubpart | null) => void;
   onDisplayStateChange: (state: ViewportDisplayState) => void;
   onHideSelection: () => void;
   onIsolateSelection: () => void;
@@ -118,7 +123,13 @@ interface Props {
   onClearHostFocus: () => void;
   onUnhideAll: () => void;
   onCreateTicketFromSelection: () => void;
-  onSceneLoaded: (projectId: string, elements: SceneElement[], levels: SceneLevel[]) => void;
+  onSceneLoaded: (
+    projectId: string,
+    elements: SceneElement[],
+    levels: SceneLevel[],
+    diagnostics: SceneDiagnostic[],
+    lossySummary: LossySummary | null
+  ) => void;
   onSearchShortcut: () => void;
   onCommandPaletteShortcut?: () => void;
   onOpenProperties?: () => void;
@@ -275,6 +286,23 @@ export const ViewportHost = forwardRef<ViewportHostHandle, Props>(function Viewp
     highlightKeys(keys, opts = {}) {
       postKeys("bimmux:highlightKeys", keys, opts);
     },
+    selectSubpart(parentSyncKey, subpartId, focus = false) {
+      postToViewer({
+        type: "bimmux:selectSubpart",
+        parentSyncKey,
+        subpartId: subpartId || null,
+        focus: Boolean(focus),
+      });
+    },
+    highlightSubparts(subpartIds, opts = {}) {
+      postToViewer({
+        type: "bimmux:highlightSubparts",
+        subpartIds,
+        ghostRest: Boolean(opts.ghostRest),
+        fit: Boolean(opts.fit),
+        colorRgba: opts.colorRgba || null,
+      });
+    },
     setSourceVisibility(sourceId, visible) {
       postToViewer({ type: "bimmux:setSourceVisibility", sourceId, visible });
     },
@@ -386,7 +414,12 @@ export const ViewportHost = forwardRef<ViewportHostHandle, Props>(function Viewp
           onEngineChange?.(String(msg.engine || "webgpu").toLowerCase());
           break;
         case "bimmux:selectionChanged":
-          onSelectionChanged(Array.isArray(msg.syncKeys) ? msg.syncKeys.filter(Boolean) : []);
+          onSelectionChanged(
+            Array.isArray(msg.syncKeys) ? msg.syncKeys.filter(Boolean) : [],
+            msg.selectedSubpart && typeof msg.selectedSubpart === "object"
+              ? (msg.selectedSubpart as CurtainSubpart)
+              : null
+          );
           break;
         case "bimmux:displayState":
           if (msg.state && typeof msg.state === "object") {
@@ -551,7 +584,11 @@ export const ViewportHost = forwardRef<ViewportHostHandle, Props>(function Viewp
         onSceneLoaded(
           project.id,
           scene.elements as SceneElement[],
-          Array.isArray(scene.levels) ? (scene.levels as SceneLevel[]) : []
+          Array.isArray(scene.levels) ? (scene.levels as SceneLevel[]) : [],
+          Array.isArray(scene.diagnostics) ? (scene.diagnostics as SceneDiagnostic[]) : [],
+          scene.lossy_summary && typeof scene.lossy_summary === "object"
+            ? (scene.lossy_summary as LossySummary)
+            : null
         );
         // The scene JSON predates any clash run, so bring the 3D marks up to the Checks tab.
         const clashes = toViewerClashes(clashReportRef.current);

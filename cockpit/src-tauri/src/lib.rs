@@ -3,6 +3,7 @@
 pub mod issues;
 pub mod pipeline;
 pub mod revit;
+pub mod scene_enrich;
 pub mod server;
 pub mod state;
 

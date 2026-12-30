@@ -1830,6 +1830,7 @@ const STATE = {
   sidebarOpen: false,
   selectedKey: null,
   selectedKeys: new Set(),
+  selectedSubpart: null,
   multiSelectKey: "ctrl",
   hoverTooltip: true,
   lang: INITIAL_LANG,
@@ -1845,10 +1846,12 @@ const STATE = {
   lastBpvBuffers: null,
   isolatedKeys: null,
   hostHighlightKeys: null,
+  hostHighlightSubpartIds: null,
   hostHighlightColor: null,
   hostGhostRest: false,
   hostColorOverrides: null,
   hostOccluders: [],
+  lastPointer: null,
   expandedTreeNodes: new Set(),
   treeMode: "spatial",
   measureMode: false,
@@ -3673,6 +3676,11 @@ class ThreeWebGLViewer {
   }
 
   pickSyncKeyAt(clientX, clientY) {
+    const hit = this.pickSubpartAt(clientX, clientY);
+    return hit ? hit.syncKey : null;
+  }
+
+  pickSubpartAt(clientX, clientY) {
     if (this.pointerDown) return null;
     const rect = this.renderer.domElement.getBoundingClientRect();
     const x = clientX - rect.left;
@@ -3682,12 +3690,26 @@ class ThreeWebGLViewer {
     this.raycaster.setFromCamera(ndc, this.camera);
     const activePickables = this.pickables.filter((m) => m.visible && m.parent && m.parent.visible);
     const hits = this.raycaster.intersectObjects(activePickables, false);
+    let primary = null;
+    const allSubpartHits = [];
+    const seenSp = new Set();
     for (const hit of hits) {
       if (!isInsideSectionBox(hit.point.x, hit.point.y, hit.point.z)) continue;
-      const sk = hit.object.userData && hit.object.userData.sync_key;
-      if (sk) return sk;
+      const ud = hit.object.userData || {};
+      const sk = ud.sync_key;
+      if (!sk) continue;
+      const spId = ud.subpartId || null;
+      const partIndex = typeof ud.partIndex === "number" ? ud.partIndex : null;
+      if (!primary) {
+        primary = { syncKey: sk, subpartId: spId, partIndex };
+      }
+      if (spId && sk === primary.syncKey && !seenSp.has(spId)) {
+        seenSp.add(spId);
+        allSubpartHits.push({ syncKey: sk, subpartId: spId, partIndex });
+      }
     }
-    return null;
+    if (!primary) return null;
+    return { ...primary, allSubpartHits };
   }
 
   _pickAt(clientX, clientY, mods = null) {
@@ -3711,15 +3733,19 @@ class ThreeWebGLViewer {
     const hits = this.raycaster.intersectObjects(activePickables, false);
     for (const hit of hits) {
       if (!isInsideSectionBox(hit.point.x, hit.point.y, hit.point.z)) continue;
-      const sk = hit.object.userData.sync_key;
+      const ud = hit.object.userData || {};
+      const sk = ud.sync_key;
       if (sk) {
         clearClashSelection(false);
-        selectElement(sk, { modifiers: mods });
+        const spHit = ud.subpartId
+          ? { syncKey: sk, subpartId: ud.subpartId, partIndex: ud.partIndex }
+          : null;
+        handleElementClick(sk, mods, spHit);
         return;
       }
     }
     clearClashSelection(false);
-    selectElement(null, { modifiers: mods });
+    handleElementClick(null, mods, null);
   }
 
   _markShadowsDirty() {
@@ -4230,7 +4256,7 @@ class ThreeWebGLViewer {
       }
     }
 
-    const addPartMesh = (el, rec, group, geo, role, mdLike, idxCount, posOffset) => {
+    const addPartMesh = (el, rec, group, geo, role, mdLike, idxCount, posOffset, partIndex = null, subpartId = null) => {
       const vis = resolveElementVisual(el, role, mdLike);
       // Base finish comes from the part's own opacity, not from whatever colour mode is active now
       const baseOpacity = typeof mdLike.opacity === "number" ? mdLike.opacity : (typeof el.opacity === "number" ? el.opacity : 1);
@@ -4260,7 +4286,7 @@ class ThreeWebGLViewer {
       }
       mesh.castShadow = pbr.castShadow;
       mesh.receiveShadow = pbr.receiveShadow;
-      mesh.userData = { sync_key: el.sync_key, role, basePbr, meshPart: mdLike };
+      mesh.userData = { sync_key: el.sync_key, role, basePbr, meshPart: mdLike, partIndex, subpartId };
       group.add(mesh);
       rec.meshes.push(mesh);
       if (role !== "insulation") {
@@ -4280,7 +4306,7 @@ class ThreeWebGLViewer {
           edgeLines.position.set(posOffset[0], posOffset[1], posOffset[2]);
         }
         edgeLines.visible = STATE.showEdges;
-        edgeLines.userData = { sync_key: el.sync_key };
+        edgeLines.userData = { sync_key: el.sync_key, partIndex, subpartId };
         group.add(edgeLines);
         rec.edges.push(edgeLines);
       }
@@ -4290,16 +4316,21 @@ class ThreeWebGLViewer {
       const group = new THREE.Group();
       group.userData.sync_key = el.sync_key;
       const rec = { el, group, meshes: [], edges: [], lines: [] };
+      const curtainSubparts = Array.isArray(el.curtain_subparts) ? el.curtain_subparts : null;
 
       if (Array.isArray(el.meshes) && el.meshes.length > 0) {
+        let partIdx = 0;
         for (const md of el.meshes) {
           if (!md.vertices || !md.indices || md.indices.length < 3) continue;
           orientMeshOutward(md.vertices, md.indices);
           const geo = buildCreaseGeometry(THREE, md.vertices, md.indices, 32);
           const role = md.role || "solid";
-          addPartMesh(el, rec, group, geo, role, md, md.indices.length, null);
+          const sp = curtainSubparts && partIdx < curtainSubparts.length ? curtainSubparts[partIdx] : null;
+          addPartMesh(el, rec, group, geo, role, md, md.indices.length, null, partIdx, sp ? sp.subpart_id : null);
+          partIdx++;
         }
       } else if (bpvByKey && bpvByKey.has(el.sync_key)) {
+        let partIdx = 0;
         for (const { md, role, origin: bpvOrigin, yUp: bpvYUp } of bpvByKey.get(el.sync_key)) {
           if (!md.positions || !md.indices || md.indices.length < 3) continue;
           const posSrc = md.positions;
@@ -4339,7 +4370,9 @@ class ThreeWebGLViewer {
               ? [Math.round(md.color[0] * 255), Math.round(md.color[1] * 255), Math.round(md.color[2] * 255)]
               : el.color_rgb,
           };
-          addPartMesh(el, rec, group, geo, role, mdLike, md.indices.length, bpvOrigin);
+          const sp = curtainSubparts && partIdx < curtainSubparts.length ? curtainSubparts[partIdx] : null;
+          addPartMesh(el, rec, group, geo, role, mdLike, md.indices.length, bpvOrigin, partIdx, sp ? sp.subpart_id : null);
+          partIdx++;
         }
       }
 
@@ -4430,24 +4463,59 @@ class ThreeWebGLViewer {
     const pair = STATE.selectedClashPair;
     this._applyLightRig();
 
+    const activeSubpart = !pair && STATE.selectedSubpart && STATE.selectedKeys.size <= 1
+      ? STATE.selectedSubpart
+      : null;
+    const spHighlightSet = STATE.hostHighlightSubpartIds && STATE.hostHighlightSubpartIds.size > 0
+      ? STATE.hostHighlightSubpartIds
+      : null;
+    let spHighlightRgb = [56, 189, 248];
+    let spHighlightOp = 0.96;
+    if (spHighlightSet && Array.isArray(STATE.hostHighlightColor)) {
+      const hc = STATE.hostHighlightColor;
+      const is255 = hc[0] > 1 || hc[1] > 1 || hc[2] > 1;
+      spHighlightRgb = is255
+        ? [Math.round(hc[0]), Math.round(hc[1]), Math.round(hc[2])]
+        : [Math.round(hc[0] * 255), Math.round(hc[1] * 255), Math.round(hc[2] * 255)];
+      spHighlightOp = hc[3] > 1 ? hc[3] / 255 : hc[3];
+    }
+
     for (const rec of this.elementRecords.values()) {
       const el = rec.el;
       let ghosted = false;
       const isPairA = pair && el.sync_key === pair[0];
       const isPairB = pair && pair[1] && el.sync_key === pair[1];
-      const isSel = !pair && STATE.selectedKeys.has(el.sync_key);
+      const isWholeSel = !pair && STATE.selectedKeys.has(el.sync_key) && !(activeSubpart && activeSubpart.parentSyncKey === el.sync_key);
+      const isSubpartParent = Boolean(activeSubpart && activeSubpart.parentSyncKey === el.sync_key);
 
       for (const mesh of rec.meshes) {
         const role = mesh.userData.role || "solid";
+        const spId = mesh.userData.subpartId || null;
+        const isMeshSel = isWholeSel || (isSubpartParent && spId === activeSubpart.subpartId);
+        const isSpHighlighted = Boolean(spHighlightSet && spId && spHighlightSet.has(spId));
         const vis = resolveElementVisual(el, role, mesh.userData.meshPart || null);
-        const pbr = finishForVisual(mesh.userData.basePbr, vis);
-        if (vis.opacity < 0.2) ghosted = true;
+        let effRgb = vis.rgb;
+        let effOp = vis.opacity;
+        let effEmissive = vis.emissive;
+        if (spHighlightSet) {
+          if (isSpHighlighted) {
+            effRgb = spHighlightRgb;
+            effOp = Math.max(effOp, spHighlightOp);
+            effEmissive = spHighlightRgb;
+          } else if (STATE.hostGhostRest) {
+            effRgb = GHOST_RGB;
+            effOp = 0.12;
+            effEmissive = null;
+          }
+        }
+        const pbr = finishForVisual(mesh.userData.basePbr, { ...vis, rgb: effRgb, opacity: effOp });
+        if (effOp < 0.2) ghosted = true;
         mesh.visible = role === "connector" ? STATE.showConnectors : true;
         const mat = mesh.material;
-        mat.color.setHex(rgbToHex(vis.rgb));
+        mat.color.setHex(rgbToHex(effRgb));
         mat.roughness = pbr.roughness;
         mat.metalness = pbr.metalness;
-        const op = (isSel || isPairA || isPairB) && role === "solid" ? Math.max(vis.opacity, 0.94) : vis.opacity;
+        const op = (isMeshSel || isPairA || isPairB || isSpHighlighted) && role === "solid" ? Math.max(effOp, 0.94) : effOp;
         mat.opacity = op;
         mat.transparent = op < 0.99;
         mat.depthWrite = op >= 0.85;
@@ -4458,11 +4526,14 @@ class ThreeWebGLViewer {
         } else if (isPairB) {
           mat.emissive.setHex(0xf59e0b);
           mat.emissiveIntensity = 0.26;
-        } else if (isSel) {
+        } else if (isMeshSel) {
           mat.emissive.setHex(0x38bdf8);
           mat.emissiveIntensity = 0.34;
-        } else if (vis.emissive) {
-          mat.emissive.setHex(rgbToHex(vis.emissive));
+        } else if (isSpHighlighted) {
+          mat.emissive.setHex(rgbToHex(spHighlightRgb));
+          mat.emissiveIntensity = 0.28;
+        } else if (effEmissive) {
+          mat.emissive.setHex(rgbToHex(effEmissive));
           mat.emissiveIntensity = 0.16;
         } else {
           mat.emissive.setHex(0x000000);
@@ -4471,18 +4542,25 @@ class ThreeWebGLViewer {
         mat.needsUpdate = true;
       }
 
-      const highlightEdge = isPairA ? 0xea4335 : (isPairB ? 0xf59e0b : (isSel ? edgeSelectedColor : edgeBaseColor));
-      const forceEdge = isPairA || isPairB || isSel;
       for (const e of rec.edges) {
+        const spId = e.userData && e.userData.subpartId ? e.userData.subpartId : null;
+        const isEdgeSel = isWholeSel || (isSubpartParent && spId === activeSubpart.subpartId);
+        const isEdgeSpHi = Boolean(spHighlightSet && spId && spHighlightSet.has(spId));
+        const highlightEdge = isPairA
+          ? 0xea4335
+          : (isPairB ? 0xf59e0b : (isEdgeSel ? edgeSelectedColor : (isEdgeSpHi ? rgbToHex(spHighlightRgb) : edgeBaseColor)));
+        const forceEdge = isPairA || isPairB || isEdgeSel || isEdgeSpHi;
         e.material.color.setHex(highlightEdge);
         e.material.opacity = forceEdge ? 0.92 : (pair || ghosted ? 0.08 : (STATE.xray ? 0.14 : edgeBaseOpacity));
         e.visible = forceEdge || STATE.showEdges;
         e.material.depthTest = !forceEdge;
         e.renderOrder = forceEdge ? 10 : 0;
       }
+      const forceLine = isPairA || isPairB || isWholeSel;
+      const lineHighlight = isPairA ? 0xea4335 : (isPairB ? 0xf59e0b : edgeSelectedColor);
       for (const l of rec.lines) {
         l.visible = !(clay && el.kind === "level");
-        l.material.color.setHex(forceEdge ? highlightEdge : rgbToHex(lineColorRgb(el)));
+        l.material.color.setHex(forceLine ? lineHighlight : rgbToHex(lineColorRgb(el)));
       }
     }
     this._refreshBeaconVisibility();
@@ -4722,6 +4800,32 @@ class ThreeWebGLViewer {
     dir.normalize().multiplyScalar(Math.max(2.0, radius * 2.2));
     const endPos = [pt[0] + dir.x, pt[1] + dir.y, pt[2] + dir.z];
     this._animateTo(endPos, pt, 360);
+  }
+
+  focusSubpart(subpartId) {
+    this.focusSubparts([subpartId]);
+  }
+
+  focusSubparts(subpartIds) {
+    let minX = Infinity, minY = Infinity, minZ = Infinity;
+    let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+    let count = 0;
+    const wanted = new Set(subpartIds || []);
+    for (const rec of this.elementRecords.values()) {
+      const sps = rec && rec.el && Array.isArray(rec.el.curtain_subparts) ? rec.el.curtain_subparts : null;
+      if (!sps) continue;
+      for (const sp of sps) {
+        if (!sp || !wanted.has(sp.subpart_id) || !sp.bbox_m || !sp.bbox_m.min || !sp.bbox_m.max) continue;
+        const b = sp.bbox_m;
+        minX = Math.min(minX, b.min[0]); minY = Math.min(minY, b.min[1]); minZ = Math.min(minZ, b.min[2]);
+        maxX = Math.max(maxX, b.max[0]); maxY = Math.max(maxY, b.max[1]); maxZ = Math.max(maxZ, b.max[2]);
+        count++;
+      }
+    }
+    if (count === 0) return;
+    const center = [(minX + maxX) * 0.5, (minY + maxY) * 0.5, (minZ + maxZ) * 0.5];
+    const radius = Math.max(0.65, Math.hypot(maxX - minX, maxY - minY, maxZ - minZ) * 0.75);
+    this.focusPoint(center, radius);
   }
 
   focusElements(syncKeys) {
@@ -5025,6 +5129,32 @@ class OfflineCanvas3DRenderer {
     this.render();
   }
 
+  focusSubpart(subpartId) {
+    this.focusSubparts([subpartId]);
+  }
+
+  focusSubparts(subpartIds) {
+    let minX = Infinity, minY = Infinity, minZ = Infinity;
+    let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+    let count = 0;
+    const wanted = new Set(subpartIds || []);
+    for (const el of STATE.elMap.values()) {
+      const sps = el && Array.isArray(el.curtain_subparts) ? el.curtain_subparts : null;
+      if (!sps) continue;
+      for (const sp of sps) {
+        if (!sp || !wanted.has(sp.subpart_id) || !sp.bbox_m || !sp.bbox_m.min || !sp.bbox_m.max) continue;
+        const b = sp.bbox_m;
+        minX = Math.min(minX, b.min[0]); minY = Math.min(minY, b.min[1]); minZ = Math.min(minZ, b.min[2]);
+        maxX = Math.max(maxX, b.max[0]); maxY = Math.max(maxY, b.max[1]); maxZ = Math.max(maxZ, b.max[2]);
+        count++;
+      }
+    }
+    if (count === 0) return;
+    const center = [(minX + maxX) * 0.5, (minY + maxY) * 0.5, (minZ + maxZ) * 0.5];
+    const radius = Math.max(0.65, Math.hypot(maxX - minX, maxY - minY, maxZ - minZ) * 0.75);
+    this.focusPoint(center, radius);
+  }
+
   focusElements(syncKeys) {
     let minX = Infinity, minY = Infinity, minZ = Infinity;
     let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
@@ -5249,9 +5379,9 @@ async function tryCreateWebGPUViewer(mount) {
       clayFinish,
       orientMeshOutward,
       onProjectionChange: (isOrtho) => toggleProjection(isOrtho),
-      onSelectElement: (sk, mods) => {
+      onSelectElement: (sk, mods, spHit) => {
         clearClashSelection(false);
-        selectElement(sk, { modifiers: mods });
+        handleElementClick(sk, mods, spHit || null);
       },
       onContextMenu: (sk, cx, cy, ptZup) => {
         openContextMenu(sk, cx, cy, ptZup);
@@ -5648,6 +5778,7 @@ function getDisplayStateSnapshot() {
     selectionIsolated: selKeys.length > 0 && isExactIsolatedSet(selKeys),
     hasHostHighlight: Boolean(
       (STATE.hostHighlightKeys && STATE.hostHighlightKeys.size > 0) ||
+      (STATE.hostHighlightSubpartIds && STATE.hostHighlightSubpartIds.size > 0) ||
       (STATE.hostColorOverrides && STATE.hostColorOverrides.size > 0)
     ),
   };
@@ -6890,6 +7021,7 @@ function isolateElements(keys, opts = {}) {
   STATE.isolated = true;
   STATE.isolatedKeys = new Set(valid);
   STATE.hostHighlightKeys = null;
+  STATE.hostHighlightSubpartIds = null;
   STATE.hostGhostRest = false;
   STATE.hostColorOverrides = null;
   afterVisibilityChange({ refreshStyles: true });
@@ -6929,6 +7061,7 @@ function focusElementFromHost(syncKey, isolate) {
   if (!el) return;
   clearClashSelection(false);
   STATE.hostHighlightKeys = null;
+  STATE.hostHighlightSubpartIds = null;
   STATE.hostGhostRest = false;
   if (!matchesSearch(el)) {
     STATE.search = "";
@@ -6965,6 +7098,7 @@ function unhideAllElements() {
   STATE.isolated = false;
   STATE.isolatedKeys = null;
   STATE.hostHighlightKeys = null;
+  STATE.hostHighlightSubpartIds = null;
   STATE.hostGhostRest = false;
   STATE.hostColorOverrides = null;
   afterVisibilityChange({ refreshStyles: true });
@@ -7002,7 +7136,8 @@ function openContextMenu(syncKey, clientX, clientY, pointZup) {
   const hasHiddenOrIsolated =
     getHiddenElementCount() > 0 ||
     STATE.isolated ||
-    Boolean(STATE.hostHighlightKeys && STATE.hostHighlightKeys.size > 0);
+    Boolean(STATE.hostHighlightKeys && STATE.hostHighlightKeys.size > 0) ||
+    Boolean(STATE.hostHighlightSubpartIds && STATE.hostHighlightSubpartIds.size > 0);
 
   menu.innerHTML = "";
   const addItem = (label, kbd, onClick, isDanger = false) => {
@@ -7369,7 +7504,8 @@ function updateIsolateButtons() {
   const canUnhideAll =
     hiddenCount > 0 ||
     STATE.isolated ||
-    Boolean(STATE.hostHighlightKeys && STATE.hostHighlightKeys.size > 0);
+    Boolean(STATE.hostHighlightKeys && STATE.hostHighlightKeys.size > 0) ||
+    Boolean(STATE.hostHighlightSubpartIds && STATE.hostHighlightSubpartIds.size > 0);
 
   if (dockBtn) dockBtn.classList.toggle("active", STATE.isolated);
   if (inspBtn) {
@@ -7527,9 +7663,161 @@ function isMultiSelectActive(modifiers) {
     : Boolean(modifiers.ctrlKey || modifiers.metaKey);
 }
 
+function findCurtainSubpart(el, subpartId) {
+  if (!el || !subpartId || !Array.isArray(el.curtain_subparts)) return null;
+  return el.curtain_subparts.find((sp) => sp && sp.subpart_id === subpartId) || null;
+}
+
+/**
+ * First click on a curtain wall selects the whole curtain wall.
+ * Clicking a second time on an already single-selected curtain wall (or clicking another mullion/panel
+ * on that same wall) selects the specific mullion or panel sub-element under the cursor.
+ */
+function handleElementClick(syncKey, mods = null, subpartHit = null) {
+  const multi = isMultiSelectActive(mods);
+  if (
+    !multi &&
+    syncKey &&
+    subpartHit &&
+    subpartHit.subpartId &&
+    STATE.selectedKeys.size === 1 &&
+    STATE.selectedKeys.has(syncKey)
+  ) {
+    const el = STATE.elMap.get(syncKey);
+    const sp = findCurtainSubpart(el, subpartHit.subpartId);
+    if (sp) {
+      selectCurtainSubpart(syncKey, sp.subpart_id, { focus: false });
+      return;
+    }
+  }
+  selectElement(syncKey, { modifiers: mods });
+}
+
+function selectCurtainSubpart(parentSyncKey, subpartId, { focus = false } = {}) {
+  const resolvedParent = resolveElementKey(parentSyncKey);
+  const el = STATE.elMap.get(resolvedParent);
+  if (!el) return;
+  if (!subpartId) {
+    selectElement(resolvedParent);
+    if (focus) focusElementByKey(resolvedParent);
+    return;
+  }
+  const sp = findCurtainSubpart(el, subpartId);
+  if (!sp) {
+    selectElement(resolvedParent);
+    return;
+  }
+  clearClashSelection(false);
+  STATE.selectedKeys.clear();
+  STATE.selectedKeys.add(resolvedParent);
+  STATE.selectedKey = resolvedParent;
+  STATE.selectedSubpart = {
+    parentSyncKey: resolvedParent,
+    subpartId: sp.subpart_id,
+    partIndex: sp.part_index,
+    subpart: sp,
+  };
+  revealInTree(resolvedParent);
+  postHostEvent({
+    type: "bimmux:selectionChanged",
+    syncKeys: [resolvedParent],
+    primaryKey: resolvedParent,
+    selectedSubpart: sp,
+    clashIds: [],
+  });
+  renderInspector(el);
+  updateIsolateButtons();
+  if (VIEWER) {
+    VIEWER.refreshVisibility();
+    VIEWER.refreshStyles();
+    if (focus && typeof VIEWER.focusSubpart === "function") {
+      VIEWER.focusSubpart(sp.subpart_id);
+    }
+  }
+  refreshAllOverlays();
+  emitDisplayState();
+}
+
+/**
+ * Revit-style Tab cycling for curtain walls:
+ * - While hovering a curtain wall sub-element: Tab selects the mullion/panel under the cursor
+ *   (and pressing Tab again cycles to overlapping sub-parts, next sub-part, or back to the parent wall).
+ * - While a curtain wall (or sub-part) is selected: Tab / Shift+Tab cycles through sub-parts and whole wall.
+ */
+async function handleCurtainTabCycle(shiftKey = false) {
+  const step = shiftKey ? -1 : 1;
+  let hoverHit = null;
+  if (STATE.lastPointer && VIEWER && typeof VIEWER.pickSubpartAt === "function") {
+    try {
+      hoverHit = await VIEWER.pickSubpartAt(STATE.lastPointer.x, STATE.lastPointer.y);
+    } catch {
+      hoverHit = null;
+    }
+  }
+
+  if (hoverHit && hoverHit.syncKey) {
+    const hoverEl = STATE.elMap.get(hoverHit.syncKey);
+    const subparts = hoverEl && Array.isArray(hoverEl.curtain_subparts) ? hoverEl.curtain_subparts : null;
+    if (subparts && subparts.length > 0) {
+      const rayHits = Array.isArray(hoverHit.allSubpartHits) && hoverHit.allSubpartHits.length > 0
+        ? hoverHit.allSubpartHits.map((h) => h.subpartId).filter(Boolean)
+        : (hoverHit.subpartId ? [hoverHit.subpartId] : []);
+
+      // If not yet on a subpart of this hovered curtain wall, immediately jump to the hovered subpart.
+      if (!STATE.selectedSubpart || STATE.selectedSubpart.parentSyncKey !== hoverHit.syncKey) {
+        const targetSpId = rayHits[0] || subparts[0].subpart_id;
+        selectCurtainSubpart(hoverHit.syncKey, targetSpId);
+        return true;
+      }
+
+      // If multiple subparts lie under the ray (e.g. mullion + panel behind it), cycle them then parent wall.
+      if (rayHits.length > 1) {
+        const cycleList = [...rayHits, null];
+        const curIdx = cycleList.indexOf(STATE.selectedSubpart.subpartId);
+        if (curIdx >= 0) {
+          const nextIdx = (curIdx + step + cycleList.length) % cycleList.length;
+          selectCurtainSubpart(hoverHit.syncKey, cycleList[nextIdx]);
+          return true;
+        }
+      }
+
+      // Otherwise cycle to the hovered subpart if pointer moved to another part, or toggle back to whole wall.
+      if (hoverHit.subpartId && STATE.selectedSubpart.subpartId !== hoverHit.subpartId) {
+        selectCurtainSubpart(hoverHit.syncKey, hoverHit.subpartId);
+        return true;
+      }
+      selectCurtainSubpart(hoverHit.syncKey, null);
+      return true;
+    }
+  }
+
+  // Fallback: cycle through sub-parts of the currently selected curtain wall.
+  if (STATE.selectedKey && STATE.selectedKeys.size === 1) {
+    const el = STATE.elMap.get(STATE.selectedKey);
+    const subparts = el && Array.isArray(el.curtain_subparts) ? el.curtain_subparts : null;
+    if (subparts && subparts.length > 0) {
+      if (!STATE.selectedSubpart || STATE.selectedSubpart.parentSyncKey !== el.sync_key) {
+        const idx = step > 0 ? 0 : subparts.length - 1;
+        selectCurtainSubpart(el.sync_key, subparts[idx].subpart_id);
+        return true;
+      }
+      const curIdx = subparts.findIndex((sp) => sp.subpart_id === STATE.selectedSubpart.subpartId);
+      const nextIdx = curIdx + step;
+      if (nextIdx < 0 || nextIdx >= subparts.length) {
+        selectCurtainSubpart(el.sync_key, null);
+      } else {
+        selectCurtainSubpart(el.sync_key, subparts[nextIdx].subpart_id);
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
 function selectElement(syncKey, opts = {}) {
   const toggle = Boolean(opts.toggle) || isMultiSelectActive(opts.modifiers);
   const removeOnly = Boolean(opts.remove);
+  STATE.selectedSubpart = null;
 
   if (removeOnly) {
     if (syncKey) STATE.selectedKeys.delete(syncKey);
@@ -7558,6 +7846,7 @@ function selectElement(syncKey, opts = {}) {
     type: "bimmux:selectionChanged",
     syncKeys: keys,
     primaryKey: STATE.selectedKey || null,
+    selectedSubpart: null,
     clashIds: STATE.selectedClashId ? [STATE.selectedClashId] : [],
   });
 
@@ -7670,12 +7959,33 @@ function renderInspector(el) {
   const swEl = document.getElementById("insp-swatch");
   const body = document.getElementById("insp-body");
 
-  titleEl.textContent = el.sync_key;
+  const activeSp = STATE.selectedSubpart && STATE.selectedSubpart.parentSyncKey === el.sync_key
+    ? STATE.selectedSubpart.subpart
+    : null;
+  titleEl.textContent = activeSp ? `${activeSp.type_name || activeSp.kind} (${activeSp.kind})` : el.sync_key;
   if (titleBtn) titleBtn.title = "Click to copy sync_key";
-  swEl.style.background = rgbToCss(el.color_rgb || [180, 180, 180]);
+  swEl.style.background = rgbToCss((activeSp && activeSp.color_rgb) || el.color_rgb || [180, 180, 180]);
   updateIsolateButtons();
 
   let html = "";
+
+  if (activeSp) {
+    const spDims = activeSp.dimensions_mm || {};
+    const spCell = activeSp.cell ? `(${activeSp.cell.column}, ${activeSp.cell.row})` : "";
+    html += `<div class="insp-section"><div class="insp-section-title">Curtain Sub-Element</div><div class="kv-list">`;
+    html += `<div class="kv-row"><div class="kv-k">kind</div><div class="kv-v">${escapeHtml(activeSp.kind)}</div></div>`;
+    if (activeSp.type_name) html += `<div class="kv-row"><div class="kv-k">type</div><div class="kv-v">${escapeHtml(activeSp.type_name)}</div></div>`;
+    if (activeSp.material) html += `<div class="kv-row"><div class="kv-k">material</div><div class="kv-v">${escapeHtml(activeSp.material)}</div></div>`;
+    if (activeSp.side) html += `<div class="kv-row"><div class="kv-k">grid side</div><div class="kv-v">${escapeHtml(activeSp.side)}</div></div>`;
+    if (spCell) html += `<div class="kv-row"><div class="kv-k">cell</div><div class="kv-v">${escapeHtml(spCell)}</div></div>`;
+    for (const [dk, dv] of Object.entries(spDims)) {
+      if (typeof dv === "number") {
+        html += `<div class="kv-row"><div class="kv-k">${escapeHtml(dk)}</div><div class="kv-v">${escapeHtml(dv)} mm</div></div>`;
+      }
+    }
+    html += `<div class="kv-row"><div class="kv-k">parent</div><div class="kv-v"><button type="button" class="insp-peer-btn" data-jump="${escapeHtml(el.sync_key)}">↑ ${escapeHtml(el.sync_key)}</button></div></div>`;
+    html += `</div></div>`;
+  }
 
   // Clash Alert Block if element participates in any clashes
   const elClashes = STATE.clashByElement.get(el.sync_key) || [];
@@ -8687,11 +8997,13 @@ async function loadScene(payload, {
       VIEWER.resetSourceOverrides();
     }
     STATE.hostHighlightKeys = null;
+    STATE.hostHighlightSubpartIds = null;
     STATE.hostHighlightColor = null;
     STATE.hostGhostRest = false;
     STATE.hostColorOverrides = null;
     STATE.selectedKey = null;
     STATE.selectedKeys.clear();
+    STATE.selectedSubpart = null;
     STATE.selectedClashId = null;
     STATE.selectedClashPair = null;
     STATE.lensFocus = null;
@@ -8819,12 +9131,19 @@ function isHoverTooltipSuppressed() {
   return false;
 }
 
-function showHoverTooltipAt(el, clientX, clientY) {
+function showHoverTooltipAt(el, clientX, clientY, subpart = null) {
   const tip = document.getElementById("hover-tip");
   if (!tip || !el) return;
-  const title = elementLabel(el);
-  const subtitle = el.type_name || kindLabel(el.kind);
+  const title = subpart
+    ? `${subpart.type_name || subpart.kind} (${subpart.kind})`
+    : elementLabel(el);
+  const subtitle = subpart
+    ? (subpart.material || el.type_name || kindLabel(el.kind))
+    : (el.type_name || kindLabel(el.kind));
   const metaParts = [];
+  if (subpart && subpart.cell) {
+    metaParts.push(`<span>(${subpart.cell.column}, ${subpart.cell.row})</span>`);
+  }
   if (el.source_label) metaParts.push(`<span>${escapeHtml(el.source_label)}</span>`);
   if (subtitle) metaParts.push(`<span>${escapeHtml(subtitle)}</span>`);
   if (el.level) metaParts.push(`<span>${escapeHtml(el.level)}</span>`);
@@ -8851,21 +9170,35 @@ function initHoverTooltip() {
   if (!stage) return;
 
   stage.addEventListener("pointermove", (e) => {
+    STATE.lastPointer = { x: e.clientX, y: e.clientY };
     hideHoverTooltip();
     if (e.buttons !== 0 || isHoverTooltipSuppressed()) return;
-    if (!VIEWER || typeof VIEWER.pickSyncKeyAt !== "function") return;
+    if (!VIEWER || (typeof VIEWER.pickSubpartAt !== "function" && typeof VIEWER.pickSyncKeyAt !== "function")) return;
     const x = e.clientX;
     const y = e.clientY;
     const seq = ++hoverTipSeq;
     hoverTipTimer = setTimeout(async () => {
       hoverTipTimer = null;
       if (seq !== hoverTipSeq || isHoverTooltipSuppressed()) return;
-      if (!VIEWER || typeof VIEWER.pickSyncKeyAt !== "function") return;
+      if (!VIEWER) return;
       try {
-        const sk = await VIEWER.pickSyncKeyAt(x, y);
+        let sk = null;
+        let sp = null;
+        if (typeof VIEWER.pickSubpartAt === "function") {
+          const hit = await VIEWER.pickSubpartAt(x, y);
+          if (hit) {
+            sk = hit.syncKey;
+            if (hit.subpartId && STATE.selectedKeys.has(sk)) {
+              const parentEl = STATE.elMap.get(sk);
+              sp = findCurtainSubpart(parentEl, hit.subpartId);
+            }
+          }
+        } else if (typeof VIEWER.pickSyncKeyAt === "function") {
+          sk = await VIEWER.pickSyncKeyAt(x, y);
+        }
         if (seq !== hoverTipSeq || isHoverTooltipSuppressed() || !sk) return;
         const el = STATE.elMap.get(sk);
-        if (el) showHoverTooltipAt(el, x, y);
+        if (el) showHoverTooltipAt(el, x, y, sp);
       } catch {
         // ignore transient hover pick errors
       }
@@ -8873,7 +9206,10 @@ function initHoverTooltip() {
   });
 
   stage.addEventListener("pointerdown", hideHoverTooltip, { capture: true });
-  stage.addEventListener("pointerleave", hideHoverTooltip);
+  stage.addEventListener("pointerleave", () => {
+    STATE.lastPointer = null;
+    hideHoverTooltip();
+  });
   stage.addEventListener("wheel", hideHoverTooltip, { passive: true, capture: true });
   window.addEventListener("blur", hideHoverTooltip);
 }
@@ -8884,6 +9220,10 @@ function initHoverTooltip() {
 
 function dispatchViewportShortcut(k, shiftKey = false) {
   hideHoverTooltip();
+  if (k === "Tab" || k === "tab") {
+    void handleCurtainTabCycle(Boolean(shiftKey));
+    return;
+  }
   if (k === "Escape" || k === "escape") {
     if (closeContextMenu()) return;
     if (closeTreeModeMenu()) return;
@@ -8891,12 +9231,14 @@ function dispatchViewportShortcut(k, shiftKey = false) {
     if (STATE.measureMode) { toggleMeasureMode(false); return; }
     const hadHostHighlight = Boolean(
       (STATE.hostHighlightKeys && STATE.hostHighlightKeys.size > 0) ||
+      (STATE.hostHighlightSubpartIds && STATE.hostHighlightSubpartIds.size > 0) ||
       (STATE.hostColorOverrides && STATE.hostColorOverrides.size > 0)
     );
     if (STATE.isolated || hadHostHighlight) {
       STATE.isolated = false;
       STATE.isolatedKeys = null;
       STATE.hostHighlightKeys = null;
+      STATE.hostHighlightSubpartIds = null;
       STATE.hostHighlightColor = null;
       STATE.hostGhostRest = false;
       STATE.hostColorOverrides = null;
@@ -8907,6 +9249,10 @@ function dispatchViewportShortcut(k, shiftKey = false) {
       return;
     }
     if (STATE.clip.enabled) { toggleSectionBox(false); return; }
+    if (STATE.selectedSubpart) {
+      selectCurtainSubpart(STATE.selectedSubpart.parentSyncKey, null);
+      return;
+    }
     if (STATE.selectedClashId || STATE.selectedKeys.size > 0 || STATE.selectedKey) {
       clearClashSelection(false);
       selectElement(null);
@@ -9121,6 +9467,16 @@ function wireControls() {
     }
     if (e.metaKey || e.ctrlKey || e.altKey) return;
 
+    if (e.key === "Tab") {
+      const selEl = STATE.selectedKey ? STATE.elMap.get(STATE.selectedKey) : null;
+      const hasSelCurtain = Boolean(selEl && Array.isArray(selEl.curtain_subparts) && selEl.curtain_subparts.length > 0);
+      if (hasSelCurtain || STATE.lastPointer) {
+        e.preventDefault();
+        void handleCurtainTabCycle(e.shiftKey);
+      }
+      return;
+    }
+
     if (k === "/") {
       e.preventDefault();
       postHostEvent({ type: "bimmux:searchShortcut" });
@@ -9177,6 +9533,7 @@ function wireControls() {
     if (msg.type === "bimmux:setSelection") {
       const arr = resolveElementKeys(msg.syncKeys).filter((k) => STATE.elMap.has(k));
       clearClashSelection(false);
+      STATE.selectedSubpart = null;
       STATE.selectedKeys = new Set(arr);
       STATE.selectedKey = arr.length > 0 ? arr[arr.length - 1] : null;
       revealInTree(STATE.selectedKey);
@@ -9184,6 +9541,7 @@ function wireControls() {
         type: "bimmux:selectionChanged",
         syncKeys: arr,
         primaryKey: STATE.selectedKey,
+        selectedSubpart: null,
         clashIds: [],
       });
       updateIsolateButtons();
@@ -9193,6 +9551,16 @@ function wireControls() {
       }
       refreshAllOverlays();
       emitDisplayState();
+      return;
+    }
+    if (msg.type === "bimmux:selectSubpart") {
+      if (typeof msg.parentSyncKey === "string" && msg.parentSyncKey) {
+        selectCurtainSubpart(
+          msg.parentSyncKey,
+          typeof msg.subpartId === "string" && msg.subpartId ? msg.subpartId : null,
+          { focus: Boolean(msg.focus) }
+        );
+      }
       return;
     }
     // Commands wait for the engine; requests are answered right away
@@ -9299,6 +9667,7 @@ function wireControls() {
     } else if (msg.type === "bimmux:isolateKeys") {
       const arr = resolveElementKeys(msg.syncKeys);
       STATE.hostColorOverrides = null;
+      STATE.hostHighlightSubpartIds = null;
       if (arr.length === 0) {
         STATE.isolated = false;
         STATE.isolatedKeys = null;
@@ -9331,11 +9700,16 @@ function wireControls() {
       emitDisplayState();
     } else if (msg.type === "bimmux:highlightKeys") {
       const arr = resolveElementKeys(msg.syncKeys);
+      STATE.isolated = false;
+      STATE.isolatedKeys = null;
       STATE.hostColorOverrides = null;
+      STATE.hostHighlightSubpartIds = null;
       STATE.hostHighlightKeys = arr.length > 0 ? new Set(arr) : null;
       STATE.hostHighlightColor = Array.isArray(msg.colorRgba) ? msg.colorRgba : null;
-      STATE.hostGhostRest = Boolean(msg.ghostRest);
+      STATE.hostGhostRest = arr.length > 0 ? Boolean(msg.ghostRest) : false;
       updateIsolateButtons();
+      syncMultiInspectorVisibilityRows();
+      renderTreeRows();
       if (VIEWER) {
         VIEWER.refreshVisibility();
         VIEWER.refreshStyles();
@@ -9343,9 +9717,32 @@ function wireControls() {
           VIEWER.focusElements(arr);
         }
       }
+      renderPlanAndConnectorsOverlay();
+      emitDisplayState();
+    } else if (msg.type === "bimmux:highlightSubparts") {
+      const spArr = Array.isArray(msg.subpartIds) ? msg.subpartIds.filter((s) => typeof s === "string" && s) : [];
+      STATE.isolated = false;
+      STATE.isolatedKeys = null;
+      STATE.hostColorOverrides = null;
+      STATE.hostHighlightKeys = null;
+      STATE.hostHighlightSubpartIds = spArr.length > 0 ? new Set(spArr) : null;
+      STATE.hostHighlightColor = Array.isArray(msg.colorRgba) ? msg.colorRgba : null;
+      STATE.hostGhostRest = spArr.length > 0 ? Boolean(msg.ghostRest) : false;
+      updateIsolateButtons();
+      syncMultiInspectorVisibilityRows();
+      renderTreeRows();
+      if (VIEWER) {
+        VIEWER.refreshVisibility();
+        VIEWER.refreshStyles();
+        if (msg.fit && spArr.length > 0 && typeof VIEWER.focusSubparts === "function") {
+          VIEWER.focusSubparts(spArr);
+        }
+      }
+      renderPlanAndConnectorsOverlay();
       emitDisplayState();
     } else if (msg.type === "bimmux:colorByMetric") {
       STATE.hostHighlightKeys = null;
+      STATE.hostHighlightSubpartIds = null;
       if (msg.overridesByKey && typeof msg.overridesByKey === "object") {
         const m = new Map();
         for (const [k, v] of Object.entries(msg.overridesByKey)) {
@@ -9357,10 +9754,12 @@ function wireControls() {
         STATE.hostColorOverrides = null;
         STATE.hostGhostRest = false;
       }
+      updateIsolateButtons();
       if (VIEWER) {
         VIEWER.refreshVisibility();
         VIEWER.refreshStyles();
       }
+      emitDisplayState();
     } else if (msg.type === "bimmux:setCameraState") {
       if (VIEWER && typeof VIEWER.setCameraState === "function" && msg.state) {
         VIEWER.setCameraState(msg.state, Boolean(msg.animate));

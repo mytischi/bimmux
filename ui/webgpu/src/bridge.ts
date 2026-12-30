@@ -36,6 +36,12 @@ export interface CameraStateZup {
   orthoSize?: number;
 }
 
+export interface SubpartHit {
+  syncKey: string;
+  subpartId: string;
+  partIndex: number;
+}
+
 export interface HostHooks {
   getState: () => {
     mode: string;
@@ -53,11 +59,13 @@ export interface HostHooks {
     ghostSources?: Set<string>;
     isolatedSourceId?: string | null;
     hostHighlightKeys?: Set<string> | null;
+    hostHighlightSubpartIds?: Set<string> | null;
     hostHighlightColor?: [number, number, number, number] | null;
     hostGhostRest?: boolean;
     hostColorOverrides?: Map<string, [number, number, number, number]> | null;
     selectedKey: string | null;
     selectedKeys?: Set<string>;
+    selectedSubpart?: { parentSyncKey: string; subpartId: string; partIndex?: number } | null;
     selectedClashId: string | null;
     selectedClashPair: [string, string] | null;
     clashes: Array<{
@@ -93,7 +101,8 @@ export interface HostHooks {
   orientMeshOutward?: (positions: Float32Array, indices: Uint32Array, normals: Float32Array) => number;
   onSelectElement: (
     syncKey: string | null,
-    modifiers?: { ctrlKey: boolean; shiftKey: boolean; metaKey: boolean }
+    modifiers?: { ctrlKey: boolean; shiftKey: boolean; metaKey: boolean },
+    subpartHit?: SubpartHit | null
   ) => void;
   onContextMenu?: (syncKey: string | null, clientX: number, clientY: number, pointZup: [number, number, number] | null) => void;
   onMeasureHover?: (hit: SnapHitZup | null) => void;
@@ -315,6 +324,10 @@ export class BimmuxWebGPUViewer {
   private idToSourceId = new Map<number, string>();
   private sourceIdToIds = new Map<string, Set<number>>();
   private idToEntityBBoxZ = new Map<number, { min: [number, number, number]; max: [number, number, number] }>();
+  private parentSyncKeyToSubpartIds = new Map<string, number[]>();
+  private subpartIdToGlobalId = new Map<string, number>();
+  private globalIdToSubpart = new Map<number, SubpartHit>();
+  private subpartIdToBBoxZ = new Map<string, { min: [number, number, number]; max: [number, number, number] }>();
 
   private hiddenSources = new Set<string>();
   private ghostSources = new Set<string>();
@@ -483,9 +496,10 @@ export class BimmuxWebGPUViewer {
       });
       if (hit && hit.expressId) {
         const sk = this.idToSyncKey.get(hit.expressId) ?? null;
-        this.hooks.onSelectElement(sk, mods);
+        const spHit = this.globalIdToSubpart.get(hit.expressId) ?? null;
+        this.hooks.onSelectElement(sk, mods, spHit);
       } else {
-        this.hooks.onSelectElement(null, mods);
+        this.hooks.onSelectElement(null, mods, null);
       }
     });
 
@@ -507,6 +521,15 @@ export class BimmuxWebGPUViewer {
 
   /** Throttled single-shot hover pick for viewport tooltip (returns null while dragging/interacting). */
   async pickSyncKeyAt(clientX: number, clientY: number): Promise<string | null> {
+    const res = await this.pickSubpartAt(clientX, clientY);
+    return res ? res.syncKey : null;
+  }
+
+  /** Pick both parent `syncKey` and optional curtain sub-part under the cursor. */
+  async pickSubpartAt(
+    clientX: number,
+    clientY: number
+  ): Promise<{ syncKey: string; subpartId: string | null; partIndex: number | null } | null> {
     if (
       !this.initialized ||
       !this.renderer.isReady() ||
@@ -526,7 +549,13 @@ export class BimmuxWebGPUViewer {
         hiddenIds: this.hiddenIds.size > 0 ? this.hiddenIds : undefined,
         isolatedIds: this.isolatedIds,
       });
-      return hit && hit.expressId ? (this.idToSyncKey.get(hit.expressId) ?? null) : null;
+      if (!hit || !hit.expressId) return null;
+      const sp = this.globalIdToSubpart.get(hit.expressId);
+      if (sp) {
+        return { syncKey: sp.syncKey, subpartId: sp.subpartId, partIndex: sp.partIndex };
+      }
+      const sk = this.idToSyncKey.get(hit.expressId) ?? null;
+      return sk ? { syncKey: sk, subpartId: null, partIndex: null } : null;
     } catch {
       return null;
     } finally {
@@ -837,6 +866,10 @@ export class BimmuxWebGPUViewer {
     this.idToSourceId.clear();
     this.sourceIdToIds.clear();
     this.idToEntityBBoxZ.clear();
+    this.parentSyncKeyToSubpartIds.clear();
+    this.subpartIdToGlobalId.clear();
+    this.globalIdToSubpart.clear();
+    this.subpartIdToBBoxZ.clear();
 
     // Shared f64 origin across all federated sources (first loaded source defines base frame).
     const baseOrigin = parsedSources[0].parsed.originM;
@@ -877,6 +910,8 @@ export class BimmuxWebGPUViewer {
     const allSleeves = new Uint8Array(totalMeshes);
     let cursor = 0;
 
+    // Register all federated models first so synthetic curtain sub-part global IDs sit safely above every model's ID space.
+    let highestGlobalId = 0;
     for (const { sourceId, parsed } of parsedSources) {
       let maxLocalId = 0;
       for (const ent of parsed.meta.entities || []) {
@@ -886,6 +921,12 @@ export class BimmuxWebGPUViewer {
         if (m.expressId > maxLocalId) maxLocalId = m.expressId;
       }
       this.federation.registerModel(sourceId, Math.max(1, maxLocalId));
+      const topGlobal = this.federation.toGlobalId(sourceId, Math.max(1, maxLocalId));
+      if (topGlobal > highestGlobalId) highestGlobalId = topGlobal;
+    }
+    let nextSubpartGlobalId = highestGlobalId + 10000;
+
+    for (const { sourceId, parsed } of parsedSources) {
       const idSet = new Set<number>();
       this.sourceIdToIds.set(sourceId, idSet);
 
@@ -895,8 +936,10 @@ export class BimmuxWebGPUViewer {
       const dOz = -(parsed.originM[1] - baseOrigin[1]);
       const needsOriginShift = Math.hypot(dOx, dOy, dOz) > 1e-6;
 
+      const localIdToSyncKey = new Map<number, string>();
       for (const ent of parsed.meta.entities || []) {
         const globalId = this.federation.toGlobalId(sourceId, ent.express_id);
+        localIdToSyncKey.set(ent.express_id, ent.sync_key);
         this.syncKeyToId.set(ent.sync_key, globalId);
         this.idToSyncKey.set(globalId, ent.sync_key);
         this.idToSourceId.set(globalId, sourceId);
@@ -910,11 +953,51 @@ export class BimmuxWebGPUViewer {
         }
       }
 
+      const chunkIndexByLocalId = new Map<number, number>();
       for (let i = 0; i < parsed.meshes.length; i++) {
         const m = parsed.meshes[i];
-        const globalId = this.federation.toGlobalId(sourceId, m.expressId);
-        idSet.add(globalId);
-        this.idToSourceId.set(globalId, sourceId);
+        const baseGlobalId = this.federation.toGlobalId(sourceId, m.expressId);
+        const parentSk = localIdToSyncKey.get(m.expressId) ?? this.idToSyncKey.get(baseGlobalId);
+        const chunkIdx = chunkIndexByLocalId.get(m.expressId) ?? 0;
+        chunkIndexByLocalId.set(m.expressId, chunkIdx + 1);
+
+        let effectiveGlobalId = baseGlobalId;
+        if (parentSk) {
+          const sceneEl = this.sceneElementsByKey.get(parentSk);
+          const subparts = Array.isArray(sceneEl?.curtain_subparts)
+            ? (sceneEl.curtain_subparts as Array<{
+                subpart_id?: string;
+                part_index?: number;
+                bbox_m?: { min: [number, number, number]; max: [number, number, number] };
+              }>)
+            : null;
+          if (subparts && chunkIdx < subparts.length && typeof subparts[chunkIdx]?.subpart_id === 'string') {
+            const sp = subparts[chunkIdx];
+            const spId = sp.subpart_id!;
+            effectiveGlobalId = nextSubpartGlobalId++;
+            this.idToSyncKey.set(effectiveGlobalId, parentSk);
+            this.idToSourceId.set(effectiveGlobalId, sourceId);
+            this.subpartIdToGlobalId.set(spId, effectiveGlobalId);
+            this.globalIdToSubpart.set(effectiveGlobalId, {
+              syncKey: parentSk,
+              subpartId: spId,
+              partIndex: chunkIdx,
+            });
+            let list = this.parentSyncKeyToSubpartIds.get(parentSk);
+            if (!list) {
+              list = [];
+              this.parentSyncKeyToSubpartIds.set(parentSk, list);
+            }
+            list.push(effectiveGlobalId);
+            if (sp.bbox_m && Array.isArray(sp.bbox_m.min) && Array.isArray(sp.bbox_m.max)) {
+              this.subpartIdToBBoxZ.set(spId, sp.bbox_m);
+              this.idToEntityBBoxZ.set(effectiveGlobalId, sp.bbox_m);
+            }
+          }
+        }
+
+        idSet.add(effectiveGlobalId);
+        this.idToSourceId.set(effectiveGlobalId, sourceId);
         let positions = m.positions;
         if (needsOriginShift) {
           positions = new Float32Array(m.positions.length);
@@ -931,7 +1014,7 @@ export class BimmuxWebGPUViewer {
         }
         allMeshes[cursor] = {
           ...m,
-          expressId: globalId,
+          expressId: effectiveGlobalId,
           positions,
         };
         allSleeves[cursor] = parsed.sleeves[i];
@@ -1052,16 +1135,24 @@ export class BimmuxWebGPUViewer {
     this.renderer.getCamera().setSceneBounds(yBounds);
   }
 
-  // Colour overrides work per element, but a window needs an opaque frame and clear glass at once,
-  // so monochrome recolours the meshes themselves. Vertex data is shared, not copied.
+  // Colour overrides work per element, but a window or curtain wall needs opaque frames/mullions
+  // and clear glass at once, so monochrome recolours the meshes themselves. Vertex data is shared, not copied.
   private clayMeshes(): MeshData[] {
     const { meshes, sleeves } = this.source!;
-    const hasGlass = new Set<number>();
-    for (const m of meshes) if (m.color[3] < 0.72) hasGlass.add(m.expressId);
+    // Key mixed-glazing detection by parent element syncKey (not expressId) because curtain wall
+    // mullions and glass panels have distinct synthetic subpart expressIds under one parent wall.
+    const hasGlass = new Set<string>();
+    for (const m of meshes) {
+      if (m.color[3] < 0.72) {
+        const sk = this.idToSyncKey.get(m.expressId);
+        if (sk) hasGlass.add(sk);
+      }
+    }
     return meshes.map((m, i) => {
-      const el = this.sceneElementsByKey.get(this.idToSyncKey.get(m.expressId) ?? '') ?? {};
+      const sk = this.idToSyncKey.get(m.expressId) ?? '';
+      const el = this.sceneElementsByKey.get(sk) ?? {};
       const role = sleeves[i] ? 'insulation' : 'solid';
-      const { rgb, opacity } = this.hooks.clayFinish!(el, role, { mixed: hasGlass.has(m.expressId) }, m.color[3]);
+      const { rgb, opacity } = this.hooks.clayFinish!(el, role, { mixed: hasGlass.has(sk) }, m.color[3]);
       return {
         ...m,
         color: [rgb[0] / 255, rgb[1] / 255, rgb[2] / 255, opacity] as [number, number, number, number],
@@ -1077,6 +1168,14 @@ export class BimmuxWebGPUViewer {
   applyTheme(): void {
     this.refreshStyles();
     this.dirty = true;
+  }
+
+  /** Return every GPU expressId representing `syncKey` (expands curtain walls to their sub-part IDs). */
+  private getAllGlobalIdsForSyncKey(sk: string): number[] {
+    const subIds = this.parentSyncKeyToSubpartIds.get(sk);
+    if (subIds && subIds.length > 0) return subIds;
+    const id = this.syncKeyToId.get(sk);
+    return id !== undefined ? [id] : [];
   }
 
   refreshVisibility(): void {
@@ -1099,8 +1198,9 @@ export class BimmuxWebGPUViewer {
     if (activeIsoKeys && activeIsoKeys.size > 0) {
       const iso = new Set<number>();
       for (const sk of activeIsoKeys) {
-        const id = this.syncKeyToId.get(sk);
-        if (id !== undefined) iso.add(id);
+        for (const id of this.getAllGlobalIdsForSyncKey(sk)) {
+          iso.add(id);
+        }
       }
       // Keep an empty non-null Set when isolated keys have no 3D meshes so all meshes stay hidden.
       this.isolatedIds = iso;
@@ -1115,7 +1215,7 @@ export class BimmuxWebGPUViewer {
     const activeIsoSource = this.isolatedSourceId ?? st.isolatedSourceId ?? null;
 
     const hidden = new Set<number>();
-    for (const [sk, id] of this.syncKeyToId.entries()) {
+    for (const [id, sk] of this.idToSyncKey.entries()) {
       if (this.isolatedIds !== null && !this.isolatedIds.has(id)) {
         continue;
       }
@@ -1152,18 +1252,37 @@ export class BimmuxWebGPUViewer {
     const scene = this.renderer.getScene();
 
     const selSet = !pair && st.selectedKeys && st.selectedKeys.size > 0 ? st.selectedKeys : null;
-    if (selSet && selSet.size > 1) {
+    const activeSubpart = !pair && st.selectedSubpart && st.selectedSubpart.subpartId ? st.selectedSubpart : null;
+    if (activeSubpart && (!selSet || selSet.size <= 1)) {
+      const spId = this.subpartIdToGlobalId.get(activeSubpart.subpartId);
+      this.selectedId = spId !== undefined && this.isIdVisible(spId) ? spId : null;
+      this.selectedIds = undefined;
+    } else if (selSet && selSet.size > 0) {
       const multiSel = new Set<number>();
       for (const sk of selSet) {
-        const id = this.syncKeyToId.get(sk);
-        if (id !== undefined && this.isIdVisible(id)) multiSel.add(id);
+        for (const id of this.getAllGlobalIdsForSyncKey(sk)) {
+          if (this.isIdVisible(id)) multiSel.add(id);
+        }
       }
-      this.selectedId = null;
-      this.selectedIds = multiSel.size > 0 ? multiSel : undefined;
+      if (multiSel.size === 1) {
+        this.selectedId = Array.from(multiSel)[0];
+        this.selectedIds = undefined;
+      } else {
+        this.selectedId = null;
+        this.selectedIds = multiSel.size > 0 ? multiSel : undefined;
+      }
     } else {
-      const rawSelId = !pair && st.selectedKey ? (this.syncKeyToId.get(st.selectedKey) ?? null) : null;
-      this.selectedId = rawSelId !== null && this.isIdVisible(rawSelId) ? rawSelId : null;
-      this.selectedIds = undefined;
+      const rawIds = !pair && st.selectedKey ? this.getAllGlobalIdsForSyncKey(st.selectedKey).filter((id) => this.isIdVisible(id)) : [];
+      if (rawIds.length === 1) {
+        this.selectedId = rawIds[0];
+        this.selectedIds = undefined;
+      } else if (rawIds.length > 1) {
+        this.selectedId = null;
+        this.selectedIds = new Set(rawIds);
+      } else {
+        this.selectedId = null;
+        this.selectedIds = undefined;
+      }
     }
 
     const activeGhostSources = new Set<string>(this.ghostSources);
@@ -1183,45 +1302,73 @@ export class BimmuxWebGPUViewer {
     if (pair && pair.length > 0) {
       ghostExcept = new Set<number>();
       emphasize = true;
-      const idA = this.syncKeyToId.get(pair[0]);
-      const idB = pair[1] ? this.syncKeyToId.get(pair[1]) : undefined;
-      if (idA !== undefined) {
+      for (const idA of this.getAllGlobalIdsForSyncKey(pair[0])) {
         ghostExcept.add(idA);
         overrides.set(idA, [234 / 255, 67 / 255, 53 / 255, 0.98]);
       }
-      if (idB !== undefined) {
-        ghostExcept.add(idB);
-        overrides.set(idB, [245 / 255, 158 / 255, 11 / 255, 0.98]);
+      if (pair[1]) {
+        for (const idB of this.getAllGlobalIdsForSyncKey(pair[1])) {
+          ghostExcept.add(idB);
+          overrides.set(idB, [245 / 255, 158 / 255, 11 / 255, 0.98]);
+        }
       }
     } else if (st.hostColorOverrides && st.hostColorOverrides.size > 0) {
       emphasize = true;
       for (const [sk, rgba] of st.hostColorOverrides.entries()) {
-        const id = this.syncKeyToId.get(sk);
-        if (id !== undefined && !isIdGhostedSource(id)) {
-          overrides.set(id, rgba);
+        for (const id of this.getAllGlobalIdsForSyncKey(sk)) {
+          if (!isIdGhostedSource(id)) {
+            overrides.set(id, rgba);
+          }
         }
       }
       if (st.hostGhostRest) {
         ghostExcept = new Set<number>(overrides.keys());
       }
+    } else if (st.hostHighlightSubpartIds && st.hostHighlightSubpartIds.size > 0) {
+      emphasize = true;
+      const rawHc = st.hostHighlightColor || [56 / 255, 189 / 255, 248 / 255, 0.98];
+      const is255 = rawHc[0] > 1 || rawHc[1] > 1 || rawHc[2] > 1;
+      const hc: [number, number, number, number] = is255
+        ? [rawHc[0] / 255, rawHc[1] / 255, rawHc[2] / 255, rawHc[3] > 1 ? rawHc[3] / 255 : rawHc[3]]
+        : [rawHc[0], rawHc[1], rawHc[2], rawHc[3]];
+      ghostExcept = st.hostGhostRest ? new Set<number>() : null;
+      const multiSel = new Set<number>();
+      for (const spId of st.hostHighlightSubpartIds) {
+        const gid = this.subpartIdToGlobalId.get(spId);
+        if (gid !== undefined) {
+          overrides.set(gid, hc);
+          multiSel.add(gid);
+          if (ghostExcept) ghostExcept.add(gid);
+        }
+      }
+      if (multiSel.size > 0) {
+        this.selectedId = null;
+        this.selectedIds = multiSel;
+      }
     } else if (st.hostHighlightKeys && st.hostHighlightKeys.size > 0) {
       emphasize = true;
-      const hc = st.hostHighlightColor || [56 / 255, 189 / 255, 248 / 255, 0.98];
+      const rawHc = st.hostHighlightColor || [56 / 255, 189 / 255, 248 / 255, 0.98];
+      const is255 = rawHc[0] > 1 || rawHc[1] > 1 || rawHc[2] > 1;
+      const hc: [number, number, number, number] = is255
+        ? [rawHc[0] / 255, rawHc[1] / 255, rawHc[2] / 255, rawHc[3] > 1 ? rawHc[3] / 255 : rawHc[3]]
+        : [rawHc[0], rawHc[1], rawHc[2], rawHc[3]];
       ghostExcept = st.hostGhostRest ? new Set<number>() : null;
       const multiSel = new Set<number>();
       for (const sk of st.hostHighlightKeys) {
-        const id = this.syncKeyToId.get(sk);
-        if (id !== undefined) {
+        for (const id of this.getAllGlobalIdsForSyncKey(sk)) {
           overrides.set(id, hc);
           multiSel.add(id);
           if (ghostExcept) ghostExcept.add(id);
         }
       }
-      if (multiSel.size > 0) this.selectedIds = multiSel;
+      if (multiSel.size > 0) {
+        this.selectedId = null;
+        this.selectedIds = multiSel;
+      }
     } else if (st.mode !== 'kind') {
       const focusing = st.mode === 'lens' && st.lensFocus != null;
       if (focusing) ghostExcept = new Set<number>();
-      for (const [sk, id] of this.syncKeyToId.entries()) {
+      for (const [id, sk] of this.idToSyncKey.entries()) {
         if (isIdGhostedSource(id)) continue; // ghosted source stays in native 12% monochrome ghost pass
         const el = this.sceneElementsByKey.get(sk);
         if (!el) continue;
@@ -1538,6 +1685,37 @@ export class BimmuxWebGPUViewer {
     }
     const dist = Math.max(1.2, radius * 2.2);
     void cam.animateTo({ x: t.x + dx * dist, y: t.y + dy * dist, z: t.z + dz * dist }, t, 340);
+    this.dirty = true;
+  }
+
+  focusSubpart(subpartId: string): void {
+    this.focusSubparts([subpartId]);
+  }
+
+  focusSubparts(subpartIds: string[]): void {
+    let minX = Infinity, minY = Infinity, minZ = Infinity;
+    let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+    let found = 0;
+    for (const spId of subpartIds) {
+      const bb = this.subpartIdToBBoxZ.get(spId);
+      if (!bb) continue;
+      const a = zUpToYUpVec(bb.min, this.originM);
+      const b = zUpToYUpVec(bb.max, this.originM);
+      minX = Math.min(minX, a.x, b.x);
+      minY = Math.min(minY, a.y, b.y);
+      minZ = Math.min(minZ, a.z, b.z);
+      maxX = Math.max(maxX, a.x, b.x);
+      maxY = Math.max(maxY, a.y, b.y);
+      maxZ = Math.max(maxZ, a.z, b.z);
+      found++;
+    }
+    if (found === 0) return;
+    void this.renderer.getCamera().frameBounds(
+      { x: minX, y: minY, z: minZ },
+      { x: maxX, y: maxY, z: maxZ },
+      340,
+      1.6
+    );
     this.dirty = true;
   }
 
