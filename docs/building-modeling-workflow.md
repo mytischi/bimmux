@@ -11,11 +11,22 @@ representation, and assumptions that should have been one question.
 ## The short version
 
 1. Settle sources, datum and scope **before** modeling. Ask the open questions in one message.
-2. Fix geometry in the authoring source. Never repair it by hand in Revit.
-3. After **every** conversion, compare the result with what went in. "No errors" is not proof.
-4. Check contacts and gaps, not only clashes. Look at the pictures.
-5. Transfer to a **copy** of the Revit file first, then to the working file after approval.
-6. Touch only what was approved. Prove that everything else stayed the same.
+2. Choose the right authoring path before touching the model (BIMCraft + `bimmux apply` vs surgical edits in a detached Revit copy).
+3. Fix geometry in the authoring source. Never repair it by hand in Revit when using BIMCraft as the source of truth.
+4. After **every** conversion, compare the result with what went in. "No errors" is not proof.
+5. Check contacts and gaps, not only clashes. Look at the pictures.
+6. Transfer to a **copy** of the Revit file first, then to the working file after approval.
+7. Touch only what was approved. Prove that everything else stayed the same.
+
+## Choosing the authoring path
+
+Pick the authoring path based on how much of the model is changing:
+
+- **New buildings, full rebuilds (> 40 % rework), and rapid option studies:** author in BIMCraft and transfer via `bimmux apply`.
+  You get fast 15–30 s iteration cycles and automated geometry QA (`audit`, `clash --gaps`, `render`) outside Revit before committing anything.
+- **Targeted surgical edits to an existing working Revit model (< 20–30 % of elements):** edit directly in a detached copy of the Revit model.
+  This preserves existing `ElementId`s, native `.rfa` families, manual curtain grids, tags, dimensions, and rooms. Use `bimmux` as read-only QA (`bimmux compare`, `bimmux clash --gaps`, `bimmux audit`, `bimmux render`) until full diff-only sync is applicable.
+- **Protections before and after every edit:** keep native project families protected with `--families existing` (the default on `plan` and `apply`), never move `Copy/Monitor` levels, and diff room counts/areas and shared parameters before and after every change.
 
 ---
 
@@ -214,7 +225,8 @@ sources:
 ### Existing Revit files
 
 - Copied and monitored levels belong to coordination. Do not move them; the user decides. Until then use offsets.
-- `apply` replaces the content of a family with the same name. Give your families their own prefix.
+- By default (`--families existing`), `plan` and `apply` never overwrite an existing Revit family that was not created by `bimmux` — they reuse the native family as-is and warn with `NATIVE_FAMILY_GEOMETRY_DIFF` if its bounding box or origin differs from the incoming IR by more than 5 mm. Pass `--families new` to block name collisions with `NATIVE_FAMILY_COLLISION`, or `--families replace` only when you explicitly want to overwrite a native family.
+- `plan` reports any elements marked `lossy` (simplified during conversion), and `apply` refuses before the first Revit write with `REVIT_LOSSY_BLOCKED` unless you fix the source or explicitly pass `--allow-lossy`.
 - Load structural column families into the target file before `apply`.
 - Do not press "load" on an unsigned add-in prompt for the user. That is their decision, unless their own rules (for example `AGENTS.md`) already allow it.
 - Before closing Revit, check for unsaved changes. Close it normally, never by killing the process.

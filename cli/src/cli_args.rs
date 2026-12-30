@@ -1,8 +1,30 @@
 //! Clap CLI argument definitions for `bimmux`.
 
 use crate::update;
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
+
+/// Policy for existing Revit families not owned by bimmux (`--families`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub enum FamilyPolicy {
+    /// Reuse existing unowned native Revit families as-is without overwriting (default)
+    #[default]
+    Existing,
+    /// Refuse to overwrite or reuse an existing unowned native family on name collision
+    New,
+    /// Explicitly opt in to replace even unowned existing native families (logged as a warning)
+    Replace,
+}
+
+impl FamilyPolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Existing => "existing",
+            Self::New => "new",
+            Self::Replace => "replace",
+        }
+    }
+}
 
 #[derive(Parser)]
 #[command(
@@ -116,6 +138,10 @@ pub enum Commands {
         /// Revit shared parameter file (.txt) used to bind missing parameters automatically
         #[arg(long)]
         shared_params: Option<PathBuf>,
+
+        /// Policy for existing unowned native Revit families: existing (reuse as-is, default), new (block on collision), or replace (explicitly overwrite)
+        #[arg(long, value_enum, default_value_t = FamilyPolicy::Existing)]
+        families: FamilyPolicy,
     },
 
     /// Idempotently apply Scene/BIM IR to the active Revit document
@@ -167,6 +193,14 @@ pub enum Commands {
         /// Revit shared parameter file (.txt) used to bind missing parameters automatically
         #[arg(long)]
         shared_params: Option<PathBuf>,
+
+        /// Policy for existing unowned native Revit families: existing (reuse as-is, default), new (block on collision), or replace (explicitly overwrite)
+        #[arg(long, value_enum, default_value_t = FamilyPolicy::Existing)]
+        families: FamilyPolicy,
+
+        /// Allow applying IR elements marked as lossy/simplified (blocked before any Revit write by default)
+        #[arg(long)]
+        allow_lossy: bool,
     },
 
     /// Verify live Revit geometry, volumes, materials, presence, and (--drawings) 2D drawing QA against Revit (read-only)

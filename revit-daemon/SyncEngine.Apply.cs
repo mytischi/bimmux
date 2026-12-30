@@ -25,10 +25,13 @@ namespace Bimmux.RevitDaemon
             IList<string> onlyPatterns = null,
             IList<string> unmatchedIrOnlyPatterns = null,
             string sharedParamsPath = null,
-            bool bisectOnRollback = false)
+            bool bisectOnRollback = false,
+            string familyPolicy = NativeFamilyPolicyHelper.PolicyExisting,
+            bool allowLossy = false)
         {
             batch ??= new ApplyBatch(0, null);
             ValidateSchemaVersion(ir);
+            string normalizedFamilyPolicy = NativeFamilyPolicyHelper.NormalizePolicyOrThrow(familyPolicy);
             var sharedParamFile = SharedParameterFile.LoadFromPath(sharedParamsPath);
             var elements = SortElementsTopologically(ExtractElements(ir));
             int famTotal = (ir.TryGetValue("family_definitions", out var fdRaw) && fdRaw is IList<object> fdList) ? fdList.Count : 0;
@@ -74,6 +77,45 @@ namespace Bimmux.RevitDaemon
             if (batch.NextIndex == 0)
                 WarnOnMonitoredLevelsAndGrids(doc, elements, tracked, warnings);
 
+            // ARC-244 Lossy Gate: refuse BEFORE any family precompilation or Revit write/transaction
+            // if any targeted create/update/adopt element is marked lossy and allowLossy is false.
+            if (batch.NextIndex == 0 && !allowLossy)
+            {
+                var preflightPairs = new List<(Dictionary<string, object> Element, string PlannedAction)>(elements.Count);
+                double preflightDocUnitsToFeet = ctx.ToFeet(1.0);
+                foreach (var el in elements)
+                {
+                    if (NativeFamilyPolicyHelper.TryExtractElementLossy(el) == null)
+                        continue;
+                    string sk = JsonCodec.GetString(el, "sync_key", string.Empty);
+                    string kind = (JsonCodec.GetString(el, "kind", string.Empty) ?? string.Empty).ToLowerInvariant();
+                    var hashes = ElementTracker.ComputeHashes(el, includeAnnotationWriteParams: applyAnnotations);
+                    tracked.TryGetValue(sk, out var existing);
+                    bool hasLive = existing != null && existing.Element != null && IsElementAlive(doc, existing.Element);
+                    string planned = ClassifyTrackedAction(
+                        hasLiveElement: hasLive,
+                        storedHashEncoded: hasLive ? existing.ContentHash : null,
+                        currentHashes: hashes,
+                        applyAnnotations: applyAnnotations,
+                        hasWriteParams: ElementTracker.HasWriteParameters(el),
+                        colorsRequested: false);
+                    if (planned == "noop" && hasLive &&
+                        (BimBuilder.HasIncompleteOwnRailingType(doc, existing.Element) ||
+                         BimBuilder.NeedsThicknessTypeRebind(doc, existing.Element, kind, el, fallbackTypes, preflightDocUnitsToFeet * 304.8)))
+                    {
+                        planned = "update";
+                    }
+                    if (planned == "noop" && hasLive && BimBuilder.NeedsIfcExportUpdate(doc, existing.Element, el))
+                    {
+                        planned = "updated_params_only";
+                    }
+                    preflightPairs.Add((el, planned));
+                }
+                var lossyErr = NativeFamilyPolicyHelper.EvaluateLossyGate(preflightPairs, allowLossy: false);
+                if (lossyErr != null)
+                    throw lossyErr;
+            }
+
             Dictionary<string, BimBuilder.PrecompiledFamilyInfo> precompiledFamilies = null;
             int batchStartIndex = batch.NextIndex;
             int batchProcessedEnd = batchStartIndex;
@@ -87,7 +129,7 @@ namespace Bimmux.RevitDaemon
                 resolveSyncKeyByElementId: id => elementIdToSyncKey.TryGetValue(id, out var sk) ? sk : null,
                 onEarlyCommit: (committedCount, groupCount) => progress?.RecordEarlyCommit(committedCount, groupCount)))
             {
-                var buildCtx = new BimBuildContext(doc, ctx, fallbackTypes, baseDir, tracked, warnings, txContext, ir, sourceId);
+                var buildCtx = new BimBuildContext(doc, ctx, fallbackTypes, baseDir, tracked, warnings, txContext, ir, sourceId, normalizedFamilyPolicy);
                 buildCtx.RecreatedSyncKeys.UnionWith(batch.RecreatedSyncKeys);
                 if (sharedParamFile != null)
                     buildCtx.SharedParams = new SharedParamSession(sharedParamFile, doc);
@@ -671,7 +713,8 @@ namespace Bimmux.RevitDaemon
                     precompiledFamilies,
                     deferredRollbackForBisect,
                     lastElementForBisect,
-                    progress);
+                    progress,
+                    normalizedFamilyPolicy);
             }
 
             return BuildApplyResult();
@@ -730,7 +773,8 @@ namespace Bimmux.RevitDaemon
             Dictionary<string, BimBuilder.PrecompiledFamilyInfo> precompiledFamilies,
             BimmuxException originalRollbackEx,
             LastElementContext lastElement,
-            ApplyProgressTracker progress)
+            ApplyProgressTracker progress,
+            string familyPolicy = NativeFamilyPolicyHelper.PolicyExisting)
         {
             var candidates = new List<BisectCandidate>();
             int clampedStart = Math.Max(0, batchStartIndex);
@@ -782,7 +826,8 @@ namespace Bimmux.RevitDaemon
                     baseDir,
                     sharedParamFile,
                     onlyPatterns,
-                    precompiledFamilies),
+                    precompiledFamilies,
+                    familyPolicy),
                 knownBatchFailure: knownBatchFailure,
                 maxProbes: RollbackBisector.DefaultMaxProbes,
                 isCancelled: () => progress?.IsCancelRequested == true,
@@ -834,7 +879,8 @@ namespace Bimmux.RevitDaemon
             string baseDir,
             SharedParameterFile sharedParamFile,
             IList<string> onlyPatterns,
-            Dictionary<string, BimBuilder.PrecompiledFamilyInfo> precompiledFamilies)
+            Dictionary<string, BimBuilder.PrecompiledFamilyInfo> precompiledFamilies,
+            string familyPolicy = NativeFamilyPolicyHelper.PolicyExisting)
         {
             var probeWarnings = new List<Dictionary<string, object>>();
             var subsetIndices = subset.Select(c => c.Index).ToList();
@@ -860,7 +906,7 @@ namespace Bimmux.RevitDaemon
                 try
                 {
                     var probeBuildCtx = new BimBuildContext(
-                        doc, coordCtx, fallbackTypes, baseDir, probeTracked, probeWarnings, probeTx, ir, sourceId);
+                        doc, coordCtx, fallbackTypes, baseDir, probeTracked, probeWarnings, probeTx, ir, sourceId, familyPolicy);
                     if (sharedParamFile != null)
                         probeBuildCtx.SharedParams = new SharedParamSession(sharedParamFile, doc);
 

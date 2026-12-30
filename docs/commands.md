@@ -41,10 +41,11 @@ bimmux --target 2026 info --json
 bimmux guard lock --doc-pattern "PROD_*"
 bimmux --target 2026 --doc MyModel pull --catalog --out catalog.json
 bimmux --target 2026 --doc MyModel pull --drawings --out model_drawings.ir.json
-bimmux --target 2026 --doc MyModel plan model.ir.json --fallback-types
-bimmux --target 2026 --doc MyModel apply model.ir.json --fallback-types --prune
+bimmux --target 2026 --doc MyModel plan model.ir.json --fallback-types --families existing
+bimmux --target 2026 --doc MyModel apply model.ir.json --fallback-types --families existing --prune
 bimmux --target 2026 --doc MyModel apply model.ir.json --shared-params shared_params.txt
 bimmux --target 2026 --doc MyModel apply model.ir.json --only "wall_*" --batch-seconds 30
+bimmux --target 2026 --doc MyModel apply model.ir.json --allow-lossy
 bimmux --target 2026 --doc MyModel verify model.ir.json --json
 bimmux --target 2026 --doc MyModel verify --drawings --json
 bimmux --target 2026 --doc MyModel verify --drawings model_drawings.ir.json --json
@@ -67,6 +68,14 @@ target:
 The CLI checks the nearest `project.yaml` above the IR file (for `watch`, above the watched file) and above the current directory, and either one can block. `doc save` and IR piped through stdin have only the current directory. A project without a `target:` section is not restricted, and `plan`, `pull`, `verify`, `capture` and `export` always work.
 
 `plan`, `apply`, and `watch` accept `--shared-params <file.txt>` (or `shared_params` in `.bimmux/project.yaml`) to bind missing parameters from a Revit shared parameter file. On curtain walls, `curtain.mullion_parameters`, `curtain.panel_parameters`, and `curtain.panel_parameters_by_type` (per panel or basic wall type name, overlaying `panel_parameters`) write instance parameters to every mullion and every panel (skipping doors/windows and own IR inserts), and `--shared-params` binds them to curtain wall mullions and panels as well.
+
+Native family protection (`--families`) and lossy gate (`--allow-lossy`):
+- `plan` and `apply` accept `--families <existing|new|replace>` (default `existing`):
+  - `existing` (default): never overwrites an existing Revit family that lacks `bimmux` ownership provenance — even when the incoming `family_definition` is parametric. Reuses the native family as-is and emits a `NATIVE_FAMILY_GEOMETRY_DIFF` warning with `dx_mm`, `dy_mm`, `dz_mm`, and `origin_delta_mm` when dimensions or origin differ by more than 5 mm. Families owned by `bimmux` update normally, and missing families are created.
+  - `new`: refuses to overwrite or reuse an unowned native family that shares the same name and emits `NATIVE_FAMILY_COLLISION`.
+  - `replace`: explicit opt-in to replace even unowned existing native families (logged as `NATIVE_FAMILY_REPLACED` in both `plan` and `apply`).
+- `plan` prints a `family_actions` table (`reuse_native`, `create_new`, `update_owned`, `replace_native`, `blocked_native`, instance count, and `bbox_diff_mm`) and a `Lossy:` summary line (RPC `lossy_summary`) grouped by reason whenever IR elements carry `lossy` or `extensions.lossy`.
+- `apply` refuses **before the first Revit write or transaction** with `REVIT_LOSSY_BLOCKED` (exit code 2) if any targeted create/update element is marked `lossy`, unless `--allow-lossy` is explicitly passed.
 
 Checks such as `bimmux clash --filter` attach `annotations[]` to elements:
 - `apply` writes `annotations[].write_parameters` into Revit parameters. `--no-annotations` skips them. Use the same option on `plan`, otherwise it reports these values as changes.

@@ -139,7 +139,9 @@ impl CliError {
             | "IFC_PSETS_UNREADABLE"
             | "IFC_PSETS_INVALID"
             | "SHORT_CURVE"
-            | "UNCLOSED_LOOP" => EXIT_VALIDATION_OR_DIFF,
+            | "UNCLOSED_LOOP"
+            | "REVIT_LOSSY_BLOCKED"
+            | "INVALID_FAMILY_POLICY" => EXIT_VALIDATION_OR_DIFF,
             _ => EXIT_REVIT_API,
         };
 

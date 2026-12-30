@@ -631,6 +631,7 @@ namespace Bimmux.RevitDaemon
         public Document Doc { get; }
         public CoordContext Ctx { get; }
         public bool FallbackTypes { get; }
+        public string FamilyPolicy { get; }
         /// <summary>Generated families that could not be built: not tried again for every element.</summary>
         public HashSet<string> FailedOwnFamilies { get; } = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         public string BaseDir { get; }
@@ -801,11 +802,13 @@ namespace Bimmux.RevitDaemon
             List<Dictionary<string, object>> warnings,
             BatchTransactionContext txContext = null,
             Dictionary<string, object> ir = null,
-            string sourceId = null)
+            string sourceId = null,
+            string familyPolicy = NativeFamilyPolicyHelper.PolicyExisting)
         {
             Doc = doc;
             Ctx = ctx;
             FallbackTypes = fallbackTypes;
+            FamilyPolicy = NativeFamilyPolicyHelper.NormalizePolicyOrThrow(familyPolicy);
             BaseDir = baseDir;
             Warnings = warnings;
             TxContext = txContext;
