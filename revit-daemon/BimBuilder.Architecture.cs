@@ -743,6 +743,13 @@ namespace Bimmux.RevitDaemon
                 var baseLevelId = baseLevel.Id;
                 var wallTypeId = wallType.Id;
                 var locLineProf = JsonCodec.GetString(el, "location_line");
+                var profilePointsFt = SampleCurveLoopPointsFt(profileCurves);
+                var irCenterlineLine = TryReadProfileWallCenterline(el, b.Ctx, b.ShortCurveTol);
+                var constraintTargets = ComputeProfileWallConstraintTargetsForRevit(
+                    profilePointsFt,
+                    baseLevel.ProjectElevation,
+                    el,
+                    b.Ctx);
 
                 bool recreated = false;
                 if (existing?.Element is Wall oldProfileWall && oldProfileWall.IsValidObject)
@@ -762,6 +769,10 @@ namespace Bimmux.RevitDaemon
 
                     if (b.TxContext != null && wallSketchId != null && wallSketchId != ElementId.InvalidElementId)
                     {
+                        // Normalize constraints before editing the profile sketch so a stale top constraint
+                        // cannot clip or reject the updated profile geometry inside SketchEditScope.
+                        ApplyProfileWallConstraints(b, oldProfileWall, baseLevelId, constraintTargets);
+
                         bool sketchOk = b.TxContext.RunOutsideTransaction(() =>
                             TryUpdateSketchInPlace(b.Doc, wallSketchId, new List<CurveLoop> { profileLoop }, syncKey, b.Warnings));
 
@@ -772,6 +783,12 @@ namespace Bimmux.RevitDaemon
                             {
                                 if (updatedWall.GetTypeId() != wallTypeId)
                                     updatedWall.ChangeTypeId(wallTypeId);
+                                ApplyProfileWallJoinEndsAndRestoreCenterline(
+                                    b, updatedWall, el, irCenterlineLine, isUpdate: true, syncKey);
+                                ApplyProfileWallConstraints(b, updatedWall, baseLevelId, constraintTargets);
+                                var structParamProf = updatedWall.get_Parameter(BuiltInParameter.WALL_STRUCTURAL_SIGNIFICANT);
+                                if (structParamProf != null && !structParamProf.IsReadOnly)
+                                    structParamProf.Set(structural ? 1 : 0);
                                 if (updatedWall.Flipped != flipped)
                                 {
                                     try { updatedWall.Flip(); } catch { }
@@ -784,6 +801,7 @@ namespace Bimmux.RevitDaemon
                                 }
                                 if (hasCurtainLines)
                                     SyncCurtainWall(b, updatedWall, el, syncKey);
+                                VerifyProfileWallBboxAndWarn(b, updatedWall, profilePointsFt, irCenterlineLine, syncKey);
                                 return new BimApplyItemResult { Element = updatedWall, Action = "updated_in_place" };
                             }
                         }
@@ -798,7 +816,11 @@ namespace Bimmux.RevitDaemon
                 }
 
                 var profileWall = Wall.Create(b.Doc, profileCurves, wallTypeId, baseLevelId, structural);
-                if (flipped)
+                ApplyProfileWallJoinEndsAndRestoreCenterline(
+                    b, profileWall, el, irCenterlineLine, isUpdate: false, syncKey);
+                ApplyProfileWallConstraints(b, profileWall, baseLevelId, constraintTargets);
+
+                if (profileWall.Flipped != flipped)
                 {
                     try { profileWall.Flip(); } catch { }
                 }
@@ -812,6 +834,8 @@ namespace Bimmux.RevitDaemon
 
                 if (hasCurtainLines)
                     SyncCurtainWall(b, profileWall, el, syncKey);
+
+                VerifyProfileWallBboxAndWarn(b, profileWall, profilePointsFt, irCenterlineLine, syncKey);
 
                 return new BimApplyItemResult { Element = profileWall, Action = recreated ? "recreated" : "created" };
             }
@@ -1012,6 +1036,332 @@ namespace Bimmux.RevitDaemon
                     ["message"] = $"Wall '{syncKey}' (id={wall.Id.Value}) axis/endpoints drifted {maxDrift:F1}mm from IR curve (start={d0:F1}mm, mid={dm:F1}mm, end={d1:F1}mm)."
                 });
             }
+        }
+
+        private static List<XYZ> SampleCurveLoopPointsFt(IList<Curve> curves)
+        {
+            var pts = new List<XYZ>();
+            if (curves == null)
+                return pts;
+
+            foreach (var c in curves)
+            {
+                if (c == null) continue;
+                IList<XYZ> tess = null;
+                try { tess = c.Tessellate(); } catch { }
+                if (tess != null && tess.Count > 0)
+                {
+                    for (int i = 0; i < tess.Count; i++)
+                        pts.Add(tess[i]);
+                }
+                else
+                {
+                    pts.Add(c.GetEndPoint(0));
+                    pts.Add(c.GetEndPoint(1));
+                }
+            }
+
+            return pts;
+        }
+
+        private static Line TryReadProfileWallCenterline(Dictionary<string, object> el, CoordContext ctx, double shortCurveTol)
+        {
+            if (el == null || !el.TryGetValue("curve", out var rawCurveObj) || !(rawCurveObj is Dictionary<string, object> curveDict))
+                return null;
+
+            string curveType = (JsonCodec.GetString(curveDict, "type", string.Empty) ?? string.Empty).Trim().ToLowerInvariant();
+            if (curveType != "line")
+                return null;
+
+            try
+            {
+                return GeometryConverter.ToRevitCurve(curveDict, ctx, shortCurveTol) as Line;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static ProfileWallConstraintTargets ComputeProfileWallConstraintTargetsForRevit(
+            IList<XYZ> profilePointsFt,
+            double levelElevFt,
+            Dictionary<string, object> el,
+            CoordContext ctx)
+        {
+            double? explicitBaseOffsetMm = null;
+            if (el != null && el.TryGetValue("base_offset", out var boRaw) && ProfileWallHelper.TryToDouble(boRaw, out double boVal))
+                explicitBaseOffsetMm = ctx.ToFeet(boVal) * ProfileWallHelper.MmPerFoot;
+
+            double? explicitHeightMm = null;
+            if (el != null && el.TryGetValue("height", out var hRaw) && ProfileWallHelper.TryToDouble(hRaw, out double hVal))
+                explicitHeightMm = ctx.ToFeet(hVal) * ProfileWallHelper.MmPerFoot;
+
+            var ptsMm = new List<Point3Mm>(profilePointsFt?.Count ?? 0);
+            if (profilePointsFt != null)
+            {
+                for (int i = 0; i < profilePointsFt.Count; i++)
+                {
+                    var p = profilePointsFt[i];
+                    ptsMm.Add(new Point3Mm(
+                        p.X * ProfileWallHelper.MmPerFoot,
+                        p.Y * ProfileWallHelper.MmPerFoot,
+                        p.Z * ProfileWallHelper.MmPerFoot));
+                }
+            }
+
+            return ProfileWallHelper.ComputeProfileWallConstraintTargets(
+                ptsMm,
+                levelElevFt * ProfileWallHelper.MmPerFoot,
+                explicitBaseOffsetMm,
+                explicitHeightMm);
+        }
+
+        private static void ApplyProfileWallConstraints(
+            BimBuildContext b,
+            Wall wall,
+            ElementId baseLevelId,
+            ProfileWallConstraintTargets targets)
+        {
+            // 1. Set WALL_BASE_CONSTRAINT to level.Id (if different)
+            var baseConstraintParam = wall.get_Parameter(BuiltInParameter.WALL_BASE_CONSTRAINT);
+            if (baseConstraintParam != null && !baseConstraintParam.IsReadOnly && baseConstraintParam.AsElementId() != baseLevelId)
+                baseConstraintParam.Set(baseLevelId);
+
+            // 2. Clear WALL_HEIGHT_TYPE to ElementId.InvalidElementId (unconnected, so a prior wall's top constraint never clips the profile)
+            var topConstraintParam = wall.get_Parameter(BuiltInParameter.WALL_HEIGHT_TYPE);
+            if (targets.ClearTopConstraint && topConstraintParam != null && !topConstraintParam.IsReadOnly &&
+                topConstraintParam.AsElementId() != ElementId.InvalidElementId)
+            {
+                topConstraintParam.Set(ElementId.InvalidElementId);
+            }
+
+            // 3. Set WALL_BASE_OFFSET to baseOffsetFt
+            var baseOffsetParam = wall.get_Parameter(BuiltInParameter.WALL_BASE_OFFSET);
+            if (baseOffsetParam != null && !baseOffsetParam.IsReadOnly &&
+                Math.Abs(baseOffsetParam.AsDouble() - targets.BaseOffsetFt) > 1e-6)
+            {
+                baseOffsetParam.Set(targets.BaseOffsetFt);
+            }
+
+            // 4. Regenerate before applying unconnected height
+            b.Doc.Regenerate();
+
+            // 5. Set WALL_USER_HEIGHT_PARAM to heightFt (when positive and not read-only)
+            if (targets.HeightFt > 1e-4)
+            {
+                var heightParam = wall.get_Parameter(BuiltInParameter.WALL_USER_HEIGHT_PARAM);
+                if (heightParam != null && !heightParam.IsReadOnly &&
+                    Math.Abs(heightParam.AsDouble() - targets.HeightFt) > 1e-6)
+                {
+                    heightParam.Set(targets.HeightFt);
+                }
+            }
+
+            // 6. Regenerate after height update
+            b.Doc.Regenerate();
+        }
+
+        private static void ApplyProfileWallJoinEndsAndRestoreCenterline(
+            BimBuildContext b,
+            Wall wall,
+            Dictionary<string, object> el,
+            Line irCenterlineLine,
+            bool isUpdate,
+            string syncKey)
+        {
+            bool? curJoin0 = isUpdate ? (bool?)WallUtils.IsWallJoinAllowedAtEnd(wall, 0) : null;
+            bool? curJoin1 = isUpdate ? (bool?)WallUtils.IsWallJoinAllowedAtEnd(wall, 1) : null;
+            var (targetJoin0, targetJoin1) = ProfileWallHelper.ResolveProfileWallJoinEnds(el, curJoin0, curJoin1);
+
+            if (!targetJoin0) WallUtils.DisallowWallJoinAtEnd(wall, 0);
+            if (!targetJoin1) WallUtils.DisallowWallJoinAtEnd(wall, 1);
+
+            b.Doc.Regenerate();
+
+            if (irCenterlineLine != null && (!targetJoin0 || !targetJoin1) &&
+                wall.Location is LocationCurve lc && lc.Curve is Line actLine)
+            {
+                var exp0 = irCenterlineLine.GetEndPoint(0);
+                var exp1 = irCenterlineLine.GetEndPoint(1);
+                var act0 = actLine.GetEndPoint(0);
+                var act1 = actLine.GetEndPoint(1);
+
+                var drift = ProfileWallHelper.DoesLocationCurveDrift(
+                    (exp0.X * ProfileWallHelper.MmPerFoot, exp0.Y * ProfileWallHelper.MmPerFoot),
+                    (exp1.X * ProfileWallHelper.MmPerFoot, exp1.Y * ProfileWallHelper.MmPerFoot),
+                    (act0.X * ProfileWallHelper.MmPerFoot, act0.Y * ProfileWallHelper.MmPerFoot),
+                    (act1.X * ProfileWallHelper.MmPerFoot, act1.Y * ProfileWallHelper.MmPerFoot),
+                    toleranceMm: ProfileWallHelper.DefaultLocationCurveDriftToleranceMm);
+
+                if (drift.Drifted)
+                {
+                    double zFt = act0.Z;
+                    var p0 = new XYZ(exp0.X, exp0.Y, zFt);
+                    var p1 = new XYZ(exp1.X, exp1.Y, zFt);
+                    if (p0.DistanceTo(p1) > b.ShortCurveTol)
+                    {
+                        var restored = drift.IsReversed
+                            ? Line.CreateBound(p1, p0)
+                            : Line.CreateBound(p0, p1);
+                        try
+                        {
+                            lc.Curve = restored;
+                            b.Doc.Regenerate();
+                        }
+                        catch (Exception ex)
+                        {
+                            b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                            {
+                                ["source"] = "profile_wall_verify",
+                                ["severity"] = "warning",
+                                ["code"] = "PROFILE_WALL_CENTERLINE_RESTORE_FAILED",
+                                ["sync_key"] = syncKey,
+                                ["max_drift_mm"] = Math.Round(drift.MaxDriftMm, 2),
+                                ["message"] = $"Profiled wall '{syncKey}' (id={wall.Id.Value}) LocationCurve drifted {drift.MaxDriftMm:F1}mm and centerline restoration failed: {ex.Message}"
+                            });
+                        }
+                    }
+                }
+            }
+
+            bool reallowed = false;
+            if (targetJoin0 && !WallUtils.IsWallJoinAllowedAtEnd(wall, 0))
+            {
+                WallUtils.AllowWallJoinAtEnd(wall, 0);
+                reallowed = true;
+            }
+            if (targetJoin1 && !WallUtils.IsWallJoinAllowedAtEnd(wall, 1))
+            {
+                WallUtils.AllowWallJoinAtEnd(wall, 1);
+                reallowed = true;
+            }
+            if (reallowed)
+                b.Doc.Regenerate();
+        }
+
+        private static double? TryReadActualProfileSketchLengthMm(Document doc, Wall wall, (double Ux, double Uy) axisDir)
+        {
+            if (doc != null && wall != null)
+            {
+                try
+                {
+                    var sketchId = wall.SketchId;
+                    if (sketchId != null && sketchId != ElementId.InvalidElementId && doc.GetElement(sketchId) is Sketch sketch)
+                    {
+                        double minProj = double.PositiveInfinity;
+                        double maxProj = double.NegativeInfinity;
+                        var profileArr = sketch.Profile;
+                        if (profileArr != null)
+                        {
+                            foreach (CurveArray arr in profileArr)
+                            {
+                                if (arr == null) continue;
+                                foreach (Curve c in arr)
+                                {
+                                    if (c == null) continue;
+                                    IList<XYZ> pts = null;
+                                    try { pts = c.Tessellate(); } catch { }
+                                    if (pts == null || pts.Count == 0)
+                                        pts = new List<XYZ> { c.GetEndPoint(0), c.GetEndPoint(1) };
+
+                                    for (int i = 0; i < pts.Count; i++)
+                                    {
+                                        double proj = pts[i].X * axisDir.Ux + pts[i].Y * axisDir.Uy;
+                                        if (proj < minProj) minProj = proj;
+                                        if (proj > maxProj) maxProj = proj;
+                                    }
+                                }
+                            }
+                        }
+
+                        if (!double.IsInfinity(minProj) && !double.IsInfinity(maxProj) && maxProj > minProj)
+                            return (maxProj - minProj) * ProfileWallHelper.MmPerFoot;
+                    }
+                }
+                catch { }
+
+                try
+                {
+                    if (wall.Location is LocationCurve lc && lc.Curve != null)
+                        return lc.Curve.Length * ProfileWallHelper.MmPerFoot;
+                }
+                catch { }
+            }
+
+            return null;
+        }
+
+        private static void VerifyProfileWallBboxAndWarn(
+            BimBuildContext b,
+            Wall wall,
+            IList<XYZ> profilePointsFt,
+            Line irCenterlineLine,
+            string syncKey,
+            double toleranceMm = ProfileWallHelper.DefaultBboxToleranceMm)
+        {
+            if (b == null || wall == null || profilePointsFt == null || profilePointsFt.Count == 0)
+                return;
+
+            b.Doc.Regenerate();
+            var bb = wall.get_BoundingBox(null);
+            if (bb == null)
+                return;
+
+            // Subtract OriginFeet when unrotated so warning coordinates match IR mm;
+            // when rotated, compare directly in Revit internal AABB axes.
+            var originShift = Math.Abs(b.Ctx.RotationRad) <= 1e-9 ? b.Ctx.OriginFeet : XYZ.Zero;
+            var ptsMm = new List<Point3Mm>(profilePointsFt.Count);
+            for (int i = 0; i < profilePointsFt.Count; i++)
+            {
+                var p = profilePointsFt[i];
+                ptsMm.Add(new Point3Mm(
+                    (p.X - originShift.X) * ProfileWallHelper.MmPerFoot,
+                    (p.Y - originShift.Y) * ProfileWallHelper.MmPerFoot,
+                    (p.Z - originShift.Z) * ProfileWallHelper.MmPerFoot));
+            }
+
+            (double X, double Y)? axisStartMm = null;
+            (double X, double Y)? axisEndMm = null;
+            if (irCenterlineLine != null)
+            {
+                var s = irCenterlineLine.GetEndPoint(0);
+                var e = irCenterlineLine.GetEndPoint(1);
+                axisStartMm = ((s.X - originShift.X) * ProfileWallHelper.MmPerFoot, (s.Y - originShift.Y) * ProfileWallHelper.MmPerFoot);
+                axisEndMm = ((e.X - originShift.X) * ProfileWallHelper.MmPerFoot, (e.Y - originShift.Y) * ProfileWallHelper.MmPerFoot);
+            }
+
+            double wallWidthFt = (!double.IsNaN(wall.Width) && !double.IsInfinity(wall.Width) && wall.Width > 1e-6)
+                ? wall.Width
+                : 0.0;
+            double wallThicknessMm = wallWidthFt * ProfileWallHelper.MmPerFoot;
+
+            var expectedBbox = ProfileWallHelper.ComputeExpectedProfileBboxMm(
+                ptsMm,
+                wallThicknessMm,
+                axisStartMm,
+                axisEndMm);
+
+            var actualBbox = new ProfileWallBboxMm(
+                minX: (bb.Min.X - originShift.X) * ProfileWallHelper.MmPerFoot,
+                minY: (bb.Min.Y - originShift.Y) * ProfileWallHelper.MmPerFoot,
+                minZ: (bb.Min.Z - originShift.Z) * ProfileWallHelper.MmPerFoot,
+                maxX: (bb.Max.X - originShift.X) * ProfileWallHelper.MmPerFoot,
+                maxY: (bb.Max.Y - originShift.Y) * ProfileWallHelper.MmPerFoot,
+                maxZ: (bb.Max.Z - originShift.Z) * ProfileWallHelper.MmPerFoot);
+
+            var axisDir = ProfileWallHelper.ResolveProfileAxisDirectionXy(ptsMm, axisStartMm, axisEndMm);
+            double? actualSketchLengthMm = TryReadActualProfileSketchLengthMm(b.Doc, wall, axisDir);
+
+            var cmp = ProfileWallHelper.CompareProfileWallBbox(
+                expectedBbox,
+                actualBbox,
+                toleranceMm,
+                actualSketchLengthMm);
+
+            var warning = ProfileWallHelper.BuildProfileWallVerifyWarning(syncKey, wall.Id.Value, cmp);
+            if (warning != null)
+                b.Warnings.Add(warning);
         }
 
         private static BimApplyItemResult UpsertFloor(BimBuildContext b, Dictionary<string, object> el, TrackRecord existing)
