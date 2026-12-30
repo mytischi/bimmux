@@ -20,10 +20,11 @@ use bimmux_geom::{
 };
 use bimmux_import::{build_ir_from_file, ImportFileOptions};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const DEFAULT_QUANT_MIN_MM: f64 = 5.0;
 const MAX_SAMPLE_KEYS_PER_GROUP: usize = 5;
@@ -204,10 +205,172 @@ pub struct CompareReport {
     pub warnings: Vec<String>,
 }
 
+#[derive(Debug, Clone, Default, Deserialize)]
+struct RevitBasePointMm {
+    #[serde(default)]
+    x_mm: f64,
+    #[serde(default)]
+    y_mm: f64,
+    #[serde(default)]
+    z_mm: f64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub(crate) struct RevitCompareSnapshot {
+    #[serde(default)]
+    pub(crate) document: String,
+    #[serde(default)]
+    project_base_point: Option<RevitBasePointMm>,
+    #[serde(default)]
+    survey_point: Option<RevitBasePointMm>,
+    #[serde(default)]
+    elements: Vec<RevitCompareElement>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct RevitCompareElement {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    sync_key: String,
+    #[serde(default)]
+    unique_id: String,
+    #[serde(default)]
+    ifc_guid: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    category: String,
+    #[serde(default)]
+    solid_volume_mm3: Option<f64>,
+    #[serde(default)]
+    computed_volume_mm3: Option<f64>,
+    #[serde(default)]
+    vertices: Vec<f64>,
+    #[serde(default)]
+    indices: Vec<u32>,
+}
+
+enum LoadedPayload {
+    Ir {
+        doc: Value,
+        prebuilt: Option<PrebuiltMeshMap>,
+    },
+    RevitSnapshot(RevitCompareSnapshot),
+}
+
 struct LoadedSide {
-    ir_doc: Value,
-    prebuilt: Option<PrebuiltMeshMap>,
+    payload: LoadedPayload,
     meta: CompareSideMeta,
+}
+
+struct CoordFrame {
+    pbp: [f64; 3],
+    origin_base: [f64; 3],
+    offset_mm: [f64; 3],
+    cos_r: f64,
+    sin_r: f64,
+}
+
+impl CoordFrame {
+    fn from_ir_and_snapshot(ir_doc: &Value, snapshot: &RevitCompareSnapshot) -> Self {
+        let units = ir_doc.get("units").and_then(Value::as_str).unwrap_or("mm");
+        let scale = if units.eq_ignore_ascii_case("m") {
+            1000.0
+        } else {
+            1.0
+        };
+        let pbp = snapshot
+            .project_base_point
+            .as_ref()
+            .map(|p| [p.x_mm, p.y_mm, p.z_mm])
+            .unwrap_or([0.0; 3]);
+        let sp = snapshot
+            .survey_point
+            .as_ref()
+            .map(|p| [p.x_mm, p.y_mm, p.z_mm])
+            .unwrap_or([0.0; 3]);
+
+        let cs = ir_doc.get("coord_system");
+        let origin = cs
+            .and_then(|c| c.get("origin"))
+            .and_then(Value::as_str)
+            .unwrap_or("project_base")
+            .trim()
+            .to_ascii_lowercase();
+
+        let origin_base = match origin.as_str() {
+            "internal" => [0.0; 3],
+            "survey" => sp,
+            _ => pbp,
+        };
+
+        let offset_mm = cs
+            .and_then(|c| c.get("offset"))
+            .and_then(Value::as_array)
+            .filter(|a| a.len() == 3)
+            .map(|a| {
+                [
+                    a[0].as_f64().unwrap_or(0.0) * scale,
+                    a[1].as_f64().unwrap_or(0.0) * scale,
+                    a[2].as_f64().unwrap_or(0.0) * scale,
+                ]
+            })
+            .unwrap_or([0.0; 3]);
+
+        let rot_deg = cs
+            .and_then(|c| c.get("rotation_deg"))
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        let (sin_r, cos_r) = rot_deg.to_radians().sin_cos();
+
+        Self {
+            pbp,
+            origin_base,
+            offset_mm,
+            cos_r,
+            sin_r,
+        }
+    }
+
+    /// Transform an IR coordinate point (mm) into Revit Project Coordinates (relative to PBP).
+    fn ir_to_project(&self, p: [f64; 3]) -> [f64; 3] {
+        let rx = p[0] * self.cos_r - p[1] * self.sin_r;
+        let ry = p[0] * self.sin_r + p[1] * self.cos_r;
+        [
+            rx + self.origin_base[0] + self.offset_mm[0] - self.pbp[0],
+            ry + self.origin_base[1] + self.offset_mm[1] - self.pbp[1],
+            p[2] + self.origin_base[2] + self.offset_mm[2] - self.pbp[2],
+        ]
+    }
+}
+
+fn apply_coord_frame_to_items(items: &mut [CompareItem], frame: &CoordFrame) {
+    for item in items.iter_mut() {
+        if !item.has_geometry {
+            continue;
+        }
+        item.centroid = frame.ir_to_project(item.centroid);
+        let mn = item.aabb_min;
+        let mx = item.aabb_max;
+        let mut new_min = [f64::INFINITY; 3];
+        let mut new_max = [f64::NEG_INFINITY; 3];
+        for &x in &[mn[0], mx[0]] {
+            for &y in &[mn[1], mx[1]] {
+                for &z in &[mn[2], mx[2]] {
+                    let tp = frame.ir_to_project([x, y, z]);
+                    for k in 0..3 {
+                        new_min[k] = new_min[k].min(tp[k]);
+                        new_max[k] = new_max[k].max(tp[k]);
+                    }
+                }
+            }
+        }
+        item.aabb_min = new_min;
+        item.aabb_max = new_max;
+    }
 }
 
 fn round2(v: f64) -> f64 {
@@ -297,57 +460,61 @@ fn load_revit_side(
     expected_doc: Option<&str>,
 ) -> Result<LoadedSide, CliError> {
     let target = pipe::resolve_target(target_selector)?;
+    let ts_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let cache_path = std::env::temp_dir().join(format!(
+        "bimmux_compare_revit_{}_{}.json",
+        std::process::id(),
+        ts_ms
+    ));
+
     let resp = pipe::call_pipe(
         &target.meta.pipe_name,
-        "pull",
+        "pull_clash_geometry",
         json!({
-            "categories": [],
-            "tracked_only": false,
-            "include_inserts": true,
-            "inserts_as_instances": true,
+            "out_path": cache_path.to_string_lossy(),
             "include_links": false,
-            "include_quantities": true,
-            "include_drawings": false,
-            "extra_params": [],
-            "units": "mm",
-            "origin": "project_base",
+            "tracked_only": false,
+            "categories": [],
+            "sync_keys": [],
             "expected_doc": expected_doc.unwrap_or("")
         }),
-        60_000,
+        125_000,
     )
     .map_err(pipe_err)?;
     check_rpc_ok(&resp)?;
 
-    let payload = resp.get("result").cloned().ok_or_else(|| {
+    let raw_bytes = fs::read(&cache_path).map_err(|e| {
         CliError::new(
             EXIT_INTERNAL,
-            "REVIT_PULL_EMPTY",
-            "Revit 'pull' RPC succeeded without a result payload.",
+            "IO_ERROR",
+            format!(
+                "Failed reading Revit compare geometry snapshot '{}': {}",
+                cache_path.display(),
+                e
+            ),
+        )
+    });
+    let _ = fs::remove_file(&cache_path);
+    let raw_bytes = raw_bytes?;
+
+    let snapshot: RevitCompareSnapshot = serde_json::from_slice(&raw_bytes).map_err(|e| {
+        CliError::new(
+            EXIT_INTERNAL,
+            "SNAPSHOT_PARSE_ERROR",
+            format!("Failed parsing Revit geometry snapshot: {}", e),
         )
     })?;
-    if !payload.is_object() {
-        return Err(CliError::new(
-            EXIT_INTERNAL,
-            "REVIT_PULL_INVALID",
-            "Revit 'pull' RPC returned a non-object result payload.",
-        ));
-    }
 
-    let doc_name = target
-        .live_active_document
-        .clone()
-        .or_else(|| target.meta.active_document.clone())
-        .or_else(|| {
-            payload
-                .get("source")
-                .and_then(|s| s.get("file"))
-                .and_then(Value::as_str)
-                .map(String::from)
-        });
+    let doc_name = (!snapshot.document.trim().is_empty())
+        .then(|| snapshot.document.clone())
+        .or_else(|| target.live_active_document.clone())
+        .or_else(|| target.meta.active_document.clone());
 
     Ok(LoadedSide {
-        ir_doc: payload,
-        prebuilt: None,
+        payload: LoadedPayload::RevitSnapshot(snapshot),
         meta: CompareSideMeta {
             input: raw.to_string(),
             format: "revit".to_string(),
@@ -371,8 +538,10 @@ fn load_compare_side(
     if raw == "-" {
         let loaded = ir::load_ir(None).map_err(remap_input_error)?;
         return Ok(LoadedSide {
-            ir_doc: loaded.doc,
-            prebuilt: None,
+            payload: LoadedPayload::Ir {
+                doc: loaded.doc,
+                prebuilt: None,
+            },
             meta: CompareSideMeta {
                 input: "-".to_string(),
                 format: "ir".to_string(),
@@ -402,8 +571,10 @@ fn load_compare_side(
         "bimc" | "bimcraft" => {
             let doc = read_bimcraft_via_plugin(path).map_err(remap_input_error)?;
             Ok(LoadedSide {
-                ir_doc: doc,
-                prebuilt: None,
+                payload: LoadedPayload::Ir {
+                    doc,
+                    prebuilt: None,
+                },
                 meta: CompareSideMeta {
                     input: raw.to_string(),
                     format: "bimc".to_string(),
@@ -426,8 +597,10 @@ fn load_compare_side(
                 )
             })?;
             Ok(LoadedSide {
-                ir_doc: imported.ir_doc,
-                prebuilt: imported.prebuilt_meshes,
+                payload: LoadedPayload::Ir {
+                    doc: imported.ir_doc,
+                    prebuilt: imported.prebuilt_meshes,
+                },
                 meta: CompareSideMeta {
                     input: raw.to_string(),
                     format: ext,
@@ -439,8 +612,10 @@ fn load_compare_side(
         "json" | "ndjson" => {
             let loaded = ir::load_ir(Some(path)).map_err(remap_input_error)?;
             Ok(LoadedSide {
-                ir_doc: loaded.doc,
-                prebuilt: None,
+                payload: LoadedPayload::Ir {
+                    doc: loaded.doc,
+                    prebuilt: None,
+                },
                 meta: CompareSideMeta {
                     input: raw.to_string(),
                     format: if ext == "ndjson" { "ndjson" } else { "ir" }.to_string(),
@@ -467,6 +642,40 @@ fn non_empty_str(val: Option<&Value>) -> Option<String> {
         .map(String::from)
 }
 
+/// Standard 22-character buildingSMART IFC GlobalIds use a case-sensitive base64 alphabet
+/// (`0-9A-Za-z_$`, no hyphens). Hex UUIDs and Revit UniqueIds remain case-insensitive.
+fn is_ifc_base64_guid(s: &str) -> bool {
+    s.len() == 22
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
+}
+
+fn normalize_guid_key(s: &str) -> String {
+    if is_ifc_base64_guid(s) {
+        s.to_string()
+    } else {
+        s.to_ascii_lowercase()
+    }
+}
+
+fn collect_guid_keys(candidates: impl IntoIterator<Item = Option<String>>) -> (Option<String>, Vec<String>) {
+    let mut primary: Option<String> = None;
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut keys: Vec<String> = Vec::new();
+
+    for cand in candidates.into_iter().flatten() {
+        if primary.is_none() {
+            primary = Some(cand.clone());
+        }
+        let key = normalize_guid_key(&cand);
+        if seen.insert(key.clone()) {
+            keys.push(key);
+        }
+    }
+
+    (primary, keys)
+}
+
 fn extract_guids(el: &Value) -> (Option<String>, Vec<String>) {
     let ext = el.get("extensions");
     let candidates = [
@@ -486,21 +695,7 @@ fn extract_guids(el: &Value) -> (Option<String>, Vec<String>) {
         non_empty_str(el.get("global_id")),
     ];
 
-    let mut primary: Option<String> = None;
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut all_lower: Vec<String> = Vec::new();
-
-    for cand in candidates.into_iter().flatten() {
-        if primary.is_none() {
-            primary = Some(cand.clone());
-        }
-        let low = cand.to_ascii_lowercase();
-        if seen.insert(low.clone()) {
-            all_lower.push(low);
-        }
-    }
-
-    (primary, all_lower)
+    collect_guid_keys(candidates)
 }
 
 fn map_ifc_class(cls: &str) -> Option<&'static str> {
@@ -542,40 +737,62 @@ fn map_ifc_class(cls: &str) -> Option<&'static str> {
 }
 
 fn map_category(cat: &str) -> Option<&'static str> {
-    match cat.trim().to_ascii_lowercase().as_str() {
-        "ost_walls" | "walls" | "wall" => Some("wall"),
-        "ost_windows" | "windows" | "window" => Some("window"),
-        "ost_doors" | "doors" | "door" => Some("door"),
-        "ost_floors" | "floors" | "floor" | "slabs" | "slab" => Some("floor"),
-        "ost_roofs" | "roofs" | "roof" => Some("roof"),
-        "ost_ceilings" | "ceilings" | "ceiling" => Some("ceiling"),
-        "ost_columns" | "ost_structuralcolumns" | "columns" | "structural columns" | "column" => {
-            Some("column")
+    match cat.trim().to_lowercase().as_str() {
+        "ost_walls" | "walls" | "wall" | "стены" => Some("wall"),
+        "ost_windows" | "windows" | "window" | "окна" => Some("window"),
+        "ost_doors" | "doors" | "door" | "двери" => Some("door"),
+        "ost_floors" | "floors" | "floor" | "slabs" | "slab" | "перекрытия" => Some("floor"),
+        "ost_roofs" | "roofs" | "roof" | "крыши" => Some("roof"),
+        "ost_ceilings" | "ceilings" | "ceiling" | "потолки" => Some("ceiling"),
+        "ost_columns"
+        | "ost_structuralcolumns"
+        | "columns"
+        | "structural columns"
+        | "column"
+        | "колонны"
+        | "несущие колонны" => Some("column"),
+        "ost_structuralframing" | "structural framing" | "beams" | "beam" | "каркас несущий" => {
+            Some("beam")
         }
-        "ost_structuralframing" | "structural framing" | "beams" | "beam" => Some("beam"),
-        "ost_stairs" | "stairs" | "stair" => Some("stair"),
-        "ost_ramps" | "ramps" | "ramp" => Some("ramp"),
-        "ost_stairsrailing" | "ost_railings" | "railings" | "railing" => Some("railing"),
-        "ost_structuralfoundation" | "structural foundations" | "foundation" => Some("foundation"),
-        "ost_furniture" | "furniture" => Some("furniture"),
-        "ost_rooms" | "rooms" | "room" => Some("room"),
-        "ost_areas" | "areas" | "area" => Some("area"),
-        "ost_toposolid" | "ost_topography" | "toposolid" => Some("toposolid"),
-        "ost_site" | "site" => Some("site"),
-        "ost_pipecurves" | "ost_pipefitting" | "pipes" | "pipe" => Some("pipe"),
-        "ost_ductcurves" | "ost_ductfitting" | "ducts" | "duct" => Some("duct"),
-        "ost_cabletray" | "ost_cabletrayfitting" | "cable trays" | "cable_tray" => {
-            Some("cable_tray")
+        "ost_stairs" | "stairs" | "stair" | "лестницы" => Some("stair"),
+        "ost_ramps" | "ramps" | "ramp" | "пандусы" => Some("ramp"),
+        "ost_stairsrailing" | "ost_railings" | "railings" | "railing" | "ограждения" => {
+            Some("railing")
         }
-        "ost_conduit" | "ost_conduitfitting" | "conduits" | "conduit" => Some("conduit"),
+        "ost_structuralfoundation"
+        | "structural foundations"
+        | "foundation"
+        | "фундамент несущей конструкции" => Some("foundation"),
+        "ost_furniture" | "furniture" | "мебель" => Some("furniture"),
+        "ost_rooms" | "rooms" | "room" | "помещения" => Some("room"),
+        "ost_areas" | "areas" | "area" | "зоны" => Some("area"),
+        "ost_toposolid" | "ost_topography" | "toposolid" | "топоповерхность" | "топография" => {
+            Some("toposolid")
+        }
+        "ost_site" | "site" | "генплан" => Some("site"),
+        "ost_pipecurves" | "ost_pipefitting" | "pipes" | "pipe" | "трубы" => Some("pipe"),
+        "ost_ductcurves" | "ost_ductfitting" | "ducts" | "duct" | "воздуховоды" => Some("duct"),
+        "ost_cabletray"
+        | "ost_cabletrayfitting"
+        | "cable trays"
+        | "cable_tray"
+        | "кабельные лотки" => Some("cable_tray"),
+        "ost_conduit" | "ost_conduitfitting" | "conduits" | "conduit" | "короба" => Some("conduit"),
         "ost_mechanicalequipment"
         | "ost_plumbingfixtures"
         | "ost_lightingfixtures"
         | "ost_electricalequipment"
-        | "mechanical equipment" => Some("mep_equipment"),
-        "ost_genericmodel" | "generic models" | "generic_model" => Some("generic_model"),
-        "ost_curtainwallpanels" | "curtain panels" => Some("curtain_panel"),
-        "ost_curtainwallmullions" | "curtain wall mullions" => Some("curtain_mullion"),
+        | "mechanical equipment"
+        | "оборудование" => Some("mep_equipment"),
+        "ost_genericmodel"
+        | "generic models"
+        | "generic_model"
+        | "обобщенные модели"
+        | "обобщённые модели" => Some("generic_model"),
+        "ost_curtainwallpanels" | "curtain panels" | "панели витража" => Some("curtain_panel"),
+        "ost_curtainwallmullions" | "curtain wall mullions" | "импосты витража" => {
+            Some("curtain_mullion")
+        }
         _ => None,
     }
 }
@@ -616,8 +833,18 @@ fn normalize_element_kind(
         })
         .or_else(|| non_empty_str(el.get("ifc_class")));
 
-    let fdef_cat = non_empty_str(el.get("family_ref").or_else(|| el.get("family_name")))
-        .and_then(|k| family_def_categories.get(&k.to_ascii_lowercase()).cloned());
+    // Look up `family_ref` in `family_def_categories` first, falling back to `family_name` on map miss.
+    let fdef_cat = non_empty_str(el.get("family_ref"))
+        .and_then(|k| family_def_categories.get(&k.to_ascii_lowercase()).cloned())
+        .or_else(|| {
+            non_empty_str(el.get("family_name"))
+                .and_then(|k| family_def_categories.get(&k.to_ascii_lowercase()).cloned())
+        });
+
+    let bimcraft_cat = non_empty_str(
+        el.get("extensions")
+            .and_then(|x| x.get("bimcraft_category")),
+    );
 
     let category = non_empty_str(el.get("category"))
         .or_else(|| non_empty_str(el.get("revit").and_then(|r| r.get("category"))))
@@ -633,6 +860,11 @@ fn normalize_element_kind(
     } else if is_generic_container {
         category
             .clone()
+            .or_else(|| {
+                bimcraft_cat
+                    .as_deref()
+                    .and_then(|bc| map_category(bc).map(|_| bc.to_string()))
+            })
             .or_else(|| (!ir_kind.is_empty()).then(|| ir_kind.clone()))
             .unwrap_or_else(|| "generic_model".to_string())
     } else {
@@ -644,6 +876,7 @@ fn normalize_element_kind(
             .as_deref()
             .and_then(map_ifc_class)
             .or_else(|| category.as_deref().and_then(map_category))
+            .or_else(|| bimcraft_cat.as_deref().and_then(map_category))
             .unwrap_or("generic_model")
             .to_string()
     } else if ir_kind_low == "slab" {
@@ -766,6 +999,69 @@ fn fallback_inline_mesh_geom(el: &Value, scale: f64) -> Option<MeshGeomSummary> 
     raw_mesh_geom(&raw)
 }
 
+fn parse_param_length_mm(
+    params: Option<&Map<String, Value>>,
+    keys: &[&str],
+    scale: f64,
+) -> Option<f64> {
+    let map = params?;
+    for &wanted in keys {
+        let entry = map.get(wanted).or_else(|| {
+            map.iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(wanted))
+                .map(|(_, v)| v)
+        });
+        let Some(val) = entry else {
+            continue;
+        };
+        if let Some(num) = val.as_f64() {
+            if num.is_finite() && num > 0.0 {
+                return Some(num * scale);
+            }
+        } else if let Some(obj) = val.as_object() {
+            if let Some(num) = obj.get("value").and_then(Value::as_f64) {
+                if num.is_finite() && num > 0.0 {
+                    let unit = obj
+                        .get("unit")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_ascii_lowercase();
+                    let factor = match unit.as_str() {
+                        "mm" => 1.0,
+                        "cm" => 10.0,
+                        "m" => 1000.0,
+                        "in" => 25.4,
+                        "ft" => 304.8,
+                        _ => scale,
+                    };
+                    return Some(num * factor);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_opening_dims_mm(el: &Value) -> (Option<f64>, Option<f64>) {
+    let Some(arr) = el
+        .get("extensions")
+        .and_then(|x| x.get("opening_dims_mm"))
+        .and_then(Value::as_array)
+    else {
+        return (None, None);
+    };
+    let w = arr
+        .first()
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && *v > 0.0);
+    let h = arr
+        .get(1)
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && *v > 0.0);
+    (w, h)
+}
+
 fn fallback_bbox_for_element(
     el: &Value,
     scale: f64,
@@ -788,8 +1084,33 @@ fn fallback_bbox_for_element(
 
     let level = non_empty_str(el.get("level")).unwrap_or_default();
     let lvl_z = level_z.get(&level.to_ascii_lowercase()).copied();
+    let params = el.get("parameters").and_then(Value::as_object);
 
-    // 2. Point-based element (`location` or `base_point`, e.g. parametric window/door/family_instance)
+    // 2. Polygon boundary BEFORE `location` so room/area polygons (which also carry a user-clicked
+    //    `location` tag point) use their true polygon bounding box instead of a zero-area vertical line.
+    if let Some(bnd) = el.get("boundary").and_then(Value::as_array) {
+        let (pts, first_z) = extract_curve_loop_xy(bnd, scale);
+        if !pts.is_empty() {
+            let mut xmin = f64::INFINITY;
+            let mut xmax = f64::NEG_INFINITY;
+            let mut ymin = f64::INFINITY;
+            let mut ymax = f64::NEG_INFINITY;
+            for p in &pts {
+                xmin = xmin.min(p[0]);
+                xmax = xmax.max(p[0]);
+                ymin = ymin.min(p[1]);
+                ymax = ymax.max(p[1]);
+            }
+            let z0 = lvl_z.or(first_z).unwrap_or(0.0);
+            let h = parse_positive_f64(el.get("height_mm"))
+                .or_else(|| parse_positive_f64(el.get("height")).map(|v| v * scale))
+                .or_else(|| parse_param_length_mm(params, &["Height", "Unbounded Height"], scale))
+                .unwrap_or(0.0);
+            return Some(([xmin, ymin, z0], [xmax, ymax, z0 + h]));
+        }
+    }
+
+    // 3. Point-based element (`location` or `base_point`, e.g. parametric window/door/family_instance)
     if let Some(mut loc) = el
         .get("location")
         .or_else(|| el.get("base_point"))
@@ -809,14 +1130,20 @@ fn fallback_bbox_for_element(
         if sill.abs() > 1e-3 && lvl_z.is_some_and(|lz| (loc[2] - lz).abs() < 1e-3) {
             loc[2] += sill;
         }
+        let (open_w, open_h) = parse_opening_dims_mm(el);
         let w = parse_positive_f64(el.get("width_mm"))
-            .or_else(|| parse_positive_f64(el.get("width")).map(|v| v * scale));
+            .or_else(|| parse_positive_f64(el.get("width")).map(|v| v * scale))
+            .or(open_w)
+            .or_else(|| parse_param_length_mm(params, &["Width", "Rough Width"], scale));
         let d = parse_positive_f64(el.get("depth_mm"))
             .or_else(|| parse_positive_f64(el.get("thickness_mm")))
             .or_else(|| parse_positive_f64(el.get("depth")).map(|v| v * scale))
-            .or_else(|| parse_positive_f64(el.get("thickness")).map(|v| v * scale));
+            .or_else(|| parse_positive_f64(el.get("thickness")).map(|v| v * scale))
+            .or_else(|| parse_param_length_mm(params, &["Depth", "Thickness"], scale));
         let h = parse_positive_f64(el.get("height_mm"))
-            .or_else(|| parse_positive_f64(el.get("height")).map(|v| v * scale));
+            .or_else(|| parse_positive_f64(el.get("height")).map(|v| v * scale))
+            .or(open_h)
+            .or_else(|| parse_param_length_mm(params, &["Height", "Rough Height"], scale));
         let hw = w.unwrap_or(0.0) * 0.5;
         let hd = d.unwrap_or(0.0) * 0.5;
         let hz = h.unwrap_or(0.0);
@@ -824,28 +1151,6 @@ fn fallback_bbox_for_element(
             [loc[0] - hw, loc[1] - hd, loc[2]],
             [loc[0] + hw, loc[1] + hd, loc[2] + hz],
         ));
-    }
-
-    // 3. Polygon boundary (e.g. room / area)
-    if let Some(bnd) = el.get("boundary").and_then(Value::as_array) {
-        let (pts, first_z) = extract_curve_loop_xy(bnd, scale);
-        if !pts.is_empty() {
-            let mut xmin = f64::INFINITY;
-            let mut xmax = f64::NEG_INFINITY;
-            let mut ymin = f64::INFINITY;
-            let mut ymax = f64::NEG_INFINITY;
-            for p in &pts {
-                xmin = xmin.min(p[0]);
-                xmax = xmax.max(p[0]);
-                ymin = ymin.min(p[1]);
-                ymax = ymax.max(p[1]);
-            }
-            let z0 = lvl_z.or(first_z).unwrap_or(0.0);
-            let h = parse_positive_f64(el.get("height_mm"))
-                .or_else(|| parse_positive_f64(el.get("height")).map(|v| v * scale))
-                .unwrap_or(0.0);
-            return Some(([xmin, ymin, z0], [xmax, ymax, z0 + h]));
-        }
     }
 
     // 4. Curve endpoints fallback
@@ -907,21 +1212,35 @@ pub fn extract_compare_items(
         }
     }
 
-    // Family definition categories (IR v0.3)
+    // Family definition categories (IR v0.3): index `key`, `family_name`, and `name`.
     let mut family_def_categories: HashMap<String, String> = HashMap::new();
     if let Some(fdefs) = doc.get("family_definitions").and_then(Value::as_object) {
         for (fname, fdef) in fdefs {
             if let Some(cat) = non_empty_str(fdef.get("category")) {
-                family_def_categories.insert(fname.to_ascii_lowercase(), cat);
+                family_def_categories.insert(fname.trim().to_ascii_lowercase(), cat.clone());
+                for field in ["key", "family_name", "name"] {
+                    if let Some(alias) = non_empty_str(fdef.get(field)) {
+                        family_def_categories
+                            .entry(alias.to_ascii_lowercase())
+                            .or_insert_with(|| cat.clone());
+                    }
+                }
             }
         }
     } else if let Some(fdefs) = doc.get("family_definitions").and_then(Value::as_array) {
         for fdef in fdefs {
-            if let (Some(fname), Some(cat)) = (
-                non_empty_str(fdef.get("family_name").or_else(|| fdef.get("name"))),
-                non_empty_str(fdef.get("category")),
-            ) {
-                family_def_categories.insert(fname.to_ascii_lowercase(), cat);
+            let Some(cat) = non_empty_str(fdef.get("category")) else {
+                continue;
+            };
+            if let Some(key) = non_empty_str(fdef.get("key")) {
+                family_def_categories.insert(key.to_ascii_lowercase(), cat.clone());
+            }
+            for field in ["family_name", "name"] {
+                if let Some(alias) = non_empty_str(fdef.get(field)) {
+                    family_def_categories
+                        .entry(alias.to_ascii_lowercase())
+                        .or_insert_with(|| cat.clone());
+                }
             }
         }
     }
@@ -1551,20 +1870,202 @@ fn validate_options(args: &CompareArgs) -> Result<CompareOptions, CliError> {
     })
 }
 
+pub(crate) fn extract_revit_snapshot_items(
+    snapshot: &RevitCompareSnapshot,
+    only_kinds: &HashSet<String>,
+    ignore_kinds: &HashSet<String>,
+) -> Vec<CompareItem> {
+    let pbp = snapshot
+        .project_base_point
+        .as_ref()
+        .map(|p| [p.x_mm, p.y_mm, p.z_mm])
+        .unwrap_or([0.0; 3]);
+
+    let mut items = Vec::with_capacity(snapshot.elements.len());
+    for (idx, el) in snapshot.elements.iter().enumerate() {
+        let raw_kind_low = el.kind.trim().to_ascii_lowercase();
+        if matches!(raw_kind_low.as_str(), "level" | "grid" | "opening")
+            && !only_kinds.contains(&raw_kind_low)
+        {
+            continue;
+        }
+
+        let cat = el.category.trim();
+        let is_generic = matches!(
+            raw_kind_low.as_str(),
+            "" | "direct_shape" | "component" | "component_family" | "family_instance"
+        );
+
+        let kind = if is_generic {
+            map_category(cat).unwrap_or("generic_model").to_string()
+        } else if raw_kind_low == "slab" {
+            "floor".to_string()
+        } else if raw_kind_low == "curtain_wall" {
+            "wall".to_string()
+        } else {
+            raw_kind_low.clone()
+        };
+
+        let raw_class = if !cat.is_empty() && is_generic {
+            cat.to_string()
+        } else if !el.kind.trim().is_empty() {
+            el.kind.trim().to_string()
+        } else if !cat.is_empty() {
+            cat.to_string()
+        } else {
+            "generic_model".to_string()
+        };
+
+        if !only_kinds.is_empty() && !only_kinds.contains(&kind) {
+            continue;
+        }
+        if ignore_kinds.contains(&kind) {
+            continue;
+        }
+
+        let sync_key = if !el.sync_key.trim().is_empty() {
+            el.sync_key.trim().to_string()
+        } else if !el.id.trim().is_empty() {
+            el.id.trim().to_string()
+        } else {
+            format!("revit/{}", idx)
+        };
+        let name = if !el.name.trim().is_empty() {
+            el.name.trim().to_string()
+        } else {
+            sync_key.clone()
+        };
+
+        let uid_opt = (!el.unique_id.trim().is_empty()).then(|| el.unique_id.trim().to_string());
+        let ifc_opt = (!el.ifc_guid.trim().is_empty()).then(|| el.ifc_guid.trim().to_string());
+        let (guid, all_guids) = collect_guid_keys([uid_opt, ifc_opt]);
+
+        let explicit_vol = el
+            .solid_volume_mm3
+            .filter(|v| v.is_finite() && *v > MIN_POSITIVE_VOLUME_MM3)
+            .or_else(|| {
+                el.computed_volume_mm3
+                    .filter(|v| v.is_finite() && *v > MIN_POSITIVE_VOLUME_MM3)
+            });
+
+        let (has_geometry, aabb_min, aabb_max, centroid, volume_mm3) =
+            if el.vertices.len() >= 9 && el.indices.len() >= 3 {
+                let verts: Vec<[f64; 3]> = el
+                    .vertices
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
+                    .map(|p| [p[0] - pbp[0], p[1] - pbp[1], p[2] - pbp[2]])
+                    .collect();
+                let tris: Vec<[u32; 3]> = el.indices.as_chunks::<3>().0.to_vec();
+                let raw: RawMesh = (verts, tris);
+                if let Some(mg) = raw_mesh_geom(&raw) {
+                    (
+                        true,
+                        mg.aabb_min,
+                        mg.aabb_max,
+                        mg.centroid,
+                        explicit_vol.or(mg.volume_mm3),
+                    )
+                } else {
+                    (false, [0.0; 3], [0.0; 3], [0.0; 3], explicit_vol)
+                }
+            } else {
+                (false, [0.0; 3], [0.0; 3], [0.0; 3], explicit_vol)
+            };
+
+        items.push(CompareItem {
+            sync_key,
+            guid,
+            all_guids,
+            name,
+            kind,
+            raw_class,
+            has_geometry,
+            aabb_min,
+            aabb_max,
+            centroid,
+            volume_mm3,
+        });
+    }
+    items
+}
+
+fn compare_loaded_sides(src: LoadedSide, tgt: LoadedSide, opts: &CompareOptions) -> CompareReport {
+    let only_kinds = parse_kind_filters(&opts.only);
+    let ignore_kinds = parse_kind_filters(&opts.ignore_kind);
+
+    match (src.payload, tgt.payload) {
+        (
+            LoadedPayload::Ir {
+                doc: src_doc,
+                prebuilt: src_pb,
+            },
+            LoadedPayload::Ir {
+                doc: tgt_doc,
+                prebuilt: tgt_pb,
+            },
+        ) => compare_ir_docs(
+            &src_doc,
+            src_pb.as_ref(),
+            src.meta,
+            &tgt_doc,
+            tgt_pb.as_ref(),
+            tgt.meta,
+            opts,
+        ),
+        (
+            LoadedPayload::Ir {
+                doc: src_doc,
+                prebuilt: src_pb,
+            },
+            LoadedPayload::RevitSnapshot(tgt_snap),
+        ) => {
+            let (mut si, w) = extract_compare_items(
+                &src_doc,
+                "source",
+                src_pb.as_ref(),
+                &only_kinds,
+                &ignore_kinds,
+            );
+            let frame = CoordFrame::from_ir_and_snapshot(&src_doc, &tgt_snap);
+            apply_coord_frame_to_items(&mut si, &frame);
+            let ti = extract_revit_snapshot_items(&tgt_snap, &only_kinds, &ignore_kinds);
+            compare_items(&si, &ti, src.meta, tgt.meta, opts, w)
+        }
+        (
+            LoadedPayload::RevitSnapshot(src_snap),
+            LoadedPayload::Ir {
+                doc: tgt_doc,
+                prebuilt: tgt_pb,
+            },
+        ) => {
+            let si = extract_revit_snapshot_items(&src_snap, &only_kinds, &ignore_kinds);
+            let (mut ti, w) = extract_compare_items(
+                &tgt_doc,
+                "target",
+                tgt_pb.as_ref(),
+                &only_kinds,
+                &ignore_kinds,
+            );
+            let frame = CoordFrame::from_ir_and_snapshot(&tgt_doc, &src_snap);
+            apply_coord_frame_to_items(&mut ti, &frame);
+            compare_items(&si, &ti, src.meta, tgt.meta, opts, w)
+        }
+        (LoadedPayload::RevitSnapshot(src_snap), LoadedPayload::RevitSnapshot(tgt_snap)) => {
+            let si = extract_revit_snapshot_items(&src_snap, &only_kinds, &ignore_kinds);
+            let ti = extract_revit_snapshot_items(&tgt_snap, &only_kinds, &ignore_kinds);
+            compare_items(&si, &ti, src.meta, tgt.meta, opts, Vec::new())
+        }
+    }
+}
+
 pub fn execute_compare(cli: &Cli, args: &CompareArgs) -> Result<(CompareReport, u8), CliError> {
     let opts = validate_options(args)?;
     let src = load_compare_side(&args.source, cli, args.source_doc.as_deref())?;
     let tgt = load_compare_side(&args.target, cli, args.target_doc.as_deref())?;
 
-    let report = compare_ir_docs(
-        &src.ir_doc,
-        src.prebuilt.as_ref(),
-        src.meta,
-        &tgt.ir_doc,
-        tgt.prebuilt.as_ref(),
-        tgt.meta,
-        &opts,
-    );
+    let report = compare_loaded_sides(src, tgt, &opts);
     let code = if report.summary.differences == 0 {
         EXIT_OK
     } else {
@@ -2474,5 +2975,452 @@ END-ISO-10303-21;
         assert_eq!(parse_revit_spec("модель.ir.json"), None);
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn ir_v03_family_definitions_key_and_bimcraft_category_classify_windows_and_doors() {
+        let src_doc = json!({
+            "schema_version": "0.3",
+            "units": "mm",
+            "family_definitions": [
+                { "key": "fam/win_casement", "name": "Casement", "category": "OST_Windows" },
+                { "key": "fam/door_single", "name": "SingleDoor", "category": "OST_Doors" }
+            ],
+            "elements": [
+                {
+                    "sync_key": "win/1",
+                    "kind": "family_instance",
+                    "family_ref": "fam/win_casement",
+                    "family_name": "Casement",
+                    "mesh": box_mesh_json([0.0, 0.0, 900.0], [1200.0, 200.0, 2400.0])
+                },
+                {
+                    "sync_key": "door/1",
+                    "kind": "family_instance",
+                    "family_ref": "fam/door_single",
+                    "family_name": "SingleDoor",
+                    "mesh": box_mesh_json([3000.0, 0.0, 0.0], [3900.0, 200.0, 2100.0])
+                },
+                {
+                    "sync_key": "win/fallback_name",
+                    "kind": "family_instance",
+                    "family_ref": "unmapped_ref",
+                    "family_name": "Casement",
+                    "mesh": box_mesh_json([6000.0, 0.0, 900.0], [7200.0, 200.0, 2400.0])
+                },
+                {
+                    "sync_key": "win/bimc_cat",
+                    "kind": "family_instance",
+                    "extensions": { "bimcraft_category": "window" },
+                    "mesh": box_mesh_json([9000.0, 0.0, 900.0], [10200.0, 200.0, 2400.0])
+                }
+            ]
+        });
+
+        let tgt_doc = json!({
+            "schema_version": "0.1",
+            "units": "mm",
+            "elements": [
+                {
+                    "sync_key": "ifc/win/1",
+                    "kind": "direct_shape",
+                    "extensions": { "ifc": { "class": "IfcWindow" } },
+                    "mesh": box_mesh_json([0.0, 0.0, 900.0], [1200.0, 200.0, 2400.0])
+                },
+                {
+                    "sync_key": "ifc/door/1",
+                    "kind": "direct_shape",
+                    "extensions": { "ifc": { "class": "IfcDoor" } },
+                    "mesh": box_mesh_json([3000.0, 0.0, 0.0], [3900.0, 200.0, 2100.0])
+                },
+                {
+                    "sync_key": "ifc/win/2",
+                    "kind": "direct_shape",
+                    "extensions": { "ifc": { "class": "IfcWindow" } },
+                    "mesh": box_mesh_json([6000.0, 0.0, 900.0], [7200.0, 200.0, 2400.0])
+                },
+                {
+                    "sync_key": "ifc/win/3",
+                    "kind": "direct_shape",
+                    "extensions": { "ifc": { "class": "IfcWindow" } },
+                    "mesh": box_mesh_json([9000.0, 0.0, 900.0], [10200.0, 200.0, 2400.0])
+                }
+            ]
+        });
+
+        // Full comparison: zero class_changed, zero shifts
+        let full = compare_ir_docs(
+            &src_doc,
+            None,
+            CompareSideMeta {
+                input: "src.bimc".into(),
+                format: "bimc".into(),
+                element_count: 0,
+                document: None,
+            },
+            &tgt_doc,
+            None,
+            CompareSideMeta {
+                input: "tgt.ifc".into(),
+                format: "ifc".into(),
+                element_count: 0,
+                document: None,
+            },
+            &CompareOptions::default(),
+        );
+        assert!(full.matched, "expected full match, got {:?}", full);
+        assert_eq!(full.summary.paired, 4);
+        assert!(full.class_changed.is_empty());
+
+        // --only window keeps all 3 windows and excludes the door
+        let only_win_opts = CompareOptions {
+            only: vec!["window".to_string()],
+            ..CompareOptions::default()
+        };
+        let only_win = compare_ir_docs(
+            &src_doc,
+            None,
+            CompareSideMeta {
+                input: "src.bimc".into(),
+                format: "bimc".into(),
+                element_count: 0,
+                document: None,
+            },
+            &tgt_doc,
+            None,
+            CompareSideMeta {
+                input: "tgt.ifc".into(),
+                format: "ifc".into(),
+                element_count: 0,
+                document: None,
+            },
+            &only_win_opts,
+        );
+        assert!(only_win.matched);
+        assert_eq!(only_win.summary.source_elements, 3);
+        assert_eq!(only_win.summary.target_elements, 3);
+    }
+
+    #[test]
+    fn revit_snapshot_extracts_3d_meshes_ifc_guid_category_and_aligns_pbp_origin() {
+        // Window in Revit Internal coordinates: [5000..6200, 3000..3200, 1400..2900]
+        // Project Base Point: (1000, 2000, 500) -> Project Coordinates: [4000..5200, 1000..1200, 900..2400]
+        let (verts, faces) = bimmux_geom::axis_box([5000.0, 3000.0, 1400.0], [6200.0, 3200.0, 2900.0]);
+        let flat_verts: Vec<f64> = verts.into_iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
+        let flat_idx: Vec<u32> = faces.into_iter().flat_map(|t| [t[0], t[1], t[2]]).collect();
+        let vol_mm3 = 1200.0 * 200.0 * 1500.0;
+
+        let snapshot = RevitCompareSnapshot {
+            document: "SampleProj.rvt".to_string(),
+            project_base_point: Some(RevitBasePointMm {
+                x_mm: 1000.0,
+                y_mm: 2000.0,
+                z_mm: 500.0,
+            }),
+            survey_point: None,
+            elements: vec![RevitCompareElement {
+                id: "host:101".to_string(),
+                sync_key: String::new(),
+                unique_id: "A1B2C3D4-E5F6-7890-ABCD-EF1234567890-00000065".to_string(),
+                ifc_guid: "2O2Fr$t4X7Zf8NOew3FL9A".to_string(),
+                name: "Window 101".to_string(),
+                kind: "window".to_string(),
+                category: "OST_Windows".to_string(),
+                solid_volume_mm3: Some(vol_mm3),
+                computed_volume_mm3: None,
+                vertices: flat_verts,
+                indices: flat_idx,
+            }],
+        };
+
+        // 1. Compare against .bimc IR (`origin: "internal"`) at identical Revit internal coords
+        let bimc_ir = json!({
+            "schema_version": "0.3",
+            "units": "mm",
+            "coord_system": { "origin": "internal" },
+            "family_definitions": [
+                { "key": "fam/win", "category": "OST_Windows" }
+            ],
+            "elements": [{
+                "sync_key": "bimc/win/1",
+                "kind": "family_instance",
+                "family_ref": "fam/win",
+                "revit": { "unique_id": "a1b2c3d4-e5f6-7890-abcd-ef1234567890-00000065" },
+                "mesh": box_mesh_json([5000.0, 3000.0, 1400.0], [6200.0, 3200.0, 2900.0])
+            }]
+        });
+        let rep_bimc = compare_loaded_sides(
+            LoadedSide {
+                payload: LoadedPayload::Ir {
+                    doc: bimc_ir,
+                    prebuilt: None,
+                },
+                meta: CompareSideMeta {
+                    input: "house.bimc".into(),
+                    format: "bimc".into(),
+                    element_count: 0,
+                    document: None,
+                },
+            },
+            LoadedSide {
+                payload: LoadedPayload::RevitSnapshot(snapshot.clone()),
+                meta: CompareSideMeta {
+                    input: "revit".into(),
+                    format: "revit".into(),
+                    element_count: 0,
+                    document: Some("SampleProj.rvt".into()),
+                },
+            },
+            &CompareOptions::default(),
+        );
+        assert!(rep_bimc.matched, "expected zero diff for internal .bimc vs live revit, got {:?}", rep_bimc);
+        assert_eq!(rep_bimc.summary.paired_by_guid, 1);
+
+        // 2. Compare against IFC IR (`origin: "project_base"`) at (internal - PBP) with matching 22-char IFC GlobalId
+        let ifc_ir = json!({
+            "schema_version": "0.1",
+            "units": "mm",
+            "coord_system": { "origin": "project_base" },
+            "elements": [{
+                "sync_key": "ifc:IfcWindow/2O2Fr$t4X7Zf8NOew3FL9A",
+                "kind": "direct_shape",
+                "ifc_guid": "2O2Fr$t4X7Zf8NOew3FL9A",
+                "extensions": { "ifc": { "class": "IfcWindow", "global_id": "2O2Fr$t4X7Zf8NOew3FL9A" } },
+                "mesh": box_mesh_json([4000.0, 1000.0, 900.0], [5200.0, 1200.0, 2400.0])
+            }]
+        });
+        let rep_ifc = compare_loaded_sides(
+            LoadedSide {
+                payload: LoadedPayload::Ir {
+                    doc: ifc_ir,
+                    prebuilt: None,
+                },
+                meta: CompareSideMeta {
+                    input: "model.ifc".into(),
+                    format: "ifc".into(),
+                    element_count: 0,
+                    document: None,
+                },
+            },
+            LoadedSide {
+                payload: LoadedPayload::RevitSnapshot(snapshot),
+                meta: CompareSideMeta {
+                    input: "revit".into(),
+                    format: "revit".into(),
+                    element_count: 0,
+                    document: Some("SampleProj.rvt".into()),
+                },
+            },
+            &CompareOptions::default(),
+        );
+        assert!(rep_ifc.matched, "expected zero diff for project_base IFC vs live revit, got {:?}", rep_ifc);
+        assert_eq!(rep_ifc.summary.paired_by_guid, 1);
+
+        // 3. Saved parametric Revit `pull` JSON with localized Russian category and `opening_dims_mm` / `parameters.Height`
+        let pulled_param_ir = json!({
+            "schema_version": "0.1",
+            "units": "mm",
+            "elements": [{
+                "sync_key": "win/pulled",
+                "kind": "family_instance",
+                "revit": { "category": "Окна" },
+                "location": [4600.0, 1100.0, 900.0],
+                "extensions": { "opening_dims_mm": [1200.0, 1500.0] },
+                "parameters": {
+                    "Width": { "value": 1200.0, "unit": "mm" },
+                    "Height": { "value": 1500.0, "unit": "mm" }
+                }
+            }]
+        });
+        let mesh_win_ir = json!({
+            "schema_version": "0.1",
+            "units": "mm",
+            "elements": [{
+                "sync_key": "win/pulled",
+                "kind": "window",
+                "mesh": box_mesh_json([4000.0, 1000.0, 900.0], [5200.0, 1200.0, 2400.0])
+            }]
+        });
+        let rep_param = compare_ir_docs(
+            &pulled_param_ir,
+            None,
+            CompareSideMeta {
+                input: "pulled.ir.json".into(),
+                format: "ir".into(),
+                element_count: 0,
+                document: None,
+            },
+            &mesh_win_ir,
+            None,
+            CompareSideMeta {
+                input: "mesh.ir.json".into(),
+                format: "ir".into(),
+                element_count: 0,
+                document: None,
+            },
+            &CompareOptions::default(),
+        );
+        assert!(
+            rep_param.matched,
+            "expected zero -height/2 shift and zero class_changed on parametric pulled insert, got {:?}",
+            rep_param
+        );
+    }
+
+    #[test]
+    fn room_with_boundary_and_off_center_location_uses_polygon_bbox_not_click_point() {
+        let revit_room = json!({
+            "schema_version": "0.1",
+            "units": "mm",
+            "elements": [{
+                "sync_key": "room/101",
+                "kind": "room",
+                "name": "Office 101",
+                "location": [1000.0, 1000.0, 0.0],
+                "height": 3000.0,
+                "boundary": [
+                    { "type": "line", "start": [0, 0, 0], "end": [10000, 0, 0] },
+                    { "type": "line", "start": [10000, 0, 0], "end": [10000, 8000, 0] },
+                    { "type": "line", "start": [10000, 8000, 0], "end": [0, 8000, 0] },
+                    { "type": "line", "start": [0, 8000, 0], "end": [0, 0, 0] }
+                ]
+            }]
+        });
+        let ifc_space = json!({
+            "schema_version": "0.1",
+            "units": "mm",
+            "elements": [{
+                "sync_key": "room/101",
+                "kind": "room",
+                "name": "Office 101",
+                "height": 3000.0,
+                "boundary": [
+                    { "type": "line", "start": [0, 0, 0], "end": [10000, 0, 0] },
+                    { "type": "line", "start": [10000, 0, 0], "end": [10000, 8000, 0] },
+                    { "type": "line", "start": [10000, 8000, 0], "end": [0, 8000, 0] },
+                    { "type": "line", "start": [0, 8000, 0], "end": [0, 0, 0] }
+                ]
+            }]
+        });
+
+        let (items, _) = extract_compare_items(
+            &revit_room,
+            "source",
+            None,
+            &HashSet::new(),
+            &HashSet::new(),
+        );
+        assert_eq!(items.len(), 1);
+        assert!((items[0].aabb_min[0] - 0.0).abs() < 1e-3);
+        assert!((items[0].aabb_max[0] - 10000.0).abs() < 1e-3);
+        assert!((items[0].aabb_max[1] - 8000.0).abs() < 1e-3);
+        assert!((items[0].centroid[0] - 5000.0).abs() < 1e-3);
+        assert!((items[0].centroid[1] - 4000.0).abs() < 1e-3);
+        assert!((items[0].centroid[2] - 1500.0).abs() < 1e-3);
+
+        let report = compare_ir_docs(
+            &revit_room,
+            None,
+            CompareSideMeta {
+                input: "revit_rooms.ir.json".into(),
+                format: "ir".into(),
+                element_count: 0,
+                document: None,
+            },
+            &ifc_space,
+            None,
+            CompareSideMeta {
+                input: "ifc_spaces.ir.json".into(),
+                format: "ir".into(),
+                element_count: 0,
+                document: None,
+            },
+            &CompareOptions::default(),
+        );
+        assert!(report.matched, "expected room polygon match, got {:?}", report);
+        assert!(report.shifted.is_empty());
+    }
+
+    #[test]
+    fn ifc_22_char_base64_global_ids_are_case_sensitive_while_hex_uuids_are_case_insensitive() {
+        let src_doc = json!({
+            "schema_version": "0.1",
+            "units": "mm",
+            "elements": [
+                {
+                    "sync_key": "src/elem_upper",
+                    "kind": "column",
+                    "extensions": { "ifc": { "global_id": "2O2Fr$t4X7Zf8NOew3FL9A" } },
+                    "mesh": box_mesh_json([0.0, 0.0, 0.0], [400.0, 400.0, 3000.0])
+                },
+                {
+                    "sync_key": "src/exact_ifc",
+                    "kind": "column",
+                    "extensions": { "ifc": { "global_id": "2O2Fr$t4X7Zf8NOew3FL9B" } },
+                    "mesh": box_mesh_json([2000.0, 0.0, 0.0], [2400.0, 400.0, 3000.0])
+                },
+                {
+                    "sync_key": "src/revit_uid",
+                    "kind": "column",
+                    "revit": { "unique_id": "A1B2C3D4-E5F6-7890-ABCD-EF1234567890-00012345" },
+                    "mesh": box_mesh_json([4000.0, 0.0, 0.0], [4400.0, 400.0, 3000.0])
+                }
+            ]
+        });
+
+        let tgt_doc = json!({
+            "schema_version": "0.1",
+            "units": "mm",
+            "elements": [
+                {
+                    "sync_key": "tgt/elem_lower",
+                    "kind": "column",
+                    // Differs ONLY by letter case in 22-char IFC base64 GlobalId ('a' vs 'A') -> distinct element!
+                    "extensions": { "ifc": { "global_id": "2O2Fr$t4X7Zf8NOew3FL9a" } },
+                    "mesh": box_mesh_json([50000.0, 0.0, 0.0], [50400.0, 400.0, 3000.0])
+                },
+                {
+                    "sync_key": "tgt/exact_ifc_renamed",
+                    "kind": "column",
+                    "extensions": { "ifc": { "global_id": "2O2Fr$t4X7Zf8NOew3FL9B" } },
+                    "mesh": box_mesh_json([2000.0, 0.0, 0.0], [2400.0, 400.0, 3000.0])
+                },
+                {
+                    "sync_key": "tgt/revit_uid_renamed",
+                    "kind": "column",
+                    // Hex Revit UniqueId differing in case -> MUST still pair case-insensitively!
+                    "revit": { "unique_id": "a1b2c3d4-e5f6-7890-abcd-ef1234567890-00012345" },
+                    "mesh": box_mesh_json([4000.0, 0.0, 0.0], [4400.0, 400.0, 3000.0])
+                }
+            ]
+        });
+
+        let report = compare_ir_docs(
+            &src_doc,
+            None,
+            CompareSideMeta {
+                input: "src".into(),
+                format: "ir".into(),
+                element_count: 0,
+                document: None,
+            },
+            &tgt_doc,
+            None,
+            CompareSideMeta {
+                input: "tgt".into(),
+                format: "ir".into(),
+                element_count: 0,
+                document: None,
+            },
+            &CompareOptions::default(),
+        );
+
+        assert_eq!(report.summary.paired_by_guid, 2);
+        assert_eq!(report.summary.identical, 2);
+        assert_eq!(report.missing.len(), 1);
+        assert_eq!(report.missing[0].sync_key, "src/elem_upper");
+        assert_eq!(report.extra.len(), 1);
+        assert_eq!(report.extra[0].sync_key, "tgt/elem_lower");
+        assert!(report.shifted.is_empty());
     }
 }
