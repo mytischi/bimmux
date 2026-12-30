@@ -49,6 +49,67 @@ namespace Bimmux.RevitDaemon
             };
         }
 
+        private static TrackRecord TryResolveBaselineTrackedRecord(
+            Document doc,
+            BaselineElementDiff bdiff,
+            string kind,
+            Dictionary<string, TrackRecord> tracked,
+            HashSet<string> claimedUidsThisRun)
+        {
+            if (doc == null || bdiff == null || tracked == null || tracked.Count == 0)
+                return null;
+
+            TrackRecord candidate = null;
+            if (!string.IsNullOrEmpty(bdiff.BaselineSyncKey) &&
+                tracked.TryGetValue(bdiff.BaselineSyncKey, out var byKey) &&
+                byKey != null)
+            {
+                candidate = byKey;
+            }
+
+            if (candidate == null && !string.IsNullOrEmpty(bdiff.BaselineUniqueId))
+            {
+                foreach (var rec in tracked.Values)
+                {
+                    if (rec != null && string.Equals(rec.UniqueId, bdiff.BaselineUniqueId, StringComparison.Ordinal))
+                    {
+                        candidate = rec;
+                        break;
+                    }
+                }
+            }
+
+            if (candidate == null && bdiff.BaselineElementId.HasValue && bdiff.BaselineElementId.Value > 0)
+            {
+                long targetId = bdiff.BaselineElementId.Value;
+                foreach (var rec in tracked.Values)
+                {
+                    if (rec != null && rec.ElementId == targetId)
+                    {
+                        candidate = rec;
+                        break;
+                    }
+                }
+            }
+
+            if (candidate == null)
+                return null;
+
+            bool alive = IsElementAlive(doc, candidate.Element);
+            bool catOk = alive && IsRevitElementCompatibleWithIrKind(candidate.Element, kind);
+            if (!BaselineDiffHelper.CanRekeyBaselineTrackedElement(
+                hasDirectSyncKeyMatch: false,
+                matchedRecordAlive: alive,
+                categoryCompatible: catOk,
+                candidateUniqueId: candidate.UniqueId,
+                claimedUidsThisRun: claimedUidsThisRun))
+            {
+                return null;
+            }
+
+            return candidate;
+        }
+
         private static Element TryResolveBaselineRevitElement(
             Document doc,
             string uniqueId,
@@ -441,7 +502,8 @@ namespace Bimmux.RevitDaemon
                     explicitDeleteKeys,
                     incomingUnitsToMm: planUnitsToMm,
                     baselineUnitsToMm: baselineUnitsToMm,
-                    applyAnnotations: applyAnnotations);
+                    applyAnnotations: applyAnnotations,
+                    keepExistingLevels: keepExistingLevels);
                 foreach (var bw in baselineDiff.Warnings)
                     planWarnings.Add(bw);
             }
@@ -505,6 +567,7 @@ namespace Bimmux.RevitDaemon
             var trackedUniqueIdsPlan = new HashSet<string>(
                 tracked.Values.Where(v => !string.IsNullOrEmpty(v.UniqueId)).Select(v => v.UniqueId),
                 StringComparer.Ordinal);
+            var claimedBaselineUidsPlan = new HashSet<string>(StringComparer.Ordinal);
 
             void RecordMonitoredLevelProtectionPlan(string levelSyncKey, Level lvl, double irElevMm)
             {
@@ -678,12 +741,38 @@ namespace Bimmux.RevitDaemon
                 }
                 else if (!tracked.TryGetValue(syncKey, out var rec) || rec.Element == null)
                 {
+                    var rekeyedTracked = (bdiff != null && bdiff.Status == BaselineDiffHelper.StatusChanged)
+                        ? TryResolveBaselineTrackedRecord(doc, bdiff, kind, tracked, claimedBaselineUidsPlan)
+                        : null;
+                    if (rekeyedTracked != null)
+                    {
+                        existingId = rekeyedTracked.ElementId;
+                        if (!string.IsNullOrEmpty(rekeyedTracked.UniqueId))
+                            claimedBaselineUidsPlan.Add(rekeyedTracked.UniqueId);
+                        if (!string.IsNullOrEmpty(rekeyedTracked.SyncKey))
+                            seenKeys.Add(rekeyedTracked.SyncKey);
+                        if (kind == "level" && rekeyedTracked.Element is Level rekeyedLvl && el.TryGetValue("elevation", out var rEv) && rEv != null)
+                        {
+                            try
+                            {
+                                double irElevMm = (planCtx.ToFeet(Convert.ToDouble(rEv)) + planCtx.OriginFeet.Z) * 304.8;
+                                RecordMonitoredLevelProtectionPlan(syncKey, rekeyedLvl, irElevMm);
+                            }
+                            catch { }
+                        }
+                        action = bdiff.ParamsOnly ? "update_params" : "update";
+                        updateCount++;
+                    }
+                    else
+                    {
                     var adoptedRec = TryAdoptByUniqueId(doc, el, syncKey, kind, tracked, trackedUniqueIdsPlan)
                         ?? TryAdoptByElementId(doc, el, syncKey, kind, trackedUniqueIdsPlan);
                     if (adoptedRec != null)
                     {
                         existingId = adoptedRec.ElementId;
                         trackedUniqueIdsPlan.Add(adoptedRec.UniqueId);
+                        if (!string.IsNullOrEmpty(adoptedRec.UniqueId))
+                            claimedBaselineUidsPlan.Add(adoptedRec.UniqueId);
                         if (kind == "level" && adoptedRec.Element is Level adoptedLvl && el.TryGetValue("elevation", out var aEv) && aEv != null)
                         {
                             try
@@ -739,10 +828,13 @@ namespace Bimmux.RevitDaemon
                             createCount++;
                         }
                     }
+                    }
                 }
                 else
                 {
                     existingId = rec.ElementId;
+                    if (!string.IsNullOrEmpty(rec.UniqueId))
+                        claimedBaselineUidsPlan.Add(rec.UniqueId);
                     if (kind == "level" && rec.Element is Level trackedLvl && el.TryGetValue("elevation", out var tEv) && tEv != null)
                     {
                         try
@@ -822,6 +914,12 @@ namespace Bimmux.RevitDaemon
                         continue;
                     var doomed = TryResolveBaselineRevitElement(doc, rem.UniqueId, rem.ElementId, rem.SyncKey, tracked);
                     long? doomedId = doomed != null ? doomed.Id.Value : rem.ElementId;
+                    // Mark explicitly authorized deletion as already handled so --prune does not double-count
+                    // it or emit a contradictory PRUNE_SKIPPED_ADOPTED_NATIVE warning.
+                    if (!string.IsNullOrEmpty(rem.SyncKey))
+                        seenKeys.Add(rem.SyncKey);
+                    if (doomedId.HasValue && doomedId.Value > 0)
+                        seenElementIds.Add(doomedId.Value);
                     deleteCount++;
                     changes.Add(new Dictionary<string, object>(StringComparer.Ordinal)
                     {

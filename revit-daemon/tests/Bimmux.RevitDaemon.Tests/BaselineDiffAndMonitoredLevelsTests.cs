@@ -526,5 +526,224 @@ namespace Bimmux.RevitDaemon.Tests
             Assert.Equal(1, comp.CompensatedElementCount);
             Assert.Equal(0.2, Convert.ToDouble(comp.CompensatedElements[0]["offset"]), 4);
         }
+
+        [Fact]
+        public void ComputeDiff_DoesNotCoerceNumericStringsOrApplyMmToleranceToParametersSlopeAndUnitVectors()
+        {
+            // 1. Numeric-looking strings: room number "1.01" vs "1.02", Mark "01" vs "1", Mark "1.1" vs "1.5", grid name "1.1" vs "1.4"
+            var baseline = new List<Dictionary<string, object>>
+            {
+                new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["sync_key"] = "room/R1",
+                    ["kind"] = "room",
+                    ["level"] = "Level 1",
+                    ["number"] = "1.01",
+                    ["name"] = "Office",
+                    ["parameters"] = new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["Mark"] = "01",
+                        ["SubCode"] = "1.1",
+                        ["ThermalTransmittance"] = 0.25,
+                        ["Area"] = 12.1
+                    }
+                },
+                new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["sync_key"] = "grid/G1",
+                    ["kind"] = "grid",
+                    ["name"] = "1.1",
+                    ["curve"] = new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["type"] = "line",
+                        ["start"] = new List<object> { 0.0, 0.0, 0.0 },
+                        ["end"] = new List<object> { 0.0, 10000.0, 0.0 }
+                    }
+                },
+                new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["sync_key"] = "ramp/Rm1",
+                    ["kind"] = "ramp",
+                    ["level"] = "Level 1",
+                    ["slope"] = 0.05
+                },
+                new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["sync_key"] = "door/D1",
+                    ["kind"] = "family_instance",
+                    ["level"] = "Level 1",
+                    ["location"] = new List<object> { 1000.0, 0.0, 0.0 },
+                    ["facing"] = new List<object> { 1.0, 0.0, 0.0 },
+                    ["hand"] = new List<object> { 0.0, 1.0, 0.0 }
+                }
+            };
+
+            var incoming = new List<Dictionary<string, object>>
+            {
+                new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["sync_key"] = "room/R1",
+                    ["kind"] = "room",
+                    ["level"] = "Level 1",
+                    ["number"] = "1.02",
+                    ["name"] = "Office",
+                    ["parameters"] = new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["Mark"] = "1",
+                        ["SubCode"] = "1.5",
+                        ["ThermalTransmittance"] = 0.65,
+                        ["Area"] = 12.5
+                    }
+                },
+                new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["sync_key"] = "grid/G1",
+                    ["kind"] = "grid",
+                    ["name"] = "1.4",
+                    ["curve"] = new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["type"] = "line",
+                        ["start"] = new List<object> { 0.0, 0.0, 0.0 },
+                        ["end"] = new List<object> { 0.0, 10000.0, 0.0 }
+                    }
+                },
+                new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["sync_key"] = "ramp/Rm1",
+                    ["kind"] = "ramp",
+                    ["level"] = "Level 1",
+                    ["slope"] = 0.25
+                },
+                new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["sync_key"] = "door/D1",
+                    ["kind"] = "family_instance",
+                    ["level"] = "Level 1",
+                    ["location"] = new List<object> { 1000.2, 0.0, 0.0 },
+                    ["facing"] = new List<object> { 0.866, 0.5, 0.0 },
+                    ["hand"] = new List<object> { -0.5, 0.866, 0.0 }
+                }
+            };
+
+            var diff = BaselineDiffHelper.ComputeDiff(incoming, baseline);
+
+            Assert.Empty(diff.Unchanged);
+            Assert.Equal(4, diff.Changed.Count);
+
+            var roomDiff = diff.Changed.Single(c => c.SyncKey == "room/R1");
+            Assert.Contains("number", roomDiff.ChangedFields);
+            Assert.Contains("parameters.Mark", roomDiff.ChangedFields);
+            Assert.Contains("parameters.SubCode", roomDiff.ChangedFields);
+            Assert.Contains("parameters.ThermalTransmittance", roomDiff.ChangedFields);
+            Assert.Contains("parameters.Area", roomDiff.ChangedFields);
+
+            var gridDiff = diff.Changed.Single(c => c.SyncKey == "grid/G1");
+            Assert.Equal(new[] { "name" }, gridDiff.ChangedFields);
+
+            var rampDiff = diff.Changed.Single(c => c.SyncKey == "ramp/Rm1");
+            Assert.Equal(new[] { "slope" }, rampDiff.ChangedFields);
+
+            var doorDiff = diff.Changed.Single(c => c.SyncKey == "door/D1");
+            // location moved only 0.2 mm (within 0.5 mm length tolerance), while facing/hand rotated 30 deg -> detected!
+            Assert.DoesNotContain("location", doorDiff.ChangedFields);
+            Assert.Contains("facing", doorDiff.ChangedFields);
+            Assert.Contains("hand", doorDiff.ChangedFields);
+        }
+
+        [Fact]
+        public void CanRekeyBaselineTrackedElement_AllowsRekeyOnceAndBlocksDoubleClaim()
+        {
+            var claimed = new HashSet<string>(StringComparer.Ordinal);
+            Assert.True(BaselineDiffHelper.CanRekeyBaselineTrackedElement(
+                hasDirectSyncKeyMatch: false,
+                matchedRecordAlive: true,
+                categoryCompatible: true,
+                candidateUniqueId: "uid-101",
+                claimedUidsThisRun: claimed));
+
+            claimed.Add("uid-101");
+            Assert.False(BaselineDiffHelper.CanRekeyBaselineTrackedElement(
+                hasDirectSyncKeyMatch: false,
+                matchedRecordAlive: true,
+                categoryCompatible: true,
+                candidateUniqueId: "uid-101",
+                claimedUidsThisRun: claimed));
+
+            // Incompatible category or dead element rejected
+            Assert.False(BaselineDiffHelper.CanRekeyBaselineTrackedElement(false, false, true, "uid-102", claimed));
+            Assert.False(BaselineDiffHelper.CanRekeyBaselineTrackedElement(false, true, false, "uid-102", claimed));
+        }
+
+        [Fact]
+        public void ComputeDiff_WithKeepExistingLevels_TreatsKeptLevelElevationAsProtectedUnchanged()
+        {
+            var baseline = new List<Dictionary<string, object>>
+            {
+                new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["sync_key"] = "level/L1",
+                    ["kind"] = "level",
+                    ["name"] = "Level 1",
+                    ["elevation"] = 0.0,
+                    ["revit"] = new Dictionary<string, object>(StringComparer.Ordinal) { ["unique_id"] = "uid-lvl-1", ["element_id"] = 301L }
+                }
+            };
+            var incoming = new List<Dictionary<string, object>>
+            {
+                new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["sync_key"] = "level/L1",
+                    ["kind"] = "level",
+                    ["name"] = "Level 1",
+                    ["elevation"] = 150.0
+                }
+            };
+
+            var diffDefault = BaselineDiffHelper.ComputeDiff(incoming, baseline, keepExistingLevels: false);
+            Assert.Single(diffDefault.Changed);
+            Assert.Contains("elevation", diffDefault.Changed[0].ChangedFields);
+
+            var diffKept = BaselineDiffHelper.ComputeDiff(incoming, baseline, keepExistingLevels: true);
+            Assert.Single(diffKept.Unchanged);
+            Assert.Empty(diffKept.Changed);
+            Assert.Contains("elevation", diffKept.Unchanged[0].ProtectedFields);
+        }
+
+        [Fact]
+        public void PruneGuards_SkipExplicitlyHandledDeletedBaselineIdsAndAdoptedNativeKeys()
+        {
+            var seenKeys = new HashSet<string>(StringComparer.Ordinal) { "wall/removed_explicit" };
+            var seenElementIds = new HashSet<long> { 801L };
+
+            // Once an explicit baseline deletion marks its sync_key and element_id handled,
+            // neither IsPrunable nor IsPruneSkippedAdoptedNative triggers a duplicate delete or false warning.
+            Assert.False(SyncEngine.IsPrunable(
+                trackedKey: "wall/removed_explicit",
+                trackedSourceId: "src-1",
+                sourceId: "src-1",
+                seenKeys: seenKeys,
+                trackedElementId: 801L,
+                protectedElementIds: seenElementIds,
+                trackedOriginOwner: ElementTracker.OriginOwnerBimmuxCreated));
+
+            Assert.False(SyncEngine.IsPruneSkippedAdoptedNative(
+                trackedKey: "wall/removed_explicit",
+                trackedSourceId: "src-1",
+                sourceId: "src-1",
+                seenKeys: seenKeys,
+                trackedElementId: 801L,
+                protectedElementIds: seenElementIds,
+                trackedOriginOwner: ElementTracker.OriginOwnerAdoptedNative));
+
+            // Even if tracked under an alias key, matching element_id in protectedElementIds blocks both!
+            Assert.False(SyncEngine.IsPruneSkippedAdoptedNative(
+                trackedKey: "revit/wall/801",
+                trackedSourceId: "src-1",
+                sourceId: "src-1",
+                seenKeys: seenKeys,
+                trackedElementId: 801L,
+                protectedElementIds: seenElementIds,
+                trackedOriginOwner: ElementTracker.OriginOwnerAdoptedNative));
+        }
     }
 }

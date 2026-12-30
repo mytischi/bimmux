@@ -198,6 +198,7 @@ namespace Bimmux.RevitDaemon
 
         internal const double DefaultSpatialMatchTolMm = 10.0;
         internal const double DefaultGeomDiffTolMm = 0.5;
+        internal const double DefaultScalarDiffTol = 1e-6;
         internal const double DefaultAngleDiffTolDeg = 0.05;
         internal const double MonitoredLevelElevationTolMm = 0.5;
 
@@ -412,7 +413,8 @@ namespace Bimmux.RevitDaemon
             double baselineUnitsToMm = 1.0,
             double spatialTolMm = DefaultSpatialMatchTolMm,
             double geomDiffTolMm = DefaultGeomDiffTolMm,
-            bool applyAnnotations = true)
+            bool applyAnnotations = true,
+            bool keepExistingLevels = false)
         {
             if (incomingUnitsToMm <= 0.0) incomingUnitsToMm = 1.0;
             if (baselineUnitsToMm <= 0.0) baselineUnitsToMm = 1.0;
@@ -589,6 +591,7 @@ namespace Bimmux.RevitDaemon
                     baselineUnitsToMm,
                     geomDiffTolMm,
                     applyAnnotations,
+                    keepExistingLevels,
                     entry.ChangedFields,
                     entry.ProtectedFields,
                     changedParams,
@@ -813,6 +816,7 @@ namespace Bimmux.RevitDaemon
             double basToMm,
             double geomTolMm,
             bool applyAnnotations,
+            bool keepExistingLevels,
             List<string> changedFields,
             List<string> protectedFields,
             HashSet<string> changedParamKeys,
@@ -820,6 +824,7 @@ namespace Bimmux.RevitDaemon
         {
             worksetChanged = false;
             var lossy = NativeFamilyPolicyHelper.TryExtractElementLossy(inc);
+            string kind = (JsonCodec.GetString(inc, "kind", string.Empty) ?? string.Empty).Trim().ToLowerInvariant();
 
             // 1. Workset (top-level or revit.workset): omitted in incoming => protected
             string incWs = ExtractWorkset(inc);
@@ -860,7 +865,7 @@ namespace Bimmux.RevitDaemon
                     if (kv.Value == null)
                         continue;
                     bool hasBasVal = basParams != null && basParams.TryGetValue(kv.Key, out var bv) && bv != null;
-                    if (!hasBasVal || !ValuesEqual(kv.Value, basParams[kv.Key], 1.0, 1.0, geomTolMm, isAngleDeg: false))
+                    if (!hasBasVal || !ValuesEqual(kv.Value, basParams[kv.Key], 1.0, 1.0, geomTolMm, isLength: false, isAngleDeg: false))
                     {
                         changedParamKeys.Add(kv.Key);
                         AddUnique(changedFields, "parameters." + kv.Key);
@@ -886,7 +891,7 @@ namespace Bimmux.RevitDaemon
                     bool wpDiff = false;
                     foreach (var kv in incWp)
                     {
-                        if (!basWp.TryGetValue(kv.Key, out var bv) || !ValuesEqual(kv.Value, bv, 1.0, 1.0, geomTolMm, isAngleDeg: false))
+                        if (!basWp.TryGetValue(kv.Key, out var bv) || !ValuesEqual(kv.Value, bv, 1.0, 1.0, geomTolMm, isLength: false, isAngleDeg: false))
                         {
                             wpDiff = true;
                             break;
@@ -934,6 +939,13 @@ namespace Bimmux.RevitDaemon
                 if (kv.Value == null)
                     continue;
 
+                // When --keep-existing-levels is active, existing Revit level elevations stay untouched
+                if (keepExistingLevels && kind == "level" && key == "elevation")
+                {
+                    AddUnique(protectedFields, "elevation");
+                    continue;
+                }
+
                 if (key == "profile" && IsSubsystemLossy(lossy, "profile") && bas.ContainsKey("profile"))
                 {
                     AddUnique(protectedFields, "profile");
@@ -955,10 +967,11 @@ namespace Bimmux.RevitDaemon
                     continue;
                 }
 
+                bool isLength = IsLengthField(key);
                 double sInc = ResolveFieldUnitScale(key, incToMm);
                 double sBas = ResolveFieldUnitScale(key, basToMm);
                 bool isAngle = AngleDegFields.Contains(key);
-                if (!ValuesEqual(kv.Value, basVal, sInc, sBas, geomTolMm, isAngle))
+                if (!ValuesEqual(kv.Value, basVal, sInc, sBas, geomTolMm, isLength, isAngle))
                 {
                     AddUnique(changedFields, key);
                 }
@@ -1017,9 +1030,10 @@ namespace Bimmux.RevitDaemon
                     continue;
                 }
 
-                double sInc = (subKey == "columns" || subKey == "rows") ? incToMm : 1.0;
-                double sBas = (subKey == "columns" || subKey == "rows") ? basToMm : 1.0;
-                if (!ValuesEqual(kv.Value, basVal, sInc, sBas, geomTolMm, isAngleDeg: false))
+                bool isCurtainLength = subKey == "columns" || subKey == "rows";
+                double sInc = isCurtainLength ? incToMm : 1.0;
+                double sBas = isCurtainLength ? basToMm : 1.0;
+                if (!ValuesEqual(kv.Value, basVal, sInc, sBas, geomTolMm, isLength: isCurtainLength, isAngleDeg: false))
                 {
                     AddUnique(changedFields, "curtain." + subKey);
                 }
@@ -1644,7 +1658,8 @@ namespace Bimmux.RevitDaemon
             object b,
             double scaleA,
             double scaleB,
-            double tolMm,
+            double geomTolMm,
+            bool isLength,
             bool isAngleDeg)
         {
             if (ReferenceEquals(a, b)) return true;
@@ -1653,18 +1668,20 @@ namespace Bimmux.RevitDaemon
             if (a is bool ba && b is bool bb)
                 return ba == bb;
 
-            if (TryReadFiniteDoubleObject(a, out double da) && TryReadFiniteDoubleObject(b, out double db))
+            // Compare strings directly without numeric coercion (e.g. "1.01" != "1.02", "01" != "1").
+            if (a is string sa && b is string sb)
+                return string.Equals(sa.Trim(), sb.Trim(), StringComparison.Ordinal);
+
+            if (TryReadStrictNumericObject(a, out double da) && TryReadStrictNumericObject(b, out double db))
             {
                 if (isAngleDeg)
                 {
                     double diff = Math.Abs(((da - db) % 360.0 + 540.0) % 360.0 - 180.0);
                     return diff <= DefaultAngleDiffTolDeg;
                 }
-                return Math.Abs(da * scaleA - db * scaleB) <= tolMm;
+                double tol = isLength ? geomTolMm : DefaultScalarDiffTol;
+                return Math.Abs(da * scaleA - db * scaleB) <= tol;
             }
-
-            if (a is string sa && b is string sb)
-                return string.Equals(sa.Trim(), sb.Trim(), StringComparison.Ordinal);
 
             if (a is IList<object> la && b is IList<object> lb)
             {
@@ -1672,7 +1689,7 @@ namespace Bimmux.RevitDaemon
                     return false;
                 for (int i = 0; i < la.Count; i++)
                 {
-                    if (!ValuesEqual(la[i], lb[i], scaleA, scaleB, tolMm, isAngleDeg: false))
+                    if (!ValuesEqual(la[i], lb[i], scaleA, scaleB, geomTolMm, isLength, isAngleDeg: false))
                         return false;
                 }
                 return true;
@@ -1687,9 +1704,10 @@ namespace Bimmux.RevitDaemon
                     if (!dictB.TryGetValue(kv.Key, out var bv))
                         return false;
                     bool subAngle = AngleDegFields.Contains(kv.Key);
-                    double subScaleA = ResolveNestedUnitScale(kv.Key, scaleA);
-                    double subScaleB = ResolveNestedUnitScale(kv.Key, scaleB);
-                    if (!ValuesEqual(kv.Value, bv, subScaleA, subScaleB, tolMm, subAngle))
+                    bool subIsLength = ResolveNestedIsLength(kv.Key, isLength);
+                    double subScaleA = ResolveNestedUnitScale(kv.Key, scaleA, subIsLength);
+                    double subScaleB = ResolveNestedUnitScale(kv.Key, scaleB, subIsLength);
+                    if (!ValuesEqual(kv.Value, bv, subScaleA, subScaleB, geomTolMm, subIsLength, subAngle))
                         return false;
                 }
                 return true;
@@ -1701,6 +1719,25 @@ namespace Bimmux.RevitDaemon
                 StringComparison.Ordinal);
         }
 
+        private static bool IsLengthField(string fieldName)
+        {
+            return DocUnitScalarFields.Contains(fieldName) ||
+                   MillimeterScalarFields.Contains(fieldName) ||
+                   DocUnitGeometryFields.Contains(fieldName);
+        }
+
+        private static bool ResolveNestedIsLength(string key, bool inheritedIsLength)
+        {
+            if (IsLengthField(key))
+                return true;
+            if (key == "type" || key == "column" || key == "row" || key == "side" ||
+                key == "defines_slope" || key == "slope" || key == "slope_deg" ||
+                key == "rotation_deg" || key == "facing" || key == "hand" ||
+                key == "normal" || key == "direction" || key == "unit")
+                return false;
+            return inheritedIsLength;
+        }
+
         private static double ResolveFieldUnitScale(string fieldName, double docUnitsToMm)
         {
             if (MillimeterScalarFields.Contains(fieldName))
@@ -1710,15 +1747,58 @@ namespace Bimmux.RevitDaemon
             return 1.0;
         }
 
-        private static double ResolveNestedUnitScale(string key, double inheritedScale)
+        private static double ResolveNestedUnitScale(string key, double inheritedScale, bool subIsLength)
         {
-            if (MillimeterScalarFields.Contains(key))
-                return 1.0;
-            if (key == "type" || key == "column" || key == "row" || key == "side" || key == "defines_slope")
+            if (!subIsLength || MillimeterScalarFields.Contains(key))
                 return 1.0;
             if (DocUnitScalarFields.Contains(key) || DocUnitGeometryFields.Contains(key))
                 return inheritedScale;
             return inheritedScale;
+        }
+
+        private static bool TryReadStrictNumericObject(object raw, out double value)
+        {
+            value = 0.0;
+            if (raw == null || raw is bool || raw is string)
+                return false;
+            if (raw is double d)
+            {
+                if (double.IsNaN(d) || double.IsInfinity(d)) return false;
+                value = d;
+                return true;
+            }
+            if (raw is float f)
+            {
+                if (float.IsNaN(f) || float.IsInfinity(f)) return false;
+                value = f;
+                return true;
+            }
+            if (raw is int i) { value = i; return true; }
+            if (raw is long l) { value = l; return true; }
+            if (raw is decimal dec) { value = (double)dec; return true; }
+            return false;
+        }
+
+        /// <summary>
+        /// Pure-managed guard deciding whether a baseline-matched tracked Revit element (previously stored
+        /// under a different <c>sync_key</c>) may be re-keyed and updated in place rather than duplicated.
+        /// </summary>
+        internal static bool CanRekeyBaselineTrackedElement(
+            bool hasDirectSyncKeyMatch,
+            bool matchedRecordAlive,
+            bool categoryCompatible,
+            string candidateUniqueId,
+            ISet<string> claimedUidsThisRun)
+        {
+            if (hasDirectSyncKeyMatch || !matchedRecordAlive || !categoryCompatible)
+                return false;
+            if (!string.IsNullOrEmpty(candidateUniqueId) &&
+                claimedUidsThisRun != null &&
+                claimedUidsThisRun.Contains(candidateUniqueId))
+            {
+                return false;
+            }
+            return true;
         }
 
         private static bool IsDefaultEquivalentValue(string fieldName, object val)
