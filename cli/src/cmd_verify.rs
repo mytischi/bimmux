@@ -23,6 +23,7 @@ use bimmux_ir::defaults::geometry_defaults;
 use bimmux_ir::expr::eval_visible_cond;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::fs;
@@ -898,7 +899,9 @@ pub fn verify_ir_against_revit(
         }
     }
 
-    let v03_ctx = IrV03Context::from_doc(ir, scale, &level_z);
+    let norm_ir = normalize_ir_for_geom(ir, scale, &level_z);
+    let v03_ctx = IrV03Context::from_doc(&norm_ir, scale, &level_z);
+    let slab_top_z_by_key = collect_slab_top_z_by_key(elements, scale, &level_z, &v03_ctx);
 
     // Collect hosted slab openings
     let mut slab_openings_by_host: HashMap<String, Vec<Vec<[f64; 2]>>> = HashMap::new();
@@ -971,6 +974,7 @@ pub fn verify_ir_against_revit(
             &level_z,
             &v03_ctx,
             &slab_openings_by_host,
+            &slab_top_z_by_key,
         );
 
         match expected {
@@ -1311,6 +1315,401 @@ pub fn verify_ir_against_revit(
     }
 }
 
+/// Resolve expected element Z datum (mm) matching `revit-daemon` `apply`:
+/// - When `level` is defined in IR (`Some(lz)`), Revit binds the element to that level and
+///   applies `offset_mm` (`base_offset` / `offset`) once (`lz + offset_mm`), regardless of
+///   whether the IR curve/boundary/path Z is `0`, `lz`, or already `lz + offset_mm`.
+/// - When `level` is NOT defined in IR (`None`):
+///   - If the curve/boundary/path carries a non-zero Z (`|geom_z| > 1e-3`), treat that Z as
+///     already absolute (`level_z + offset_mm`) so `offset_mm` is not double-added.
+///   - Otherwise (flat Z=0 or missing Z without a level), apply `offset_mm` relative to `0.0`.
+fn resolve_level_offset_z_mm(
+    level_z_opt: Option<f64>,
+    offset_mm: f64,
+    geom_z_opt: Option<f64>,
+) -> f64 {
+    if let Some(lz) = level_z_opt {
+        return lz + offset_mm;
+    }
+    match geom_z_opt {
+        Some(gz) if gz.abs() > 1e-3 => gz,
+        _ => offset_mm,
+    }
+}
+
+/// Resolve vertical column base Z (mm) matching `revit-daemon` `ComputeVerticalColumnBaseOffsetFt`:
+/// - When `level` is in IR (`Some(lz)`): if `base_point.z` is `0` or equals `lz`, apply `base_offset`
+///   to `lz`; otherwise `base_point.z` already carries the absolute base elevation.
+/// - When `level` is not in IR (`None`): if `base_point.z` is non-zero, keep it as absolute;
+///   otherwise apply `base_offset` relative to `0.0`.
+fn resolve_column_base_z_mm(level_z_opt: Option<f64>, base_off_mm: f64, bp_z_mm: f64) -> f64 {
+    if let Some(lz) = level_z_opt {
+        if bp_z_mm.abs() < 1e-3 || (bp_z_mm - lz).abs() < 1e-3 {
+            lz + base_off_mm
+        } else {
+            bp_z_mm
+        }
+    } else if bp_z_mm.abs() > 1e-3 {
+        bp_z_mm
+    } else {
+        base_off_mm
+    }
+}
+
+fn lookup_level_z(el: &Value, level_z: &HashMap<String, f64>) -> Option<f64> {
+    el.get("level")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| level_z.get(&s.to_lowercase()).copied())
+}
+
+fn set_point_z(pt: &mut Value, z_doc: f64) {
+    if let Some(arr) = pt.as_array_mut() {
+        if arr.len() >= 3 {
+            arr[2] = json!(z_doc);
+        } else if arr.len() == 2 {
+            arr.push(json!(z_doc));
+        }
+    }
+}
+
+fn set_curve_z(curve: &mut Value, z_doc: f64) {
+    if let Some(obj) = curve.as_object_mut() {
+        for key in ["start", "mid", "end"] {
+            if let Some(pt) = obj.get_mut(key) {
+                set_point_z(pt, z_doc);
+            }
+        }
+        if let Some(cps) = obj.get_mut("control_points").and_then(Value::as_array_mut) {
+            for cp in cps {
+                set_point_z(cp, z_doc);
+            }
+        }
+    }
+}
+
+fn first_stair_z_mm(el: &Value, scale: f64) -> Option<f64> {
+    let pt_z = |v: &Value| -> Option<f64> {
+        v.as_array()
+            .and_then(|a| a.get(2))
+            .and_then(Value::as_f64)
+            .filter(|z| z.is_finite())
+            .map(|z| z * scale)
+    };
+    el.get("runs")
+        .and_then(Value::as_array)
+        .and_then(|a| a.first())
+        .and_then(|r| {
+            r.get("base_elevation")
+                .and_then(Value::as_f64)
+                .filter(|z| z.is_finite())
+                .map(|z| z * scale)
+                .or_else(|| r.get("start").and_then(pt_z))
+        })
+        .or_else(|| el.get("start").and_then(pt_z))
+}
+
+fn first_ramp_z_mm(el: &Value, scale: f64) -> Option<f64> {
+    let pt_z = |v: &Value| -> Option<f64> {
+        v.as_array()
+            .and_then(|a| a.get(2))
+            .and_then(Value::as_f64)
+            .filter(|z| z.is_finite())
+            .map(|z| z * scale)
+    };
+    el.get("curve")
+        .and_then(|c| parse_curve_endpoints(c, scale))
+        .map(|(p0, _)| p0[2])
+        .or_else(|| el.get("start").and_then(pt_z))
+        .or_else(|| {
+            el.get("boundary")
+                .and_then(Value::as_array)
+                .and_then(|bnd| extract_curve_loop_xy(bnd, scale).1)
+        })
+}
+
+fn wall_needs_v03_z_norm(
+    el: &Value,
+    scale: f64,
+    level_z: &HashMap<String, f64>,
+) -> Option<f64> {
+    let (p0, p1) = el
+        .get("curve")
+        .and_then(|c| parse_curve_endpoints(c, scale))?;
+    let lvl_z_opt = lookup_level_z(el, level_z);
+    let base_off = el.get("base_offset").and_then(Value::as_f64).unwrap_or(0.0) * scale;
+    let target_z = resolve_level_offset_z_mm(lvl_z_opt, base_off, Some(p0[2]));
+
+    // `IrV03Context::from_doc` computes:
+    // - when `level` is in `level_z`: `wall_level_z = lvl_z`, `p0[2] = target_z` (when curve Z
+    //   matches `target_z`, is 0, or `base_off != 0`). Setting curve Z to `target_z` ensures
+    //   exact parity even when `base_off == 0` and curve Z differed from `lvl_z`.
+    // - when `level` is NOT in `level_z`: `wall_level_z = p0[2]`, then `p0[2] += base_off`.
+    //   Pre-subtracting `base_off` yields `wall_level_z = target_z - base_off` (so hosted
+    //   doors/windows resolve `sill_height` from the inferred level) and `p0[2] = target_z`.
+    let desired_curve_z = if lvl_z_opt.is_some() {
+        target_z
+    } else {
+        target_z - base_off
+    };
+
+    ((p0[2] - desired_curve_z).abs() > 1e-3 || (p1[2] - desired_curve_z).abs() > 1e-3)
+        .then_some(desired_curve_z)
+}
+
+fn normalize_stair_for_geom<'a>(
+    el: &'a Value,
+    scale: f64,
+    level_z: &HashMap<String, f64>,
+) -> Cow<'a, Value> {
+    let base_off = el.get("base_offset").and_then(Value::as_f64).unwrap_or(0.0) * scale;
+    if lookup_level_z(el, level_z).is_none()
+        && base_off.abs() > 1e-3
+        && first_stair_z_mm(el, scale).is_some_and(|z| z.abs() > 1e-3)
+    {
+        let mut cloned = el.clone();
+        if let Some(obj) = cloned.as_object_mut() {
+            obj.insert("base_offset".to_string(), json!(0.0));
+        }
+        return Cow::Owned(cloned);
+    }
+    Cow::Borrowed(el)
+}
+
+fn normalize_ramp_for_geom<'a>(
+    el: &'a Value,
+    scale: f64,
+    level_z: &HashMap<String, f64>,
+) -> Cow<'a, Value> {
+    let lvl_z_opt = lookup_level_z(el, level_z);
+    let has_base_off_key = el.get("base_offset").is_some();
+    let base_off = el.get("base_offset").and_then(Value::as_f64).unwrap_or(0.0) * scale;
+    if lvl_z_opt.is_some() && !has_base_off_key {
+        let mut cloned = el.clone();
+        if let Some(obj) = cloned.as_object_mut() {
+            obj.insert("base_offset".to_string(), json!(0.0));
+        }
+        return Cow::Owned(cloned);
+    }
+    if lvl_z_opt.is_none()
+        && base_off.abs() > 1e-3
+        && first_ramp_z_mm(el, scale).is_some_and(|z| z.abs() > 1e-3)
+    {
+        let mut cloned = el.clone();
+        if let Some(obj) = cloned.as_object_mut() {
+            obj.insert("base_offset".to_string(), json!(0.0));
+        }
+        return Cow::Owned(cloned);
+    }
+    Cow::Borrowed(el)
+}
+
+fn normalize_ir_for_geom<'a>(
+    ir: &'a Value,
+    scale: f64,
+    level_z: &HashMap<String, f64>,
+) -> Cow<'a, Value> {
+    let Some(elements) = ir.get("elements").and_then(Value::as_array) else {
+        return Cow::Borrowed(ir);
+    };
+
+    let needs_norm = elements.iter().any(|el| {
+        let kind = el.get("kind").and_then(Value::as_str).unwrap_or("");
+        if kind.eq_ignore_ascii_case("wall") {
+            wall_needs_v03_z_norm(el, scale, level_z).is_some()
+        } else if kind.eq_ignore_ascii_case("stair") {
+            matches!(normalize_stair_for_geom(el, scale, level_z), Cow::Owned(_))
+        } else if kind.eq_ignore_ascii_case("ramp") {
+            matches!(normalize_ramp_for_geom(el, scale, level_z), Cow::Owned(_))
+        } else {
+            false
+        }
+    });
+
+    if !needs_norm {
+        return Cow::Borrowed(ir);
+    }
+
+    let mut cloned = ir.clone();
+    if let Some(els) = cloned.get_mut("elements").and_then(Value::as_array_mut) {
+        for el in els {
+            let kind = el
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            match kind.as_str() {
+                "wall" => {
+                    if let Some(desired_z) = wall_needs_v03_z_norm(el, scale, level_z) {
+                        if let Some(curve) = el.get_mut("curve") {
+                            set_curve_z(curve, desired_z / scale);
+                        }
+                    }
+                }
+                "stair" => {
+                    if let Cow::Owned(norm) = normalize_stair_for_geom(el, scale, level_z) {
+                        *el = norm;
+                    }
+                }
+                "ramp" => {
+                    if let Cow::Owned(norm) = normalize_ramp_for_geom(el, scale, level_z) {
+                        *el = norm;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Cow::Owned(cloned)
+}
+
+fn collect_slab_top_z_by_key(
+    elements: &[Value],
+    scale: f64,
+    level_z: &HashMap<String, f64>,
+    v03_ctx: &IrV03Context<'_>,
+) -> HashMap<String, f64> {
+    let mut out = HashMap::new();
+    for el in elements {
+        let kind = el
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if kind != "floor" && kind != "roof" {
+            continue;
+        }
+        if kind == "roof"
+            && el
+                .get("slope_deg")
+                .and_then(Value::as_f64)
+                .is_some_and(|s| s > 1e-3)
+        {
+            continue;
+        }
+        let Some(sk) = el
+            .get("sync_key")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let first_z = el
+            .get("boundary")
+            .and_then(Value::as_array)
+            .and_then(|bnd| extract_curve_loop_xy(bnd, scale).1);
+        let lvl_z_opt = lookup_level_z(el, level_z);
+        let off = el.get("offset").and_then(Value::as_f64).unwrap_or(0.0) * scale;
+        let z_top = resolve_level_offset_z_mm(lvl_z_opt, off, first_z);
+        let top_surface_z = if kind == "roof" {
+            let thick = resolve_slab_thickness_with_source(
+                el,
+                &kind,
+                scale,
+                Some(&v03_ctx.system_types_mm),
+                None,
+            )
+            .mm;
+            z_top + thick
+        } else {
+            z_top
+        };
+        out.insert(sk, top_surface_z);
+    }
+    out
+}
+
+fn normalize_railing_for_geom<'a>(
+    el: &'a Value,
+    scale: f64,
+    level_z: &HashMap<String, f64>,
+    v03_ctx: &IrV03Context<'_>,
+    slab_top_z_by_key: &HashMap<String, f64>,
+) -> Cow<'a, Value> {
+    let host_key_lc = el
+        .get("host_sync_key")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty());
+    let is_flight_hosted = host_key_lc.as_deref().is_some_and(|hk| {
+        v03_ctx.host_flights.contains_key(hk) || v03_ctx.host_stairs.contains_key(hk)
+    });
+    if is_flight_hosted {
+        return Cow::Borrowed(el);
+    }
+
+    let Some(path_arr) = el
+        .get("path")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty())
+    else {
+        return Cow::Borrowed(el);
+    };
+
+    let mut z_min = f64::INFINITY;
+    let mut z_max = f64::NEG_INFINITY;
+    let mut inspect_pt = |v: &Value| {
+        if let Some(arr) = v.as_array() {
+            if let Some(z) = arr.get(2).and_then(Value::as_f64).filter(|z| z.is_finite()) {
+                let zm = z * scale;
+                z_min = z_min.min(zm);
+                z_max = z_max.max(zm);
+            }
+        }
+    };
+    for seg in path_arr {
+        for k in ["start", "mid", "end"] {
+            if let Some(v) = seg.get(k) {
+                inspect_pt(v);
+            }
+        }
+        if let Some(cps) = seg.get("control_points").and_then(Value::as_array) {
+            for cp in cps {
+                inspect_pt(cp);
+            }
+        }
+    }
+
+    let flat_z = if z_min.is_finite() && z_max.is_finite() {
+        if (z_max - z_min) > 1e-3 {
+            return Cow::Borrowed(el);
+        }
+        Some(z_min)
+    } else {
+        None
+    };
+
+    let lvl_z_opt = lookup_level_z(el, level_z);
+    let base_off = el.get("base_offset").and_then(Value::as_f64).unwrap_or(0.0) * scale;
+    let target_base_z = if let Some(host_top_z) = host_key_lc
+        .as_deref()
+        .and_then(|hk| slab_top_z_by_key.get(hk).copied())
+    {
+        host_top_z + base_off
+    } else {
+        resolve_level_offset_z_mm(lvl_z_opt, base_off, flat_z)
+    };
+
+    // Bake `target_base_z` into the path and clear `base_offset`/`level` so both
+    // `build_typed_railing_mesh` and legacy `build_railing_mesh` place the railing at
+    // `target_base_z` (including when `target_base_z == 0.0`) without double-adding `base_offset`.
+    let mut cloned = el.clone();
+    if let Some(obj) = cloned.as_object_mut() {
+        if let Some(segs) = obj.get_mut("path").and_then(Value::as_array_mut) {
+            let z_doc = target_base_z / scale;
+            for seg in segs {
+                set_curve_z(seg, z_doc);
+            }
+        }
+        obj.insert("base_offset".to_string(), json!(0.0));
+        obj.remove("level");
+    }
+    Cow::Owned(cloned)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_expected_element(
     el: &Value,
     sync_key: &str,
@@ -1319,14 +1718,15 @@ fn build_expected_element(
     level_z: &HashMap<String, f64>,
     v03_ctx: &IrV03Context,
     slab_openings_by_host: &HashMap<String, Vec<Vec<[f64; 2]>>>,
+    slab_top_z_by_key: &HashMap<String, f64>,
 ) -> ExpectedGeom {
     if matches!(kind, "level" | "grid" | "room" | "area" | "opening" | "room_separator") {
         return ExpectedGeom::NonSolid;
     }
 
     let defs = geometry_defaults();
-    let level = el.get("level").and_then(Value::as_str).unwrap_or("");
-    let lvl_z = level_z.get(&level.to_lowercase()).copied().unwrap_or(0.0);
+    let lvl_z_opt = lookup_level_z(el, level_z);
+    let lvl_z = lvl_z_opt.unwrap_or(0.0);
     let type_name = el
         .get("type_name")
         .and_then(Value::as_str)
@@ -1372,8 +1772,9 @@ fn build_expected_element(
                 if let Some((mut p0, mut p1)) = parse_curve_endpoints(curve, scale) {
                     let base_off =
                         el.get("base_offset").and_then(Value::as_f64).unwrap_or(0.0) * scale;
-                    p0[2] += base_off;
-                    p1[2] += base_off;
+                    let z_base = resolve_level_offset_z_mm(lvl_z_opt, base_off, Some(p0[2]));
+                    p0[2] = z_base;
+                    p1[2] = z_base;
                     let h = resolve_constrained_height_mm(
                         el,
                         p0[2],
@@ -1425,11 +1826,7 @@ fn build_expected_element(
                     holes_xy.extend(extra.iter().cloned());
                 }
                 let off = el.get("offset").and_then(Value::as_f64).unwrap_or(0.0) * scale;
-                let z_top = if !level.is_empty() && level_z.contains_key(&level.to_lowercase()) {
-                    lvl_z + off
-                } else {
-                    first_z.unwrap_or(0.0) + off
-                };
+                let z_top = resolve_level_offset_z_mm(lvl_z_opt, off, first_z);
                 let mesh_opt = if kind == "toposolid" {
                     build_toposolid_mesh(&pts_xy, &holes_xy, el, scale, z_top, resolved_t.mm)
                 } else {
@@ -1471,11 +1868,9 @@ fn build_expected_element(
             }
             let mut parts = Vec::new();
             if let Some(bp) = el.get("base_point").and_then(|p| parse_pt3(p, scale)) {
-                let z0 = if bp[2].abs() < 1e-3 && level_z.contains_key(&level.to_lowercase()) {
-                    lvl_z
-                } else {
-                    bp[2]
-                };
+                let base_off =
+                    el.get("base_offset").and_then(Value::as_f64).unwrap_or(0.0) * scale;
+                let z0 = resolve_column_base_z_mm(lvl_z_opt, base_off, bp[2]);
                 let h = resolve_constrained_height_mm(
                     el,
                     z0,
@@ -1524,7 +1919,8 @@ fn build_expected_element(
             }
         }
         "stair" => {
-            let parts = build_stair_mesh(el, scale, level_z).into_iter().collect();
+            let norm_el = normalize_stair_for_geom(el, scale, level_z);
+            let parts = build_stair_mesh(&norm_el, scale, level_z).into_iter().collect();
             ExpectedGeom::Comparable {
                 parts,
                 override_volume_mm3: None,
@@ -1532,7 +1928,8 @@ fn build_expected_element(
             }
         }
         "ramp" => {
-            let parts = build_ramp_mesh(el, scale, level_z).into_iter().collect();
+            let norm_el = normalize_ramp_for_geom(el, scale, level_z);
+            let parts = build_ramp_mesh(&norm_el, scale, level_z).into_iter().collect();
             ExpectedGeom::Comparable {
                 parts,
                 override_volume_mm3: None,
@@ -1540,7 +1937,9 @@ fn build_expected_element(
             }
         }
         "railing" => {
-            let parts = build_railing_mesh_v03(el, scale, level_z, v03_ctx)
+            let norm_el =
+                normalize_railing_for_geom(el, scale, level_z, v03_ctx, slab_top_z_by_key);
+            let parts = build_railing_mesh_v03(&norm_el, scale, level_z, v03_ctx)
                 .into_iter()
                 .collect();
             ExpectedGeom::Comparable {
@@ -3843,8 +4242,16 @@ mod tests {
         });
         let ctx = IrV03Context::from_doc(&ir, 1.0, &HashMap::new());
         let el = &ir["elements"][0];
-        let geom =
-            build_expected_element(el, "rail/1", "railing", 1.0, &HashMap::new(), &ctx, &HashMap::new());
+        let geom = build_expected_element(
+            el,
+            "rail/1",
+            "railing",
+            1.0,
+            &HashMap::new(),
+            &ctx,
+            &HashMap::new(),
+            &HashMap::new(),
+        );
         let ExpectedGeom::Comparable { parts, expected_materials, .. } = geom else {
             panic!("a typed railing must be compared");
         };
@@ -4206,5 +4613,522 @@ mod tests {
         assert!(!rep.passed);
         assert_eq!(rep.drawings.as_ref().unwrap().status, "failed");
         assert!(rep.drawing_qa.is_some());
+    }
+
+    #[test]
+    fn arc224_wall_with_negative_and_positive_base_offset_does_not_double_add() {
+        let wall_elements = json!([
+            {
+                "sync_key": "wall/neg",
+                "kind": "wall",
+                "level": "Level 2",
+                "base_offset": -100.0,
+                "thickness_mm": 200.0,
+                "height": 3100.0,
+                "curve": { "type": "line", "start": [0.0, 0.0, 4900.0], "end": [5000.0, 0.0, 4900.0] }
+            },
+            {
+                "sync_key": "wall/pos",
+                "kind": "wall",
+                "level": "Level 1",
+                "base_offset": 2770.0,
+                "thickness_mm": 200.0,
+                "height": 500.0,
+                "curve": { "type": "line", "start": [0.0, 3000.0, 2770.0], "end": [4000.0, 3000.0, 2770.0] }
+            }
+        ]);
+
+        let revit_neg = axis_box([0.0, -100.0, 4900.0], [5000.0, 100.0, 8000.0]);
+        let revit_pos = axis_box([0.0, 2900.0, 2770.0], [4000.0, 3100.0, 3270.0]);
+
+        // Case A: levels present in IR
+        let mut els_with_lvls = vec![
+            json!({ "sync_key": "lvl/1", "kind": "level", "name": "Level 1", "elevation": 0.0 }),
+            json!({ "sync_key": "lvl/2", "kind": "level", "name": "Level 2", "elevation": 5000.0 }),
+        ];
+        els_with_lvls.extend(wall_elements.as_array().unwrap().iter().cloned());
+        let ir_with_lvls = json!({
+            "schema_version": "0.3",
+            "units": "mm",
+            "elements": els_with_lvls
+        });
+        let snap_with_lvls = RevitVerifySnapshot {
+            document: "WallOffsetWithLevels".to_string(),
+            elements: vec![
+                RevitElementSnapshot { sync_key: "lvl/1".into(), element_id: 1, kind: "level".into(), ..Default::default() },
+                RevitElementSnapshot { sync_key: "lvl/2".into(), element_id: 2, kind: "level".into(), ..Default::default() },
+                raw_mesh_to_revit_element("wall/neg", 10, "wall", &revit_neg, [0.0; 3], &[]),
+                raw_mesh_to_revit_element("wall/pos", 11, "wall", &revit_pos, [0.0; 3], &[]),
+            ],
+            ..Default::default()
+        };
+        let rep_a = verify_ir_against_revit(&ir_with_lvls, &snap_with_lvls, &VerifyOptions::default());
+        assert!(rep_a.passed, "walls with levels in IR must not double-add base_offset: {:?}", rep_a);
+        assert_eq!(rep_a.summary.matched_ok, 2);
+
+        // Case B: levels NOT present in IR
+        let ir_no_lvls = json!({
+            "schema_version": "0.3",
+            "units": "mm",
+            "elements": wall_elements
+        });
+        let snap_no_lvls = RevitVerifySnapshot {
+            document: "WallOffsetNoLevels".to_string(),
+            elements: vec![
+                raw_mesh_to_revit_element("wall/neg", 10, "wall", &revit_neg, [0.0; 3], &[]),
+                raw_mesh_to_revit_element("wall/pos", 11, "wall", &revit_pos, [0.0; 3], &[]),
+            ],
+            ..Default::default()
+        };
+        let rep_b = verify_ir_against_revit(&ir_no_lvls, &snap_no_lvls, &VerifyOptions::default());
+        assert!(rep_b.passed, "walls without levels in IR must not double-add base_offset: {:?}", rep_b);
+        assert_eq!(rep_b.summary.matched_ok, 2);
+
+        // Case C: fallback wall path (no sync_key -> absent from host_walls) with and without level
+        let wall_no_key = json!({
+            "kind": "wall",
+            "level": "Level 2",
+            "base_offset": -100.0,
+            "thickness_mm": 200.0,
+            "height": 3100.0,
+            "curve": { "type": "line", "start": [0.0, 0.0, 4900.0], "end": [5000.0, 0.0, 4900.0] }
+        });
+        let empty_doc = json!({ "schema_version": "0.3", "units": "mm", "elements": [] });
+        let empty_ctx = IrV03Context::from_doc(&empty_doc, 1.0, &HashMap::new());
+        for lvl_map in [HashMap::from([("level 2".to_string(), 5000.0)]), HashMap::new()] {
+            let ExpectedGeom::Comparable { parts, .. } = build_expected_element(
+                &wall_no_key,
+                "el_0",
+                "wall",
+                1.0,
+                &lvl_map,
+                &empty_ctx,
+                &HashMap::new(),
+                &HashMap::new(),
+            ) else {
+                panic!("expected comparable wall");
+            };
+            let bb = parts_bbox(&parts).unwrap();
+            assert!((bb[2] - 4900.0).abs() < 1e-3, "min_z={} expected 4900", bb[2]);
+            assert!((bb[5] - 8000.0).abs() < 1e-3, "max_z={} expected 8000", bb[5]);
+        }
+    }
+
+    #[test]
+    fn arc224_window_and_door_hosted_in_offset_wall_match_revit_elevation() {
+        let fdefs = json!([
+            {
+                "key": "f/win",
+                "name": "SimpleWindow",
+                "category": "OST_Windows",
+                "hosting": "wall_opening",
+                "parameters": [
+                    { "name": "Width", "default": { "value": 1200.0, "unit": "mm" } },
+                    { "name": "Height", "default": { "value": 1500.0, "unit": "mm" } }
+                ],
+                "parametric": {
+                    "forms": [{
+                        "id": "frame",
+                        "kind": "box_extrusion",
+                        "x0": "-Width / 2", "x1": "Width / 2",
+                        "y0": "-100", "y1": "100",
+                        "z0": "0", "z1": "Height"
+                    }]
+                }
+            },
+            {
+                "key": "f/door",
+                "name": "SimpleDoor",
+                "category": "OST_Doors",
+                "hosting": "wall_opening",
+                "parameters": [
+                    { "name": "Width", "default": { "value": 900.0, "unit": "mm" } },
+                    { "name": "Height", "default": { "value": 2100.0, "unit": "mm" } }
+                ],
+                "parametric": {
+                    "forms": [{
+                        "id": "leaf",
+                        "kind": "box_extrusion",
+                        "x0": "-Width / 2", "x1": "Width / 2",
+                        "y0": "-50", "y1": "50",
+                        "z0": "0", "z1": "Height"
+                    }]
+                }
+            }
+        ]);
+
+        let core_elements = json!([
+            {
+                "sync_key": "wall/W1",
+                "kind": "wall",
+                "level": "Level 2",
+                "base_offset": -100.0,
+                "thickness_mm": 200.0,
+                "height": 3100.0,
+                "curve": { "type": "line", "start": [0.0, 0.0, 4900.0], "end": [6000.0, 0.0, 4900.0] }
+            },
+            {
+                "sync_key": "win/1",
+                "kind": "family_instance",
+                "family_ref": "f/win",
+                "level": "Level 2",
+                "host_sync_key": "wall/W1",
+                "location": [2000.0, 0.0, 5900.0],
+                "sill_height": 900.0
+            },
+            {
+                "sync_key": "door/1",
+                "kind": "family_instance",
+                "family_ref": "f/door",
+                "level": "Level 2",
+                "host_sync_key": "wall/W1",
+                "location": [4500.0, 0.0, 5000.0],
+                "sill_height": 0.0
+            }
+        ]);
+
+        // Ground truth Revit geometry:
+        // Wall Z=[4900, 8000], gross vol = 6000*200*3100 = 3_720_000_000 mm^3
+        // Window opening [1400..2600] x [5900..7400] -> vol = 1200*200*1500 = 360_000_000 mm^3
+        // Door opening   [4050..4950] x [5000..7100] -> vol = 900*200*2100  = 378_000_000 mm^3
+        // Net wall vol = 2_982_000_000 mm^3
+        let wall_box = axis_box([0.0, -100.0, 4900.0], [6000.0, 100.0, 8000.0]);
+        let mut wall_snap = raw_mesh_to_revit_element("wall/W1", 20, "wall", &wall_box, [0.0; 3], &[]);
+        wall_snap.solid_volume_mm3 = Some(2_982_000_000.0);
+
+        let win_box = axis_box([1400.0, -100.0, 5900.0], [2600.0, 100.0, 7400.0]);
+        let win_snap = raw_mesh_to_revit_element("win/1", 21, "window", &win_box, [0.0; 3], &[]);
+
+        let door_box = axis_box([4050.0, -50.0, 5000.0], [4950.0, 50.0, 7100.0]);
+        let door_snap = raw_mesh_to_revit_element("door/1", 22, "door", &door_box, [0.0; 3], &[]);
+
+        for include_level in [true, false] {
+            let mut elements = Vec::new();
+            let mut snap_els = vec![wall_snap.clone(), win_snap.clone(), door_snap.clone()];
+            if include_level {
+                elements.push(json!({ "sync_key": "lvl/2", "kind": "level", "name": "Level 2", "elevation": 5000.0 }));
+                snap_els.push(RevitElementSnapshot {
+                    sync_key: "lvl/2".into(),
+                    element_id: 2,
+                    kind: "level".into(),
+                    ..Default::default()
+                });
+            }
+            elements.extend(core_elements.as_array().unwrap().iter().cloned());
+
+            let ir = json!({
+                "schema_version": "0.3",
+                "units": "mm",
+                "family_definitions": fdefs,
+                "elements": elements
+            });
+            let snap = RevitVerifySnapshot {
+                document: format!("HostedOffset_{include_level}"),
+                elements: snap_els,
+                ..Default::default()
+            };
+
+            let rep = verify_ir_against_revit(&ir, &snap, &VerifyOptions::default());
+            assert!(
+                rep.passed,
+                "hosted door/window in offset wall (include_level={include_level}) must pass: {:?}",
+                rep
+            );
+            assert_eq!(rep.summary.matched_ok, 3);
+        }
+    }
+
+    #[test]
+    fn arc224_railing_with_base_offset_does_not_double_add() {
+        let sys_types = json!([{
+            "kind": "railing",
+            "name": "Guard 1000",
+            "railing": {
+                "height_mm": 1000.0,
+                "rails": [{ "name": "Top Rail", "width_mm": 50.0, "depth_mm": 50.0, "height_mm": 1000.0 }],
+                "posts": [{ "name": "Post", "kind": "post", "width_mm": 50.0, "depth_mm": 50.0, "spacing_mm": 1000.0, "top_rail": "Top Rail" }]
+            }
+        }]);
+
+        // Test typed AND untyped railings across:
+        // (1) level present + path.z already includes base_offset (5450)
+        // (2) level present + path.z on level datum (5000, BIMCraft convention)
+        // (3) level present + path.z == 0 (hand-authored)
+        // (4) level absent  + path.z already includes base_offset (5450)
+        let cases: &[(&str, bool, f64, f64, f64, f64)] = &[
+            ("with_lvl_abs_z", true, 5000.0, 450.0, 5450.0, 5450.0),
+            ("with_lvl_datum_z", true, 5000.0, 450.0, 5000.0, 5450.0),
+            ("with_lvl_zero_z", true, 5000.0, 450.0, 0.0, 5450.0),
+            ("with_lvl_neg_to_zero", true, 450.0, -450.0, 0.0, 0.0),
+            ("no_lvl_abs_z", false, 5000.0, 450.0, 5450.0, 5450.0),
+            ("no_lvl_zero_z", false, 0.0, 450.0, 0.0, 450.0),
+        ];
+
+        for &(label, has_lvl, lvl_elev, base_off, path_z, expected_min_z) in cases {
+            for is_typed in [true, false] {
+                let mut elements = Vec::new();
+                if has_lvl {
+                    elements.push(json!({ "sync_key": "lvl/2", "kind": "level", "name": "Level 2", "elevation": lvl_elev }));
+                }
+                let mut rail = json!({
+                    "sync_key": "rail/1",
+                    "kind": "railing",
+                    "level": "Level 2",
+                    "base_offset": base_off,
+                    "height": 1000.0,
+                    "path": [{ "type": "line", "start": [0.0, 0.0, path_z], "end": [3000.0, 0.0, path_z] }]
+                });
+                if is_typed {
+                    rail["type_name"] = json!("Guard 1000");
+                }
+                elements.push(rail);
+
+                let ir = json!({
+                    "schema_version": "0.3",
+                    "units": "mm",
+                    "system_types": if is_typed { sys_types.clone() } else { json!([]) },
+                    "elements": elements
+                });
+
+                let mut level_z = HashMap::new();
+                if has_lvl {
+                    level_z.insert("level 2".to_string(), lvl_elev);
+                }
+                let norm_ir = normalize_ir_for_geom(&ir, 1.0, &level_z);
+                let ctx = IrV03Context::from_doc(&norm_ir, 1.0, &level_z);
+                let rail_el = ir["elements"].as_array().unwrap().last().unwrap();
+                let ExpectedGeom::Comparable { parts, .. } = build_expected_element(
+                    rail_el,
+                    "rail/1",
+                    "railing",
+                    1.0,
+                    &level_z,
+                    &ctx,
+                    &HashMap::new(),
+                    &HashMap::new(),
+                ) else {
+                    panic!("{label} (typed={is_typed}) must produce comparable railing");
+                };
+                let bb = parts_bbox(&parts).expect("railing bbox");
+                assert!(
+                    (bb[2] - expected_min_z).abs() < 1e-2,
+                    "{label} (typed={is_typed}): min_z={} expected {}",
+                    bb[2],
+                    expected_min_z
+                );
+                assert!(
+                    (bb[5] - (expected_min_z + 1000.0)).abs() < 1e-2,
+                    "{label} (typed={is_typed}): max_z={} expected {}",
+                    bb[5],
+                    expected_min_z + 1000.0
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn arc224_floor_ceiling_roof_with_offset_do_not_double_add() {
+        let rect_loop = |z: f64| {
+            json!([
+                { "type": "line", "start": [0.0, 0.0, z], "end": [4000.0, 0.0, z] },
+                { "type": "line", "start": [4000.0, 0.0, z], "end": [4000.0, 3000.0, z] },
+                { "type": "line", "start": [4000.0, 3000.0, z], "end": [0.0, 3000.0, z] },
+                { "type": "line", "start": [0.0, 3000.0, z], "end": [0.0, 0.0, z] }
+            ])
+        };
+
+        // Case A: Level 2 (5000) IN IR; boundary.z ALREADY includes offset (+200 -> 5200)
+        let ir_with_lvl = json!({
+            "schema_version": "0.3",
+            "units": "mm",
+            "elements": [
+                { "sync_key": "lvl/2", "kind": "level", "name": "Level 2", "elevation": 5000.0 },
+                { "sync_key": "floor/1", "kind": "floor", "level": "Level 2", "offset": 200.0, "thickness_mm": 200.0, "boundary": rect_loop(5200.0) },
+                { "sync_key": "ceil/1", "kind": "ceiling", "level": "Level 2", "offset": 200.0, "thickness_mm": 50.0, "boundary": rect_loop(5200.0) },
+                { "sync_key": "roof/1", "kind": "roof", "level": "Level 2", "offset": 200.0, "thickness_mm": 300.0, "boundary": rect_loop(5200.0) }
+            ]
+        });
+        let snap_with_lvl = RevitVerifySnapshot {
+            document: "SlabsWithLevel".into(),
+            elements: vec![
+                RevitElementSnapshot { sync_key: "lvl/2".into(), element_id: 1, kind: "level".into(), ..Default::default() },
+                raw_mesh_to_revit_element("floor/1", 10, "floor", &axis_box([0.0, 0.0, 5000.0], [4000.0, 3000.0, 5200.0]), [0.0; 3], &[]),
+                raw_mesh_to_revit_element("ceil/1", 11, "ceiling", &axis_box([0.0, 0.0, 5200.0], [4000.0, 3000.0, 5250.0]), [0.0; 3], &[]),
+                raw_mesh_to_revit_element("roof/1", 12, "roof", &axis_box([0.0, 0.0, 5200.0], [4000.0, 3000.0, 5500.0]), [0.0; 3], &[]),
+            ],
+            ..Default::default()
+        };
+        let rep_a = verify_ir_against_revit(&ir_with_lvl, &snap_with_lvl, &VerifyOptions::default());
+        assert!(rep_a.passed, "slabs with level in IR must pass: {:?}", rep_a);
+        assert_eq!(rep_a.summary.matched_ok, 3);
+
+        // Case B: Level NOT in IR; boundary.z = 2900 already includes offset = 200 (must stay 2900, NOT 3100!)
+        let ir_no_lvl = json!({
+            "schema_version": "0.3",
+            "units": "mm",
+            "elements": [
+                { "sync_key": "floor/1", "kind": "floor", "level": "Level 2", "offset": 200.0, "thickness_mm": 200.0, "boundary": rect_loop(2900.0) },
+                { "sync_key": "ceil/1", "kind": "ceiling", "level": "Level 2", "offset": 200.0, "thickness_mm": 50.0, "boundary": rect_loop(2900.0) },
+                { "sync_key": "roof/1", "kind": "roof", "level": "Level 2", "offset": 200.0, "thickness_mm": 300.0, "boundary": rect_loop(2900.0) }
+            ]
+        });
+        let snap_no_lvl = RevitVerifySnapshot {
+            document: "SlabsNoLevel".into(),
+            elements: vec![
+                raw_mesh_to_revit_element("floor/1", 10, "floor", &axis_box([0.0, 0.0, 2700.0], [4000.0, 3000.0, 2900.0]), [0.0; 3], &[]),
+                raw_mesh_to_revit_element("ceil/1", 11, "ceiling", &axis_box([0.0, 0.0, 2900.0], [4000.0, 3000.0, 2950.0]), [0.0; 3], &[]),
+                raw_mesh_to_revit_element("roof/1", 12, "roof", &axis_box([0.0, 0.0, 2900.0], [4000.0, 3000.0, 3200.0]), [0.0; 3], &[]),
+            ],
+            ..Default::default()
+        };
+        let rep_b = verify_ir_against_revit(&ir_no_lvl, &snap_no_lvl, &VerifyOptions::default());
+        assert!(rep_b.passed, "slabs without level in IR must not double-add offset: {:?}", rep_b);
+        assert_eq!(rep_b.summary.matched_ok, 3);
+    }
+
+    #[test]
+    fn arc224_hand_authored_zero_z_ir_still_applies_level_plus_offset() {
+        let rect_zero = json!([
+            { "type": "line", "start": [0.0, 0.0, 0.0], "end": [4000.0, 0.0, 0.0] },
+            { "type": "line", "start": [4000.0, 0.0, 0.0], "end": [4000.0, 3000.0, 0.0] },
+            { "type": "line", "start": [4000.0, 3000.0, 0.0], "end": [0.0, 3000.0, 0.0] },
+            { "type": "line", "start": [0.0, 3000.0, 0.0], "end": [0.0, 0.0, 0.0] }
+        ]);
+        let ir = json!({
+            "schema_version": "0.3",
+            "units": "mm",
+            "elements": [
+                { "sync_key": "lvl/1", "kind": "level", "name": "Level 1", "elevation": 3000.0 },
+                {
+                    "sync_key": "wall/hand",
+                    "kind": "wall",
+                    "level": "Level 1",
+                    "base_offset": 100.0,
+                    "thickness_mm": 200.0,
+                    "height": 3000.0,
+                    "curve": { "type": "line", "start": [0.0, 0.0, 0.0], "end": [4000.0, 0.0, 0.0] }
+                },
+                {
+                    "sync_key": "floor/hand",
+                    "kind": "floor",
+                    "level": "Level 1",
+                    "offset": 100.0,
+                    "thickness_mm": 200.0,
+                    "boundary": rect_zero
+                },
+                {
+                    "sync_key": "col/hand_zero",
+                    "kind": "column",
+                    "level": "Level 1",
+                    "base_offset": 100.0,
+                    "width_mm": 400.0,
+                    "depth_mm": 400.0,
+                    "height": 3000.0,
+                    "base_point": [1000.0, 1000.0, 0.0]
+                },
+                {
+                    "sync_key": "col/hand_lvl",
+                    "kind": "column",
+                    "level": "Level 1",
+                    "base_offset": 100.0,
+                    "width_mm": 400.0,
+                    "depth_mm": 400.0,
+                    "height": 3000.0,
+                    "base_point": [2000.0, 1000.0, 3000.0]
+                },
+                {
+                    "sync_key": "col/abs",
+                    "kind": "column",
+                    "level": "Level 1",
+                    "base_offset": 100.0,
+                    "width_mm": 400.0,
+                    "depth_mm": 400.0,
+                    "height": 3000.0,
+                    "base_point": [3000.0, 1000.0, 3100.0]
+                }
+            ]
+        });
+
+        let snap = RevitVerifySnapshot {
+            document: "HandAuthoredZeroZ".into(),
+            elements: vec![
+                RevitElementSnapshot { sync_key: "lvl/1".into(), element_id: 1, kind: "level".into(), ..Default::default() },
+                raw_mesh_to_revit_element("wall/hand", 10, "wall", &axis_box([0.0, -100.0, 3100.0], [4000.0, 100.0, 6100.0]), [0.0; 3], &[]),
+                raw_mesh_to_revit_element("floor/hand", 11, "floor", &axis_box([0.0, 0.0, 2900.0], [4000.0, 3000.0, 3100.0]), [0.0; 3], &[]),
+                raw_mesh_to_revit_element("col/hand_zero", 12, "column", &axis_box([800.0, 800.0, 3100.0], [1200.0, 1200.0, 6100.0]), [0.0; 3], &[]),
+                raw_mesh_to_revit_element("col/hand_lvl", 13, "column", &axis_box([1800.0, 800.0, 3100.0], [2200.0, 1200.0, 6100.0]), [0.0; 3], &[]),
+                raw_mesh_to_revit_element("col/abs", 14, "column", &axis_box([2800.0, 800.0, 3100.0], [3200.0, 1200.0, 6100.0]), [0.0; 3], &[]),
+            ],
+            ..Default::default()
+        };
+
+        let rep = verify_ir_against_revit(&ir, &snap, &VerifyOptions::default());
+        assert!(rep.passed, "hand-authored Z=0 IR with level+offset must still pass: {:?}", rep);
+        assert_eq!(rep.summary.matched_ok, 5);
+    }
+
+    #[test]
+    fn arc224_stair_and_ramp_without_level_do_not_double_add_base_offset() {
+        let ir = json!({
+            "schema_version": "0.3",
+            "units": "mm",
+            "elements": [
+                {
+                    "sync_key": "stair/1",
+                    "kind": "stair",
+                    "level": "Level 2",
+                    "base_offset": 200.0,
+                    "height": 1500.0,
+                    "width": 1200.0,
+                    "riser_count": 10,
+                    "start": [0.0, 0.0, 5200.0],
+                    "end": [2700.0, 0.0, 5200.0]
+                },
+                {
+                    "sync_key": "ramp/1",
+                    "kind": "ramp",
+                    "level": "Level 2",
+                    "base_offset": 200.0,
+                    "width": 1500.0,
+                    "thickness": 200.0,
+                    "height": 500.0,
+                    "curve": { "type": "line", "start": [0.0, 4000.0, 5200.0], "end": [6000.0, 4000.0, 5700.0] }
+                }
+            ]
+        });
+
+        let empty_lvls = HashMap::new();
+        let norm_ir = normalize_ir_for_geom(&ir, 1.0, &empty_lvls);
+        let ctx = IrV03Context::from_doc(&norm_ir, 1.0, &empty_lvls);
+
+        let ExpectedGeom::Comparable { parts: stair_parts, .. } = build_expected_element(
+            &ir["elements"][0],
+            "stair/1",
+            "stair",
+            1.0,
+            &empty_lvls,
+            &ctx,
+            &HashMap::new(),
+            &HashMap::new(),
+        ) else {
+            panic!("expected stair");
+        };
+        let sbb = parts_bbox(&stair_parts).unwrap();
+        assert!((sbb[2] - 5200.0).abs() < 1.0, "stair min_z={} expected 5200", sbb[2]);
+
+        let ExpectedGeom::Comparable { parts: ramp_parts, .. } = build_expected_element(
+            &ir["elements"][1],
+            "ramp/1",
+            "ramp",
+            1.0,
+            &empty_lvls,
+            &ctx,
+            &HashMap::new(),
+            &HashMap::new(),
+        ) else {
+            panic!("expected ramp");
+        };
+        let rbb = parts_bbox(&ramp_parts).unwrap();
+        assert!((rbb[5] - 5700.0).abs() < 1.0, "ramp max_z={} expected 5700", rbb[5]);
     }
 }
