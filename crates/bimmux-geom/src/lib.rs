@@ -60,7 +60,7 @@ pub use property_line::{
 };
 pub use roof::{
     build_pitched_roof_mesh, build_roof_mesh_from_ir, extract_roof_boundary_and_slopes,
-    summarize_roof_geom, RoofEdgeSlope, RoofGeomSummary,
+    roof_has_positive_slope, summarize_roof_geom, RoofEdgeSlope, RoofGeomSummary,
 };
 pub use room_separator::{
     build_room_separator_mesh, room_separator_centerline_segments_mm, room_separator_height_mm,

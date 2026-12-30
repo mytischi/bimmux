@@ -1528,12 +1528,7 @@ fn collect_slab_top_z_by_key(
         if kind != "floor" && kind != "roof" {
             continue;
         }
-        if kind == "roof"
-            && el
-                .get("slope_deg")
-                .and_then(Value::as_f64)
-                .is_some_and(|s| s > 1e-3)
-        {
+        if kind == "roof" && bimmux_geom::roof_has_positive_slope(el) {
             continue;
         }
         let Some(sk) = el
@@ -1823,8 +1818,10 @@ fn build_all_ir_element_geoms(ir: &Value) -> Vec<IrElementGeom> {
                     .mm;
                     let mesh_opt = if kind == "toposolid" {
                         bimmux_geom::build_toposolid_mesh(&pts_xy, &holes_xy, el, scale, z_top, thick)
+                    } else if kind == "roof" {
+                        bimmux_geom::build_roof_mesh_from_ir(el, &holes_xy, scale, z_top, thick)
                     } else {
-                        let (z0, z1) = if kind == "roof" || kind == "ceiling" {
+                        let (z0, z1) = if kind == "ceiling" {
                             (z_top, z_top + thick)
                         } else {
                             (z_top - thick, z_top)

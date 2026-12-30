@@ -2238,11 +2238,77 @@ fn compute_bimc_roof_slopes_for_read(
     }
 }
 
+fn remap_ir_edge_slopes_to_target_boundary(
+    ir_pts: &[[f64; 2]],
+    ir_slopes: &[(bool, f64)],
+    target_pts: &[[f64; 2]],
+    fallback: (bool, f64),
+) -> Vec<(bool, f64)> {
+    let clean_ir = clean_polygon_ring_2d(ir_pts);
+    let clean_target = clean_polygon_ring_2d(target_pts);
+    let m = clean_ir.len().min(ir_slopes.len());
+    let k = clean_target.len();
+    if k == 0 {
+        return Vec::new();
+    }
+    if m < 3 {
+        return vec![fallback; k];
+    }
+    let mut out = Vec::with_capacity(k);
+    for j in 0..k {
+        let ba = clean_target[j];
+        let bb = clean_target[(j + 1) % k];
+        let dx = bb[0] - ba[0];
+        let dy = bb[1] - ba[1];
+        let len = dx.hypot(dy);
+        if len < 1e-3 {
+            out.push(fallback);
+            continue;
+        }
+        let ux = dx / len;
+        let uy = dy / len;
+        let nx = -uy;
+        let ny = ux;
+
+        let mut best: Option<(f64, (bool, f64))> = None;
+        for i in 0..m {
+            let ia = clean_ir[i];
+            let ib = clean_ir[(i + 1) % clean_ir.len()];
+            let da = ((ia[0] - ba[0]) * nx + (ia[1] - ba[1]) * ny).abs();
+            let db = ((ib[0] - ba[0]) * nx + (ib[1] - ba[1]) * ny).abs();
+            if da > 1.0 || db > 1.0 {
+                continue;
+            }
+            let ta = (ia[0] - ba[0]) * ux + (ia[1] - ba[1]) * uy;
+            let tb = (ib[0] - ba[0]) * ux + (ib[1] - ba[1]) * uy;
+            let overlap = (ta.max(tb).min(len) - ta.min(tb).max(0.0)).max(0.0);
+            if overlap <= 1.0 {
+                continue;
+            }
+            let cand = ir_slopes[i];
+            let replace = match best {
+                None => true,
+                Some((best_ov, best_val)) => {
+                    overlap > best_ov + 1.0
+                        || ((overlap - best_ov).abs() <= 1.0 && cand.0 && !best_val.0)
+                }
+            };
+            if replace {
+                best = Some((overlap, cand));
+            }
+        }
+        out.push(best.map_or(fallback, |(_, v)| v));
+    }
+    out
+}
+
 fn apply_ir_roof_slopes_to_bimc_rec(
     rec: &mut Map<String, Value>,
     el: &Value,
+    ir_bnd_pts: &[[f64; 2]],
     bnd_ccw: &[[f64; 2]],
     boundary_reversed: bool,
+    preserve_base_geometry: bool,
 ) {
     let scalar_slope = el
         .get("slope_deg")
@@ -2254,12 +2320,11 @@ fn apply_ir_roof_slopes_to_bimc_rec(
         .filter(|a| !a.is_empty());
     let ext = el.get("extensions").and_then(Value::as_object);
 
-    if raw_edge_slopes.is_some() || scalar_slope.is_some() {
-        // Clear any stale --base roof pitch/gable fields before applying IR semantics.
-        rec.remove("gable");
-        rec.remove("gables");
-        rec.remove("slopes");
-    }
+    // Always clear any stale --base roof pitch/gable fields so flattening or slope edits
+    // round-trip cleanly without leaking old --base state.
+    rec.remove("gable");
+    rec.remove("gables");
+    rec.remove("slopes");
 
     if let Some(es_arr) = raw_edge_slopes {
         let mut resolved: Vec<(bool, f64)> = es_arr
@@ -2284,12 +2349,26 @@ fn apply_ir_roof_slopes_to_bimc_rec(
             })
             .collect();
 
-        let n = resolved.len();
-        if boundary_reversed && n >= 3 {
-            let orig = resolved.clone();
-            for (k, slot) in resolved.iter_mut().enumerate() {
-                let orig_idx = if k + 1 == n { n - 1 } else { n - 2 - k };
-                *slot = orig[orig_idx];
+        let target_clean = clean_polygon_ring_2d(bnd_ccw);
+        if preserve_base_geometry || (!target_clean.is_empty() && resolved.len() != target_clean.len()) {
+            let fallback = match scalar_slope.filter(|s| *s > 1e-6) {
+                Some(s) => (true, s),
+                None => (false, 0.0),
+            };
+            resolved = remap_ir_edge_slopes_to_target_boundary(
+                ir_bnd_pts,
+                &resolved,
+                &target_clean,
+                fallback,
+            );
+        } else {
+            let n = resolved.len();
+            if boundary_reversed && n >= 3 {
+                let orig = resolved.clone();
+                for (k, slot) in resolved.iter_mut().enumerate() {
+                    let orig_idx = if k + 1 == n { n - 1 } else { n - 2 - k };
+                    *slot = orig[orig_idx];
+                }
             }
         }
 
@@ -2377,6 +2456,9 @@ fn apply_ir_roof_slopes_to_bimc_rec(
                 rec.insert("slopes".to_string(), Value::Array(sls.clone()));
             }
         }
+    } else {
+        // Neither `edge_slopes` nor `slope_deg` present -> flat roof (clear stale --base slope).
+        rec.remove("slope");
     }
 
     if let Some(ext_obj) = ext {
@@ -13238,6 +13320,11 @@ pub fn convert_ir_to_bimc_project_with_options(
                         .and_then(|m| m.get(&r.id))
                         .and_then(Value::as_object)
                 });
+                let ir_roof_pts = if kind == "roof" {
+                    pts.clone()
+                } else {
+                    Vec::new()
+                };
                 let write_action = write_shaft_ctx.resolve_slab_write(
                     kind,
                     el,
@@ -13298,6 +13385,7 @@ pub fn convert_ir_to_bimc_project_with_options(
                 rec.insert("type".to_string(), json!(type_guid));
                 rec.insert("level".to_string(), json!(lvl_guid));
                 let mut boundary_reversed = false;
+                let mut preserve_base_geom = false;
                 let mut bnd_for_roof: Vec<[f64; 2]> = Vec::new();
                 if let crate::shafts::SlabWriteAction::WriteGeometry { boundary, openings } =
                     write_action
@@ -13317,8 +13405,11 @@ pub fn convert_ir_to_bimc_project_with_options(
                     } else {
                         rec.insert("openings".to_string(), json!(openings));
                     }
-                } else if kind == "roof" {
-                    bnd_for_roof = extract_points2_mm(rec.get("boundary"));
+                } else {
+                    preserve_base_geom = true;
+                    if kind == "roof" {
+                        bnd_for_roof = extract_points2_mm(rec.get("boundary"));
+                    }
                 }
                 if kind == "ceiling" {
                     // Ceiling.offset is a required field in BIMCraft.
@@ -13334,7 +13425,14 @@ pub fn convert_ir_to_bimc_project_with_options(
                     }
                 }
                 if kind == "roof" {
-                    apply_ir_roof_slopes_to_bimc_rec(&mut rec, el, &bnd_for_roof, boundary_reversed);
+                    apply_ir_roof_slopes_to_bimc_rec(
+                        &mut rec,
+                        el,
+                        &ir_roof_pts,
+                        &bnd_for_roof,
+                        boundary_reversed,
+                        preserve_base_geom,
+                    );
                 }
                 stamp_bimc_roundtrip_params(&mut rec, sk, revit_uid, el.get("parameters"));
                 host_guid_by_sync_key.insert(sk.to_string(), guid);
