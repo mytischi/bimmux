@@ -1094,6 +1094,10 @@ pub struct AuditArgs {
     /// Exit code 2 if threshold reached ('none', 'fail', or 'warn')
     #[arg(long, default_value = "none")]
     pub fail_on: String,
+
+    /// Vertical tolerance in mm around each level band and building top before flagging elevation anomalies (default: 1000.0)
+    #[arg(long, default_value_t = bimmux_audit::DEFAULT_LEVEL_TOLERANCE_MM)]
+    pub level_tolerance_mm: f64,
 }
 
 #[derive(Args)]

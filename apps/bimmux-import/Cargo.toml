@@ -10,6 +10,7 @@ name = "bimmux-import"
 path = "src/main.rs"
 
 [dependencies]
+bimmux-audit = { workspace = true }
 bimmux-import = { workspace = true }
 bimmux-ir = { workspace = true }
 clap = { workspace = true }
