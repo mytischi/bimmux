@@ -7613,3 +7613,144 @@ fn arc227_write_base_flattens_roof_and_remaps_shaft_notched_edge_slopes() {
     assert_eq!(wb_roof["gables"], json!([1, 3]));
     assert_eq!(wb_roof["slopes"], json!([0.0, 0.0, 40.0, 0.0]));
 }
+
+#[test]
+fn arc234_room_bounding_roundtrip_across_walls_slabs_columns_and_base_clear() {
+    let base_project = json!({
+        "format": 22,
+        "name": "Room Bounding Synthetic",
+        "uid": 23401,
+        "next_id": 100020,
+        "units": "mm",
+        "materials": {},
+        "families": {},
+        "types": {
+            "wall": { "Generic 200": { "thickness": 200.0 } },
+            "floor": { "Slab 200": { "thickness": 200.0 } },
+            "ceiling": { "Ceil 20": { "thickness": 20.0 } },
+            "roof": { "Roof 250": { "thickness": 250.0 } },
+            "column": { "Col 400": { "width": 400.0, "depth": 400.0, "round": false } }
+        },
+        "library": {
+            "1": { "kind": "type:wall", "name": "Generic 200", "guid": "wt-200" },
+            "2": { "kind": "type:floor", "name": "Slab 200", "guid": "ft-200" },
+            "3": { "kind": "type:ceiling", "name": "Ceil 20", "guid": "ct-20" },
+            "4": { "kind": "type:roof", "name": "Roof 250", "guid": "rt-250" },
+            "5": { "kind": "type:column", "name": "Col 400", "guid": "colt-400" }
+        },
+        "elements": {
+            "100001": { "guid": "lvl-1", "category": "level", "name": "Level 1", "elevation": 0.0 },
+            "100002": {
+                "guid": "w-rb-false",
+                "category": "wall",
+                "type": "wt-200",
+                "level": "lvl-1",
+                "start": [0.0, 0.0],
+                "end": [5000.0, 0.0],
+                "height": 3000.0,
+                "room_bounding": false
+            },
+            "100003": {
+                "guid": "w-rb-default",
+                "category": "wall",
+                "type": "wt-200",
+                "level": "lvl-1",
+                "start": [0.0, 3000.0],
+                "end": [5000.0, 3000.0],
+                "height": 3000.0
+            },
+            "100004": {
+                "guid": "fl-rb-false",
+                "category": "floor",
+                "type": "ft-200",
+                "level": "lvl-1",
+                "boundary": [[0.0, 0.0], [5000.0, 0.0], [5000.0, 3000.0], [0.0, 3000.0]],
+                "room_bounding": false
+            },
+            "100005": {
+                "guid": "cl-rb-false",
+                "category": "ceiling",
+                "type": "ct-20",
+                "level": "lvl-1",
+                "offset": 2700.0,
+                "boundary": [[0.0, 0.0], [5000.0, 0.0], [5000.0, 3000.0], [0.0, 3000.0]],
+                "room_bounding": false
+            },
+            "100006": {
+                "guid": "rf-rb-false",
+                "category": "roof",
+                "type": "rt-250",
+                "level": "lvl-1",
+                "offset": 3000.0,
+                "boundary": [[0.0, 0.0], [5000.0, 0.0], [5000.0, 3000.0], [0.0, 3000.0]],
+                "room_bounding": false
+            },
+            "100007": {
+                "guid": "col-rb-false",
+                "category": "column",
+                "type": "colt-400",
+                "level": "lvl-1",
+                "at": [2500.0, 1500.0],
+                "height": 3000.0,
+                "room_bounding": false
+            }
+        }
+    });
+
+    // 1. Read: BIMCraft room_bounding: false -> IR room_bounding: false; default omitted
+    let ir = convert_bimc_project(&base_project, None, None, "internal", None, false).unwrap();
+    let els = ir["elements"].as_array().unwrap();
+    let find_ir = |guid: &str| {
+        els.iter()
+            .find(|e| e["extensions"]["bimcraft_guid"].as_str() == Some(guid))
+            .unwrap_or_else(|| panic!("missing IR element for guid {guid}"))
+    };
+    assert_eq!(find_ir("w-rb-false").get("room_bounding"), Some(&json!(false)));
+    assert_eq!(find_ir("w-rb-default").get("room_bounding"), None);
+    assert_eq!(find_ir("fl-rb-false").get("room_bounding"), Some(&json!(false)));
+    assert_eq!(find_ir("cl-rb-false").get("room_bounding"), Some(&json!(false)));
+    assert_eq!(find_ir("rf-rb-false").get("room_bounding"), Some(&json!(false)));
+    assert_eq!(find_ir("col-rb-false").get("room_bounding"), Some(&json!(false)));
+
+    // 2. Write back (fresh): preserves room_bounding: false, omits when default true
+    let fresh = convert_ir_to_bimc_project_with_diagnostics(&ir, None, None).unwrap();
+    fn find_bimc<'a>(proj: &'a Value, guid: &str) -> &'a Value {
+        proj["elements"]
+            .as_object()
+            .unwrap()
+            .values()
+            .find(|e| e["guid"].as_str() == Some(guid))
+            .unwrap_or_else(|| panic!("missing .bimc element for guid {guid}"))
+    }
+    assert_eq!(find_bimc(&fresh.project, "w-rb-false").get("room_bounding"), Some(&json!(false)));
+    assert_eq!(find_bimc(&fresh.project, "w-rb-default").get("room_bounding"), None);
+    assert_eq!(find_bimc(&fresh.project, "fl-rb-false").get("room_bounding"), Some(&json!(false)));
+    assert_eq!(find_bimc(&fresh.project, "cl-rb-false").get("room_bounding"), Some(&json!(false)));
+    assert_eq!(find_bimc(&fresh.project, "rf-rb-false").get("room_bounding"), Some(&json!(false)));
+    assert_eq!(find_bimc(&fresh.project, "col-rb-false").get("room_bounding"), Some(&json!(false)));
+
+    // 3. Flip room_bounding to true (explicit) on wall & omitted (default true) on floor/column with --base:
+    //    stale "room_bounding": false in base must be cleared!
+    let mut ir_flipped = ir.clone();
+    for el in ir_flipped["elements"].as_array_mut().unwrap() {
+        match el["extensions"]["bimcraft_guid"].as_str() {
+            Some("w-rb-false") => {
+                el.as_object_mut()
+                    .unwrap()
+                    .insert("room_bounding".to_string(), json!(true));
+            }
+            Some("fl-rb-false") | Some("col-rb-false") => {
+                el.as_object_mut().unwrap().remove("room_bounding");
+            }
+            _ => {}
+        }
+    }
+    let updated =
+        convert_ir_to_bimc_project_with_diagnostics(&ir_flipped, Some(base_project), None).unwrap();
+    assert_eq!(find_bimc(&updated.project, "w-rb-false").get("room_bounding"), None);
+    assert_eq!(find_bimc(&updated.project, "fl-rb-false").get("room_bounding"), None);
+    assert_eq!(find_bimc(&updated.project, "col-rb-false").get("room_bounding"), None);
+    // Unchanged elements stay room_bounding: false
+    assert_eq!(find_bimc(&updated.project, "cl-rb-false").get("room_bounding"), Some(&json!(false)));
+    assert_eq!(find_bimc(&updated.project, "rf-rb-false").get("room_bounding"), Some(&json!(false)));
+}

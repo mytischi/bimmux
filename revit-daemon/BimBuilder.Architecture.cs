@@ -784,6 +784,7 @@ namespace Bimmux.RevitDaemon
                                 }
                                 if (hasCurtainLines)
                                     SyncCurtainWall(b, updatedWall, el, syncKey);
+                                RoomBoundingHelper.TryApplyToElement(updatedWall, el);
                                 return new BimApplyItemResult { Element = updatedWall, Action = "updated_in_place" };
                             }
                         }
@@ -812,6 +813,8 @@ namespace Bimmux.RevitDaemon
 
                 if (hasCurtainLines)
                     SyncCurtainWall(b, profileWall, el, syncKey);
+
+                RoomBoundingHelper.TryApplyToElement(profileWall, el);
 
                 return new BimApplyItemResult { Element = profileWall, Action = recreated ? "recreated" : "created" };
             }
@@ -911,6 +914,8 @@ namespace Bimmux.RevitDaemon
 
             if (hasCurtainLines)
                 SyncCurtainWall(b, wall, el, syncKey);
+
+            RoomBoundingHelper.TryApplyToElement(wall, el);
 
             VerifyWallCurveAndWarn(b, wall, curve, syncKey);
 
@@ -1050,6 +1055,7 @@ namespace Bimmux.RevitDaemon
                                 lvlParam.Set(levelId);
                             updatedFloor.get_Parameter(BuiltInParameter.FLOOR_HEIGHTABOVELEVEL_PARAM)?.Set(offsetFt);
                             updatedFloor.get_Parameter(BuiltInParameter.FLOOR_PARAM_IS_STRUCTURAL)?.Set(structural ? 1 : 0);
+                            RoomBoundingHelper.TryApplyToElement(updatedFloor, el);
                             return new BimApplyItemResult { Element = updatedFloor, Action = "updated_in_place" };
                         }
                     }
@@ -1072,6 +1078,7 @@ namespace Bimmux.RevitDaemon
             var created = Floor.Create(b.Doc, loops, floorTypeId, levelId);
             created.get_Parameter(BuiltInParameter.FLOOR_HEIGHTABOVELEVEL_PARAM)?.Set(offsetFt);
             created.get_Parameter(BuiltInParameter.FLOOR_PARAM_IS_STRUCTURAL)?.Set(structural ? 1 : 0);
+            RoomBoundingHelper.TryApplyToElement(created, el);
 
             return new BimApplyItemResult { Element = created, Action = recreated ? "recreated" : "created" };
         }
@@ -1110,6 +1117,7 @@ namespace Bimmux.RevitDaemon
                             if (lvlParam != null && !lvlParam.IsReadOnly && updatedCeiling.LevelId != levelId)
                                 lvlParam.Set(levelId);
                             updatedCeiling.get_Parameter(BuiltInParameter.CEILING_HEIGHTABOVELEVEL_PARAM)?.Set(offsetFt);
+                            RoomBoundingHelper.TryApplyToElement(updatedCeiling, el);
                             return new BimApplyItemResult { Element = updatedCeiling, Action = "updated_in_place" };
                         }
                     }
@@ -1131,6 +1139,7 @@ namespace Bimmux.RevitDaemon
 
             var created = Ceiling.Create(b.Doc, loops, ceilingTypeId, levelId);
             created.get_Parameter(BuiltInParameter.CEILING_HEIGHTABOVELEVEL_PARAM)?.Set(offsetFt);
+            RoomBoundingHelper.TryApplyToElement(created, el);
 
             return new BimApplyItemResult { Element = created, Action = recreated ? "recreated" : "created" };
         }
@@ -1271,6 +1280,7 @@ namespace Bimmux.RevitDaemon
                             if (lvlParam != null && !lvlParam.IsReadOnly && updatedRoof.LevelId != levelId)
                                 lvlParam.Set(levelId);
                             updatedRoof.get_Parameter(BuiltInParameter.ROOF_LEVEL_OFFSET_PARAM)?.Set(offsetFt);
+                            RoomBoundingHelper.TryApplyToElement(updatedRoof, el);
 
                             CutRoofOpenings(b, updatedRoof, loops, syncKey);
                             return new BimApplyItemResult { Element = updatedRoof, Action = "updated_in_place" };
@@ -1301,6 +1311,7 @@ namespace Bimmux.RevitDaemon
             ModelCurveArray mapping = new ModelCurveArray();
             var created = b.Doc.Create.NewFootPrintRoof(curveArray, freshLevel, freshRoofType, out mapping);
             created.get_Parameter(BuiltInParameter.ROOF_LEVEL_OFFSET_PARAM)?.Set(offsetFt);
+            RoomBoundingHelper.TryApplyToElement(created, el);
 
             if (mapping != null)
             {

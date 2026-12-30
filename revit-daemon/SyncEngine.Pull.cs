@@ -414,6 +414,7 @@ namespace Bimmux.RevitDaemon
                     var curtain = BimBuilder.ReadCurtainForPull(w, ctx, extraParams, track?.SyncKey);
                     if (curtain != null)
                         fields["curtain"] = curtain;
+                    RoomBoundingHelper.ApplyPulledRoomBoundingField(fields, RoomBoundingHelper.TryReadFromElement(w));
 
                     if (includeInserts)
                     {
@@ -527,6 +528,7 @@ namespace Bimmux.RevitDaemon
                     }
                     if (openingLoops.Count > 0)
                         fields["openings"] = openingLoops;
+                    RoomBoundingHelper.ApplyPulledRoomBoundingField(fields, RoomBoundingHelper.TryReadFromElement(f));
                     outElements.Add(Wrap(f, "floor", track, fields));
                 }
             }
@@ -563,6 +565,7 @@ namespace Bimmux.RevitDaemon
                     }
                     if (openingLoops.Count > 0)
                         fields["openings"] = openingLoops;
+                    RoomBoundingHelper.ApplyPulledRoomBoundingField(fields, RoomBoundingHelper.TryReadFromElement(c));
                     outElements.Add(Wrap(c, "ceiling", track, fields));
                 }
             }
@@ -616,6 +619,7 @@ namespace Bimmux.RevitDaemon
                         TryRegisterPulledSystemType("roof", r.RoofType?.Name, roofThicknessMm, outSystemTypes, seenSystemTypeNames);
                     }
 
+                    RoomBoundingHelper.ApplyPulledRoomBoundingField(fields, RoomBoundingHelper.TryReadFromElement(r));
                     outElements.Add(Wrap(r, "roof", track, fields));
                 }
             }
@@ -766,6 +770,7 @@ namespace Bimmux.RevitDaemon
                                 RecordPullRotationWarning(outDiagnostics, fi, "column");
                             ApplyPulledColumnTopFields(fields, topLvl?.Name, topOffsetDoc);
                             BimBuilder.AddOwnColumnSection(fi.Symbol, fields);
+                            RoomBoundingHelper.ApplyPulledRoomBoundingField(fields, RoomBoundingHelper.TryReadFromElement(fi));
                             outElements.Add(Wrap(fi, "column", track, fields));
                         }
                         catch (Exception ex)
@@ -788,6 +793,7 @@ namespace Bimmux.RevitDaemon
                         };
                         ApplyPulledColumnTopFields(fields, topLvl?.Name, topOffsetDoc);
                         BimBuilder.AddOwnColumnSection(fi.Symbol, fields);
+                        RoomBoundingHelper.ApplyPulledRoomBoundingField(fields, RoomBoundingHelper.TryReadFromElement(fi));
                         outElements.Add(Wrap(fi, "column", track, fields));
                     }
                 }
