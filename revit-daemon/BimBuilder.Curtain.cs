@@ -355,159 +355,189 @@ namespace Bimmux.RevitDaemon
 
         private static MullionProfileSpec ExtractProfileFromRevitFamily(
             Document doc,
-            FamilySymbol profileSym,
-            Dictionary<long, MullionProfileSpec> cache)
+            ElementId profileSymId,
+            Dictionary<long, MullionProfileSpec> cache,
+            BatchTransactionContext txContext = null)
         {
-            if (doc == null || profileSym?.Family == null || !profileSym.IsValidObject)
+            if (doc == null || profileSymId == null || profileSymId == ElementId.InvalidElementId)
                 return null;
-            long symId = profileSym.Id.Value;
+            long symId = profileSymId.Value;
             if (cache != null && cache.TryGetValue(symId, out var cached))
                 return cached;
 
-            MullionProfileSpec result = null;
-            Document famDoc = null;
-            try
+            MullionProfileSpec ExtractCore()
             {
-                if (!profileSym.Family.IsEditable)
-                    return null;
-                famDoc = doc.EditFamily(profileSym.Family);
-                if (famDoc == null)
-                    return null;
-
-                List<MullionProfileCurve2d> CollectCurvesFromFamilyDoc(Document fd)
+                if (!(doc.GetElement(profileSymId) is FamilySymbol profileSym) ||
+                    profileSym.Family == null || !profileSym.IsValidObject)
                 {
-                    var collected = new List<MullionProfileCurve2d>();
-                    var curveElems = new FilteredElementCollector(fd)
-                        .OfClass(typeof(CurveElement))
-                        .Cast<CurveElement>()
-                        .ToList();
-
-                    foreach (var ce in curveElems)
-                    {
-                        if (!(ce is DetailCurve) && !(ce is ModelCurve))
-                            continue;
-                        var geom = ce.GeometryCurve;
-                        if (geom == null)
-                            continue;
-
-                        if (geom is Arc fullCircle && (!fullCircle.IsBound || (fullCircle.IsCyclic && Math.Abs(fullCircle.Length - 2.0 * Math.PI * fullCircle.Radius) < 1e-4)))
-                        {
-                            collected.AddRange(CurtainMullionProfileHelper.SplitFullCircleToTwoArcs(
-                                fullCircle.Center.X * 304.8,
-                                fullCircle.Center.Y * 304.8,
-                                fullCircle.Radius * 304.8));
-                            continue;
-                        }
-
-                        if (!geom.IsBound)
-                            continue;
-
-                        if (geom is Line line)
-                        {
-                            var p0 = line.GetEndPoint(0);
-                            var p1 = line.GetEndPoint(1);
-                            collected.Add(new MullionProfileCurve2d
-                            {
-                                Type = "line",
-                                Start = new[] { Math.Round(p0.X * 304.8, 3), Math.Round(p0.Y * 304.8, 3) },
-                                End = new[] { Math.Round(p1.X * 304.8, 3), Math.Round(p1.Y * 304.8, 3) }
-                            });
-                        }
-                        else if (geom is Arc arc)
-                        {
-                            var p0 = arc.GetEndPoint(0);
-                            var pm = arc.Evaluate(0.5, true);
-                            var p1 = arc.GetEndPoint(1);
-                            collected.Add(new MullionProfileCurve2d
-                            {
-                                Type = "arc",
-                                Start = new[] { Math.Round(p0.X * 304.8, 3), Math.Round(p0.Y * 304.8, 3) },
-                                Mid = new[] { Math.Round(pm.X * 304.8, 3), Math.Round(pm.Y * 304.8, 3) },
-                                End = new[] { Math.Round(p1.X * 304.8, 3), Math.Round(p1.Y * 304.8, 3) }
-                            });
-                        }
-                    }
-                    return collected;
+                    return null;
                 }
 
-                // Activate the exact FamilyType matching profileSym.Name for multi-type parametric profile families.
-                List<MullionProfileCurve2d> rawCurves = null;
-                var fm = famDoc.FamilyManager;
-                FamilyType matchingType = null;
-                if (fm != null && !string.IsNullOrWhiteSpace(profileSym.Name) &&
-                    !string.Equals(fm.CurrentType?.Name, profileSym.Name, StringComparison.OrdinalIgnoreCase))
+                MullionProfileSpec result = null;
+                Document famDoc = null;
+                try
                 {
-                    foreach (FamilyType ft in fm.Types)
+                    if (!profileSym.Family.IsEditable)
+                        return null;
+                    famDoc = doc.EditFamily(profileSym.Family);
+                    if (famDoc == null)
+                        return null;
+
+                    List<MullionProfileCurve2d> CollectCurvesFromFamilyDoc(Document fd)
                     {
-                        if (string.Equals(ft.Name, profileSym.Name, StringComparison.OrdinalIgnoreCase))
+                        var collected = new List<MullionProfileCurve2d>();
+                        var curveElems = new FilteredElementCollector(fd)
+                            .OfClass(typeof(CurveElement))
+                            .Cast<CurveElement>()
+                            .ToList();
+
+                        foreach (var ce in curveElems)
                         {
-                            matchingType = ft;
-                            break;
+                            if (!(ce is DetailCurve) && !(ce is ModelCurve))
+                                continue;
+                            if (ce.CurveElementType == CurveElementType.ReferenceLine)
+                                continue;
+                            var geom = ce.GeometryCurve;
+                            if (geom == null)
+                                continue;
+
+                            if (geom is Arc fullCircle && (!fullCircle.IsBound || (fullCircle.IsCyclic && Math.Abs(fullCircle.Length - 2.0 * Math.PI * fullCircle.Radius) < 1e-4)))
+                            {
+                                collected.AddRange(CurtainMullionProfileHelper.SplitFullCircleToTwoArcs(
+                                    fullCircle.Center.X * 304.8,
+                                    fullCircle.Center.Y * 304.8,
+                                    fullCircle.Radius * 304.8));
+                                continue;
+                            }
+
+                            if (!geom.IsBound)
+                                continue;
+
+                            if (geom is Line line)
+                            {
+                                var p0 = line.GetEndPoint(0);
+                                var p1 = line.GetEndPoint(1);
+                                collected.Add(new MullionProfileCurve2d
+                                {
+                                    Type = "line",
+                                    Start = new[] { Math.Round(p0.X * 304.8, 3), Math.Round(p0.Y * 304.8, 3) },
+                                    End = new[] { Math.Round(p1.X * 304.8, 3), Math.Round(p1.Y * 304.8, 3) }
+                                });
+                            }
+                            else if (geom is Arc arc)
+                            {
+                                var p0 = arc.GetEndPoint(0);
+                                var pm = arc.Evaluate(0.5, true);
+                                var p1 = arc.GetEndPoint(1);
+                                collected.Add(new MullionProfileCurve2d
+                                {
+                                    Type = "arc",
+                                    Start = new[] { Math.Round(p0.X * 304.8, 3), Math.Round(p0.Y * 304.8, 3) },
+                                    Mid = new[] { Math.Round(pm.X * 304.8, 3), Math.Round(pm.Y * 304.8, 3) },
+                                    End = new[] { Math.Round(p1.X * 304.8, 3), Math.Round(p1.Y * 304.8, 3) }
+                                });
+                            }
+                        }
+                        return collected;
+                    }
+
+                    // Activate the exact FamilyType matching profileSym.Name for multi-type parametric profile families.
+                    List<MullionProfileCurve2d> rawCurves = null;
+                    var fm = famDoc.FamilyManager;
+                    FamilyType matchingType = null;
+                    if (fm != null && !string.IsNullOrWhiteSpace(profileSym.Name) &&
+                        !string.Equals(fm.CurrentType?.Name, profileSym.Name, StringComparison.OrdinalIgnoreCase))
+                    {
+                        foreach (FamilyType ft in fm.Types)
+                        {
+                            if (string.Equals(ft.Name, profileSym.Name, StringComparison.OrdinalIgnoreCase))
+                            {
+                                matchingType = ft;
+                                break;
+                            }
                         }
                     }
-                }
 
-                if (matchingType != null)
-                {
-                    using (var ftx = new Transaction(famDoc, "bimmux: evaluate profile type"))
+                    if (matchingType != null)
                     {
-                        ftx.Start();
-                        fm.CurrentType = matchingType;
-                        famDoc.Regenerate();
+                        using (var ftx = new Transaction(famDoc, "bimmux: evaluate profile type"))
+                        {
+                            ftx.Start();
+                            fm.CurrentType = matchingType;
+                            famDoc.Regenerate();
+                            rawCurves = CollectCurvesFromFamilyDoc(famDoc);
+                            ftx.RollBack();
+                        }
+                    }
+                    else
+                    {
                         rawCurves = CollectCurvesFromFamilyDoc(famDoc);
-                        ftx.RollBack();
                     }
-                }
-                else
-                {
-                    rawCurves = CollectCurvesFromFamilyDoc(famDoc);
-                }
 
-                var chained = CurtainMullionProfileHelper.ChainAndOrientCurveLoop(rawCurves);
-                if (chained != null && chained.Count >= 2)
-                {
-                    var poly = CurtainMullionProfileHelper.TessellateCurvesToPolygon(chained);
-                    if (poly.Count >= 3)
+                    var chained = CurtainMullionProfileHelper.ChainAndOrientCurveLoop(rawCurves);
+                    if (chained != null && chained.Count >= 2)
                     {
-                        double minU = poly.Min(p => p[0]);
-                        double maxU = poly.Max(p => p[0]);
-                        double minV = poly.Min(p => p[1]);
-                        double maxV = poly.Max(p => p[1]);
-                        result = new MullionProfileSpec
+                        var poly = CurtainMullionProfileHelper.TessellateCurvesToPolygon(chained);
+                        if (poly.Count >= 3)
                         {
-                            Curves = chained,
-                            Polygon = poly,
-                            MinU = minU,
-                            MaxU = maxU,
-                            MinV = minV,
-                            MaxV = maxV,
-                            IsValid = true
-                        };
+                            double minU = poly.Min(p => p[0]);
+                            double maxU = poly.Max(p => p[0]);
+                            double minV = poly.Min(p => p[1]);
+                            double maxV = poly.Max(p => p[1]);
+                            result = new MullionProfileSpec
+                            {
+                                Curves = chained,
+                                Polygon = poly,
+                                MinU = minU,
+                                MaxU = maxU,
+                                MinV = minV,
+                                MaxV = maxV,
+                                IsValid = true
+                            };
+                        }
                     }
                 }
-            }
-            catch
-            {
-                result = null;
-            }
-            finally
-            {
-                if (famDoc != null && famDoc.IsValidObject)
+                catch
                 {
-                    try { famDoc.Close(false); } catch { }
+                    result = null;
                 }
+                finally
+                {
+                    if (famDoc != null && famDoc.IsValidObject)
+                    {
+                        try { famDoc.Close(false); } catch { }
+                    }
+                }
+                return result;
+            }
+
+            MullionProfileSpec extracted = null;
+            // Document.EditFamily throws InvalidOperationException whenever doc.IsModifiable == true;
+            // pause the active host Apply transaction when running inside Apply, while Pull runs directly.
+            if (doc.IsModifiable && txContext != null)
+            {
+                txContext.RunOutsideTransaction(() =>
+                {
+                    extracted = ExtractCore();
+                    return true;
+                });
+            }
+            else
+            {
+                extracted = ExtractCore();
             }
 
             if (cache != null)
-                cache[symId] = result;
-            return result;
+                cache[symId] = extracted;
+            return extracted;
         }
 
         private static MullionTypeSnapshot ReadMullionTypeSnapshot(
             Document doc,
             MullionType type,
             bool includeProfileGeometry = false,
-            Dictionary<long, MullionProfileSpec> profileCache = null)
+            Dictionary<long, MullionProfileSpec> profileCache = null,
+            BatchTransactionContext txContext = null)
         {
             var snap = new MullionTypeSnapshot
             {
@@ -515,14 +545,14 @@ namespace Bimmux.RevitDaemon
                 MaterialName = ReadTypeMaterialName(doc, type)
             };
 
-            FamilySymbol customProfileSym = null;
+            ElementId customProfileId = null;
             try
             {
                 var profParam = type.get_Parameter(BuiltInParameter.MULLION_PROFILE);
                 var profId = profParam?.AsElementId();
                 if (profId != null && profId != ElementId.InvalidElementId && doc.GetElement(profId) is FamilySymbol profSym)
                 {
-                    customProfileSym = profSym;
+                    customProfileId = profSym.Id;
                     snap.ProfileFamilyName = string.IsNullOrWhiteSpace(profSym.FamilyName)
                         ? profSym.Name
                         : profSym.FamilyName + ": " + profSym.Name;
@@ -530,12 +560,27 @@ namespace Bimmux.RevitDaemon
             }
             catch { }
 
-            if (customProfileSym != null)
+            var offset = type.get_Parameter(BuiltInParameter.MULLION_OFFSET);
+            if (offset != null && offset.HasValue)
+            {
+                double offMm = offset.AsDouble() * 304.8;
+                snap.OffsetMm = offMm;
+                snap.OffsetYMm = offMm;
+            }
+            var angle = type.get_Parameter(BuiltInParameter.MULLION_ANGLE);
+            if (angle != null && angle.HasValue)
+            {
+                double angDeg = angle.AsDouble() * 180.0 / Math.PI;
+                if (Math.Abs(angDeg) > 0.05)
+                    snap.AngleDeg = angDeg;
+            }
+
+            if (customProfileId != null)
             {
                 // Custom-profile mullions ignore stale RECT_MULLION_* seed values; real extents come from profile geometry.
                 if (includeProfileGeometry)
                 {
-                    var extracted = ExtractProfileFromRevitFamily(doc, customProfileSym, profileCache);
+                    var extracted = ExtractProfileFromRevitFamily(doc, customProfileId, profileCache, txContext);
                     if (extracted != null && extracted.IsValid)
                     {
                         snap.ProfileCurves = extracted.Curves;
@@ -561,21 +606,6 @@ namespace Bimmux.RevitDaemon
                 var depth = type.get_Parameter(BuiltInParameter.RECT_MULLION_THICK);
                 if (depth != null && depth.HasValue)
                     snap.DepthMm = depth.AsDouble() * 304.8;
-            }
-
-            var offset = type.get_Parameter(BuiltInParameter.MULLION_OFFSET);
-            if (offset != null && offset.HasValue)
-            {
-                double offMm = offset.AsDouble() * 304.8;
-                snap.OffsetMm = offMm;
-                snap.OffsetYMm = offMm;
-            }
-            var angle = type.get_Parameter(BuiltInParameter.MULLION_ANGLE);
-            if (angle != null && angle.HasValue)
-            {
-                double angDeg = angle.AsDouble() * 180.0 / Math.PI;
-                if (Math.Abs(angDeg) > 0.05)
-                    snap.AngleDeg = angDeg;
             }
 
             return snap;
@@ -754,8 +784,12 @@ namespace Bimmux.RevitDaemon
                 {
                     fallbackProfileWidthMm = profileSpec.WidthMm;
                     fallbackProfileDepthMm = profileSpec.DepthMm;
-                    var profileSym = BuildAndLoadCustomMullionProfileSymbol(b, name, profileSpec, forceRebuild: !isNew, out string warnCode, out string warnMsg);
-                    if (profileSym != null)
+                    ElementId typeId = type.Id;
+                    // Always rebuild/overwrite so deleted-and-recreated mullion types never bind an orphaned stale profile family.
+                    var profileSym = BuildAndLoadCustomMullionProfileSymbol(b, name, profileSpec, forceRebuild: true, out string warnCode, out string warnMsg);
+                    if (!type.IsValidObject)
+                        type = b.Doc.GetElement(typeId) as MullionType ?? type;
+                    if (profileSym != null && type != null && type.IsValidObject)
                     {
                         var profParam = type.get_Parameter(BuiltInParameter.MULLION_PROFILE);
                         if (profParam != null && !profParam.IsReadOnly)
@@ -830,8 +864,9 @@ namespace Bimmux.RevitDaemon
             var existing = FindMullionType(b, name);
             if (existing != null)
             {
+                ElementId existingId = existing.Id;
                 bool isOwned = IsBimmuxOwnedElementType(existing);
-                var actual = ReadMullionTypeSnapshot(b.Doc, existing, includeProfileGeometry: true);
+                var actual = ReadMullionTypeSnapshot(b.Doc, existing, includeProfileGeometry: true, txContext: b.TxContext);
                 var eval = CurtainTypeDiffHelper.EvaluateMullionType(name, actual, def, isOwned);
                 if (eval.Action == ExistingTypeAction.WarnUnownedDiffers && eval.Warning != null)
                 {
@@ -840,9 +875,13 @@ namespace Bimmux.RevitDaemon
                 }
                 if (eval.Action == ExistingTypeAction.UpdateOwnedInPlace)
                 {
-                    ApplyMullionTypeSpec(b, existing, def, name, isNew: false);
-                    updatedChanges = eval.Differences;
-                    return SystemTypeEnsureOutcome.Updated;
+                    var target = existing.IsValidObject ? existing : b.Doc.GetElement(existingId) as MullionType;
+                    if (target != null && target.IsValidObject)
+                    {
+                        ApplyMullionTypeSpec(b, target, def, name, isNew: false);
+                        updatedChanges = eval.Differences;
+                        return SystemTypeEnsureOutcome.Updated;
+                    }
                 }
                 return SystemTypeEnsureOutcome.Unchanged;
             }
@@ -856,8 +895,10 @@ namespace Bimmux.RevitDaemon
             }
 
             var type = (MullionType)seed.Duplicate(name);
+            ElementId newTypeId = type.Id;
             ApplyMullionTypeSpec(b, type, def, name, isNew: true);
-            MarkBimmuxOwnedElementType(type);
+            var resolvedNew = type.IsValidObject ? type : b.Doc.GetElement(newTypeId) as MullionType;
+            MarkBimmuxOwnedElementType(resolvedNew);
             return SystemTypeEnsureOutcome.Created;
         }
 
