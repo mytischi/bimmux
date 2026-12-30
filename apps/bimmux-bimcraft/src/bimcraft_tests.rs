@@ -6607,3 +6607,488 @@ fn wall_and_floor_type_thickness_resolution_and_fallback_warning() {
             && (d["metrics"]["fallback_mm"].as_f64().unwrap() - 300.0).abs() < 1e-6
     }));
 }
+
+#[test]
+fn arc226_bimcraft_wall_profile_axis_aligned_gable_to_ir() {
+    let project = json!({
+        "uid": 22601,
+        "types": { "wall": { "W200": { "thickness": 200.0 } } },
+        "library": { "1": { "kind": "type:wall", "name": "W200", "guid": "wt-200" } },
+        "elements": {
+            "10": { "guid": "lvl-1", "category": "level", "name": "Level 1", "elevation": 0.0 },
+            "11": {
+                "guid": "wall-gable-pent",
+                "category": "wall",
+                "type": "wt-200",
+                "level": "lvl-1",
+                "start": [0.0, 0.0],
+                "end": [6000.0, 0.0],
+                "height": 3000.0,
+                "profile": [[[0.0, 0.0], [6000.0, 0.0], [6000.0, 3000.0], [3000.0, 5000.0], [0.0, 3000.0]]]
+            },
+            "12": {
+                "guid": "wall-gable-tri",
+                "category": "wall",
+                "type": "wt-200",
+                "level": "lvl-1",
+                "start": [0.0, 4000.0],
+                "end": [8400.0, 4000.0],
+                "height": 2941.0,
+                // Repeated closing vertex and duplicate consecutive vertex must be deduplicated cleanly
+                "profile": [[[0.0, 0.0], [0.0, 0.0], [8400.0, 0.0], [4200.0, 2941.0], [0.0, 0.0]]]
+            }
+        }
+    });
+
+    let mut ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+    validate_and_enrich_ir(&mut ir).unwrap();
+
+    let warns: Vec<&Value> = ir
+        .get("diagnostics")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter(|d| d["code"] == "BIMCRAFT_WALL_PROFILE_UNSUPPORTED")
+                .collect()
+        })
+        .unwrap_or_default();
+    assert!(warns.is_empty(), "unexpected profile warnings: {warns:#?}");
+
+    let els = ir["elements"].as_array().unwrap();
+    let pent = els
+        .iter()
+        .find(|e| e["extensions"]["bimcraft_guid"] == "wall-gable-pent")
+        .unwrap();
+    let pent_prof = pent["profile"].as_array().unwrap();
+    let expected_pent = [
+        [0.0, 0.0, 0.0],
+        [6000.0, 0.0, 0.0],
+        [6000.0, 0.0, 3000.0],
+        [3000.0, 0.0, 5000.0],
+        [0.0, 0.0, 3000.0],
+    ];
+    assert_eq!(pent_prof.len(), expected_pent.len());
+    for i in 0..expected_pent.len() {
+        let seg = &pent_prof[i];
+        assert_eq!(seg["type"], "line");
+        let a = expected_pent[i];
+        let b = expected_pent[(i + 1) % expected_pent.len()];
+        for k in 0..3 {
+            assert!((seg["start"][k].as_f64().unwrap() - a[k]).abs() < 1e-6);
+            assert!((seg["end"][k].as_f64().unwrap() - b[k]).abs() < 1e-6);
+        }
+    }
+    assert!(pent.get("curve").is_some());
+    assert_eq!(pent["height"], 3000.0);
+
+    let tri = els
+        .iter()
+        .find(|e| e["extensions"]["bimcraft_guid"] == "wall-gable-tri")
+        .unwrap();
+    let tri_prof = tri["profile"].as_array().unwrap();
+    assert_eq!(tri_prof.len(), 3);
+    assert_eq!(tri_prof[0]["start"], json!([0.0, 4000.0, 0.0]));
+    assert_eq!(tri_prof[0]["end"], json!([8400.0, 4000.0, 0.0]));
+    assert_eq!(tri_prof[1]["end"], json!([4200.0, 4000.0, 2941.0]));
+    assert_eq!(tri_prof[2]["end"], json!([0.0, 4000.0, 0.0]));
+}
+
+#[test]
+fn arc226_bimcraft_wall_profile_rotated_base_offset_and_origin_shift() {
+    let wall_len = 6000.0f64;
+    let angle = std::f64::consts::FRAC_PI_4; // 45 deg
+    let (sa, ca) = angle.sin_cos();
+    let raw_start = [1000.0, 2000.0];
+    let raw_end = [raw_start[0] + wall_len * ca, raw_start[1] + wall_len * sa];
+    let origin_base = [500.0, 1000.0, 100.0];
+    let level_elev = 3000.0;
+    let base_offset = 250.0;
+    // exterior-finish on 200mm wall shifts centerline 100mm to the right (-left = +[sa, -ca] * 100)
+    let shift = -100.0;
+    let left = [-sa, ca];
+    let cl_start = [raw_start[0] + left[0] * shift, raw_start[1] + left[1] * shift];
+
+    let project = json!({
+        "uid": 22602,
+        "coordinates": { "base": origin_base },
+        "types": { "wall": { "W200": { "thickness": 200.0 } } },
+        "library": { "1": { "kind": "type:wall", "name": "W200", "guid": "wt-200" } },
+        "elements": {
+            "10": { "guid": "lvl-2", "category": "level", "name": "Level 2", "elevation": level_elev },
+            "11": {
+                "guid": "wall-rot-45",
+                "category": "wall",
+                "type": "wt-200",
+                "level": "lvl-2",
+                "start": raw_start,
+                "end": raw_end,
+                "height": 3000.0,
+                "base_offset": base_offset,
+                "location": "exterior-finish",
+                "profile": [[[0.0, 0.0], [6000.0, 0.0], [6000.0, 2800.0], [3000.0, 4600.0], [0.0, 2800.0]]]
+            }
+        }
+    });
+
+    let mut ir = convert_bimc_project(&project, None, None, "project_base", None, false).unwrap();
+    validate_and_enrich_ir(&mut ir).unwrap();
+
+    let wall = ir["elements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["kind"] == "wall")
+        .unwrap();
+    let prof = wall["profile"].as_array().unwrap();
+    assert_eq!(prof.len(), 5);
+
+    let base_z = level_elev + base_offset;
+    let expected_2d = [
+        [0.0, 0.0],
+        [6000.0, 0.0],
+        [6000.0, 2800.0],
+        [3000.0, 4600.0],
+        [0.0, 2800.0],
+    ];
+    for (i, &[along, up]) in expected_2d.iter().enumerate() {
+        let exp = [
+            cl_start[0] + ca * along - origin_base[0],
+            cl_start[1] + sa * along - origin_base[1],
+            base_z + up - origin_base[2],
+        ];
+        let got = prof[i]["start"].as_array().unwrap();
+        for k in 0..3 {
+            assert!(
+                (got[k].as_f64().unwrap() - exp[k]).abs() < 1e-6,
+                "vertex {i} coord {k}: got {}, expected {}",
+                got[k],
+                exp[k]
+            );
+        }
+        // Check exact head-to-tail closure with previous segment end
+        let prev_end = prof[(i + 4) % 5]["end"].as_array().unwrap();
+        for k in 0..3 {
+            assert!((prev_end[k].as_f64().unwrap() - got[k].as_f64().unwrap()).abs() < 1e-9);
+        }
+    }
+    // First profile vertex (0, 0) must coincide with IR wall curve.start
+    for k in 0..3 {
+        let cs = wall["curve"]["start"][k].as_f64().unwrap();
+        let ps = prof[0]["start"][k].as_f64().unwrap();
+        assert!((cs - ps).abs() < 1e-6);
+    }
+}
+
+#[test]
+fn arc226_bimcraft_wall_profile_unsupported_emits_structured_warnings() {
+    let project = json!({
+        "uid": 22603,
+        "types": { "wall": { "W200": { "thickness": 200.0 } } },
+        "library": { "1": { "kind": "type:wall", "name": "W200", "guid": "wt-200" } },
+        "elements": {
+            "10": { "guid": "lvl-1", "category": "level", "name": "Level 1", "elevation": 0.0 },
+            "11": {
+                "guid": "wall-multi-loop",
+                "category": "wall",
+                "type": "wt-200",
+                "level": "lvl-1",
+                "start": [0.0, 0.0],
+                "end": [8000.0, 0.0],
+                "height": 4000.0,
+                "params": { "bimmux_sync_key": "wall/multi_loop_hole" },
+                "profile": [
+                    [[0.0, 0.0], [8000.0, 0.0], [8000.0, 4000.0], [0.0, 4000.0]],
+                    [[1000.0, 1000.0], [2000.0, 1000.0], [2000.0, 2000.0], [1000.0, 2000.0]]
+                ]
+            },
+            "12": {
+                "guid": "wall-curved-prof",
+                "category": "wall",
+                "type": "wt-200",
+                "level": "lvl-1",
+                "start": [0.0, 3000.0],
+                "end": [6000.0, 3000.0],
+                "arc": 90.0,
+                "height": 3000.0,
+                "params": { "bimmux_sync_key": "wall/curved_with_profile" },
+                "profile": [[[0.0, 0.0], [6000.0, 0.0], [3000.0, 4500.0]]]
+            },
+            "13": {
+                "guid": "wall-degen-prof",
+                "category": "wall",
+                "type": "wt-200",
+                "level": "lvl-1",
+                "start": [0.0, 6000.0],
+                "end": [6000.0, 6000.0],
+                "height": 3000.0,
+                "params": { "bimmux_sync_key": "wall/degenerate_two_pts" },
+                "profile": [[[0.0, 0.0], [6000.0, 0.0]]]
+            },
+            "14": {
+                "guid": "wall-bad-seg",
+                "category": "wall",
+                "type": "wt-200",
+                "level": "lvl-1",
+                "start": [0.0, 9000.0],
+                "end": [6000.0, 9000.0],
+                "height": 3000.0,
+                "params": { "bimmux_sync_key": "wall/unsupported_segment" },
+                "profile": [[{"type": "arc", "start": [0.0, 0.0], "end": [6000.0, 0.0]}]]
+            },
+            "15": {
+                "guid": "wall-bad-coord",
+                "category": "wall",
+                "type": "wt-200",
+                "level": "lvl-1",
+                "start": [0.0, 12000.0],
+                "end": [6000.0, 12000.0],
+                "height": 3000.0,
+                "params": { "bimmux_sync_key": "wall/non_finite_coord" },
+                "profile": [[[0.0, 0.0], [6000.0, null], [3000.0, 4000.0]]]
+            }
+        }
+    });
+
+    let mut ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+    validate_and_enrich_ir(&mut ir).unwrap();
+
+    // None of the unsupported walls should carry an invalid IR profile
+    for el in ir["elements"].as_array().unwrap() {
+        if el["kind"] == "wall" {
+            assert!(
+                el.get("profile").is_none(),
+                "unsupported wall {} should not emit profile",
+                el["sync_key"]
+            );
+        }
+    }
+
+    let warns: Vec<&Value> = ir["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["level"] == "warn" && d["code"] == "BIMCRAFT_WALL_PROFILE_UNSUPPORTED")
+        .collect();
+    assert_eq!(warns.len(), 5, "expected 5 profile warnings: {warns:#?}");
+
+    for expected_sk in [
+        "wall/multi_loop_hole",
+        "wall/curved_with_profile",
+        "wall/degenerate_two_pts",
+        "wall/unsupported_segment",
+        "wall/non_finite_coord",
+    ] {
+        let w = warns
+            .iter()
+            .find(|d| d["metrics"]["sync_key"] == expected_sk)
+            .unwrap_or_else(|| panic!("missing warning for {expected_sk}: {warns:#?}"));
+        let msg = w["message"].as_str().unwrap();
+        assert!(
+            msg.contains(expected_sk),
+            "warning message must include sync_key '{expected_sk}': {msg}"
+        );
+    }
+    let multi_warn = warns
+        .iter()
+        .find(|d| d["metrics"]["sync_key"] == "wall/multi_loop_hole")
+        .unwrap();
+    assert_eq!(multi_warn["metrics"]["loop_count"], 2);
+}
+
+#[test]
+fn arc226_bimcraft_wall_profile_roundtrip_writeback_and_base_preserve() {
+    let lvl_guid = "11111111-1111-4111-8111-111111111111";
+    let w1_guid = "22222221-1111-4222-8222-222222222221";
+    let w2_guid = "22222222-2222-4222-8222-222222222222";
+    let w3_guid = "22222223-3333-4222-8222-222222222223";
+    let wt_guid = "33333333-3333-4333-8333-333333333331";
+
+    let (sa, ca) = (std::f64::consts::FRAC_PI_4).sin_cos();
+    let rot_end = [1000.0 + 6000.0 * ca, 2000.0 + 6000.0 * sa];
+    let gable_pent = json!([[0.0, 0.0], [6000.0, 0.0], [6000.0, 3000.0], [3000.0, 5000.0], [0.0, 3000.0]]);
+    let hole_loops = json!([
+        [[0.0, 0.0], [8000.0, 0.0], [8000.0, 4000.0], [0.0, 4000.0]],
+        [[1500.0, 1000.0], [3000.0, 1000.0], [3000.0, 2500.0], [1500.0, 2500.0]]
+    ]);
+
+    let base_project = json!({
+        "format": 22,
+        "name": "Wall Profile Roundtrip",
+        "uid": 22604,
+        "next_id": 100100,
+        "units": "mm",
+        "coordinates": { "base": [500.0, 1000.0, 100.0] },
+        "materials": {},
+        "families": {},
+        "parameters": {},
+        "types": { "wall": { "W200": { "thickness": 200.0 } } },
+        "library": { "100000": { "kind": "type:wall", "name": "W200", "guid": wt_guid } },
+        "elements": {
+            "100001": { "guid": lvl_guid, "category": "level", "name": "Level 1", "elevation": 1000.0 },
+            "100002": {
+                "guid": w1_guid,
+                "category": "wall",
+                "type": wt_guid,
+                "level": lvl_guid,
+                "start": [0.0, 0.0],
+                "end": [6000.0, 0.0],
+                "height": 3000.0,
+                "profile": [gable_pent.clone()]
+            },
+            "100003": {
+                "guid": w2_guid,
+                "category": "wall",
+                "type": wt_guid,
+                "level": lvl_guid,
+                "start": [1000.0, 2000.0],
+                "end": rot_end,
+                "height": 3000.0,
+                "base_offset": 200.0,
+                "location": "exterior-finish",
+                "profile": [gable_pent.clone()]
+            },
+            "100004": {
+                "guid": w3_guid,
+                "category": "wall",
+                "type": wt_guid,
+                "level": lvl_guid,
+                "start": [0.0, 8000.0],
+                "end": [8000.0, 8000.0],
+                "height": 4000.0,
+                "profile": hole_loops.clone()
+            }
+        }
+    });
+
+    // 1. Read with --origin project_base
+    let mut ir = convert_bimc_project(&base_project, None, None, "project_base", None, false).unwrap();
+    validate_and_enrich_ir(&mut ir).unwrap();
+
+    // 2. Write back with --base (preserves multi-loop base profile on w3 and writes w1 & w2 profiles)
+    let res = convert_ir_to_bimc_project_with_diagnostics(&ir, Some(base_project.clone()), None).unwrap();
+    assert!(
+        !res.diagnostics
+            .iter()
+            .any(|d| d["code"] == "BIMCRAFT_WALL_PROFILE_UNSUPPORTED"),
+        "unexpected writeback profile warnings: {:#?}",
+        res.diagnostics
+    );
+
+    let elems = res.project["elements"].as_object().unwrap();
+    for guid in [w1_guid, w2_guid] {
+        let w = elems.values().find(|e| e["guid"] == guid).unwrap();
+        let loops = w["profile"].as_array().unwrap();
+        assert_eq!(loops.len(), 1);
+        let pts = loops[0].as_array().unwrap();
+        let exp = gable_pent.as_array().unwrap();
+        assert_eq!(pts.len(), exp.len());
+        for i in 0..exp.len() {
+            assert!((pts[i][0].as_f64().unwrap() - exp[i][0].as_f64().unwrap()).abs() < 1e-5);
+            assert!((pts[i][1].as_f64().unwrap() - exp[i][1].as_f64().unwrap()).abs() < 1e-5);
+        }
+    }
+    let w3 = elems.values().find(|e| e["guid"] == w3_guid).unwrap();
+    assert_eq!(w3["profile"], hole_loops, "multi-loop --base profile must be preserved");
+
+    // 3. Also test a profile-only IR wall (no curve) and verify with bimcraft-cli.exe info if installed
+    let mut ir_fresh = json!({
+        "schema_version": "0.4",
+        "units": "mm",
+        "source": { "id": "test:arc226-fresh" },
+        "elements": [
+            { "sync_key": "lvl/1", "kind": "level", "name": "Level 1", "elevation": 0.0 },
+            {
+                "sync_key": "wall/profile_only",
+                "kind": "wall",
+                "level": "Level 1",
+                "type_name": "W200",
+                "profile": [
+                    { "type": "line", "start": [0.0, 0.0, 0.0], "end": [6000.0, 0.0, 0.0] },
+                    { "type": "line", "start": [6000.0, 0.0, 0.0], "end": [3000.0, 0.0, 4200.0] },
+                    { "type": "line", "start": [3000.0, 0.0, 4200.0], "end": [0.0, 0.0, 0.0] }
+                ]
+            }
+        ]
+    });
+    validate_and_enrich_ir(&mut ir_fresh).unwrap();
+    let res_fresh = convert_ir_to_bimc_project_with_diagnostics(&ir_fresh, None, None).unwrap();
+    let w_only = res_fresh.project["elements"]
+        .as_object()
+        .unwrap()
+        .values()
+        .find(|e| e["category"] == "wall")
+        .unwrap();
+    assert_eq!(w_only["profile"].as_array().unwrap().len(), 1);
+    assert_eq!(w_only["profile"][0].as_array().unwrap().len(), 3);
+
+    // 4. Unsupported IR wall.profile (arc segment) emits warning on write and still yields valid .bimc
+    let ir_bad_prof = json!({
+        "schema_version": "0.4",
+        "units": "mm",
+        "source": { "id": "test:arc226-bad-write" },
+        "elements": [
+            { "sync_key": "lvl/1", "kind": "level", "name": "Level 1", "elevation": 0.0 },
+            {
+                "sync_key": "wall/arc_profile",
+                "kind": "wall",
+                "level": "Level 1",
+                "type_name": "W200",
+                "height": 3000.0,
+                "curve": { "type": "line", "start": [0.0, 0.0, 0.0], "end": [4000.0, 0.0, 0.0] },
+                "profile": [
+                    { "type": "line", "start": [0.0, 0.0, 0.0], "end": [4000.0, 0.0, 0.0] },
+                    { "type": "arc", "start": [4000.0, 0.0, 0.0], "mid": [2000.0, 0.0, 3000.0], "end": [0.0, 0.0, 0.0] }
+                ]
+            }
+        ]
+    });
+    let res_bad = convert_ir_to_bimc_project_with_diagnostics(&ir_bad_prof, None, None).unwrap();
+    let bad_warns: Vec<&Value> = res_bad
+        .diagnostics
+        .iter()
+        .filter(|d| d["level"] == "warn" && d["code"] == "BIMCRAFT_WALL_PROFILE_UNSUPPORTED")
+        .collect();
+    assert_eq!(bad_warns.len(), 1);
+    assert!(bad_warns[0]["message"].as_str().unwrap().contains("wall/arc_profile"));
+
+    // 5. Verify written .bimc files pass `bimcraft-cli info` (rc = 0) when BIMCRAFT_CLI or PATH provides it
+    let cli = std::env::var_os("BIMCRAFT_CLI")
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_file())
+        .or_else(|| {
+            std::env::var_os("PATH").and_then(|paths| {
+                let names: &[&str] = if cfg!(windows) {
+                    &["bimcraft-cli.exe", "bimcraft-cli"]
+                } else {
+                    &["bimcraft-cli"]
+                };
+                std::env::split_paths(&paths).find_map(|dir| {
+                    names.iter().map(|n| dir.join(n)).find(|cand| cand.is_file())
+                })
+            })
+        });
+    if let Some(cli_path) = cli {
+        let tmp_dir = std::env::temp_dir().join(format!("bimmux_arc226_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        for (fname, proj) in [
+            ("roundtrip.bimc", &res.project),
+            ("profile_only.bimc", &res_fresh.project),
+        ] {
+            let p = tmp_dir.join(fname);
+            std::fs::write(&p, serde_json::to_vec_pretty(proj).unwrap()).unwrap();
+            let out = std::process::Command::new(&cli_path)
+                .arg("info")
+                .arg(&p)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "bimcraft-cli info failed for {fname} (rc={:?}):\nstdout: {}\nstderr: {}",
+                out.status.code(),
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr),
+            );
+        }
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+}
