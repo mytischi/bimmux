@@ -912,10 +912,19 @@ fn base_terrains_by_guid(project: &Map<String, Value>) -> HashMap<&str, (&Map<St
 
 /// Properties that must agree in all parts before they can share one slab record.
 fn shared_slab_props(el: &Value) -> Vec<Value> {
-    ["type_name", "level", "offset", "structural", "slope_deg", "material", "parameters"]
-        .iter()
-        .map(|k| el.get(*k).cloned().unwrap_or(Value::Null))
-        .collect()
+    [
+        "type_name",
+        "level",
+        "offset",
+        "structural",
+        "slope_deg",
+        "edge_slopes",
+        "material",
+        "parameters",
+    ]
+    .iter()
+    .map(|k| el.get(*k).cloned().unwrap_or(Value::Null))
+    .collect()
 }
 
 /// Build `ShaftInfo` list from a `.bimc` project object (used in `bimcraft write --base`).

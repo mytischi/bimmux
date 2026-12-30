@@ -595,9 +595,11 @@ namespace Bimmux.RevitDaemon
                     if (openingLoops.Count > 0)
                         fields["openings"] = openingLoops;
 
-                    double? slopeDeg = TryExtractRoofSlopeDeg(targetDoc, r, sketchId);
+                    var (slopeDeg, edgeSlopes) = TryExtractRoofSlopes(targetDoc, r, sketchId);
                     if (slopeDeg.HasValue && slopeDeg.Value > 0.0)
                         fields["slope_deg"] = slopeDeg.Value;
+                    if (edgeSlopes != null && edgeSlopes.Count > 0)
+                        fields["edge_slopes"] = edgeSlopes;
 
                     double? roofThicknessMm = TryExtractHostThicknessMm(
                         r.RoofType,
@@ -2477,30 +2479,74 @@ namespace Bimmux.RevitDaemon
             return Math.Round(deg, 4);
         }
 
-        private static double? TryExtractRoofSlopeDeg(Document doc, FootPrintRoof roof, ElementId sketchId)
+        private static (double? ScalarSlopeDeg, List<Dictionary<string, object>> EdgeSlopesField) TryExtractRoofSlopes(
+            Document doc,
+            FootPrintRoof roof,
+            ElementId sketchId)
         {
             if (doc == null || roof == null || sketchId == null || sketchId == ElementId.InvalidElementId)
-                return null;
+                return (null, null);
             var sketch = doc.GetElement(sketchId) as Sketch;
-            if (sketch == null) return null;
+            if (sketch == null || sketch.Profile == null || sketch.Profile.Size == 0)
+                return (null, null);
 
+            var outerSegments = new List<RoofEdgeSegment2d>();
+            foreach (Curve c in sketch.Profile.get_Item(0))
+                outerSegments.Add(BimBuilder.ToRoofEdgeSegment2d(c));
+            if (outerSegments.Count == 0)
+                return (null, null);
+
+            var sketchCurves = new List<ModelCurve>();
+            var sketchSegments = new List<RoofEdgeSegment2d>();
             foreach (var eid in sketch.GetAllElements())
             {
-                if (doc.GetElement(eid) is ModelCurve mc)
+                if (doc.GetElement(eid) is ModelCurve mc && !mc.IsReferenceLine)
                 {
-                    try
-                    {
-                        if (roof.get_DefinesSlope(mc))
-                        {
-                            double tanSlope = roof.get_SlopeAngle(mc);
-                            if (tanSlope > 1e-6)
-                                return Math.Round(Math.Atan(tanSlope) * 180.0 / Math.PI, 3);
-                        }
-                    }
-                    catch { }
+                    sketchCurves.Add(mc);
+                    sketchSegments.Add(BimBuilder.ToRoofEdgeSegment2d(mc.GeometryCurve));
                 }
             }
-            return null;
+            if (sketchCurves.Count == 0)
+                return (null, null);
+
+            int[] matched = RoofSlopeHelper.MatchCurvesToBoundaryEdges(outerSegments, sketchSegments);
+            var orderedEdges = new List<RoofEdgeSlope>(outerSegments.Count);
+            for (int i = 0; i < outerSegments.Count; i++)
+            {
+                int mcIdx = matched[i];
+                if (mcIdx < 0 || mcIdx >= sketchCurves.Count)
+                {
+                    orderedEdges.Add(RoofEdgeSlope.Gable);
+                    continue;
+                }
+                var mc = sketchCurves[mcIdx];
+                try
+                {
+                    if (roof.get_DefinesSlope(mc))
+                    {
+                        double tanSlope = roof.get_SlopeAngle(mc);
+                        if (tanSlope > 1e-6)
+                        {
+                            double deg = Math.Round(Math.Atan(tanSlope) * 180.0 / Math.PI, 3);
+                            orderedEdges.Add(new RoofEdgeSlope(true, deg));
+                        }
+                        else
+                        {
+                            orderedEdges.Add(RoofEdgeSlope.Gable);
+                        }
+                    }
+                    else
+                    {
+                        orderedEdges.Add(RoofEdgeSlope.Gable);
+                    }
+                }
+                catch
+                {
+                    orderedEdges.Add(RoofEdgeSlope.Gable);
+                }
+            }
+
+            return RoofSlopeHelper.SummarizePulledEdgeSlopes(orderedEdges);
         }
 
         private static List<(double X, double Y)> ExtractSketchOuterBoundaryVerticesFt(Sketch sketch, out bool allEdgesStraight)

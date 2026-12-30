@@ -7237,3 +7237,379 @@ fn arc226_base_writeback_drops_stale_profile_on_resize_and_blocks_profile_on_inh
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }
+
+#[test]
+fn arc227_gable_roof_8000x6000_30deg_read_ir_and_geom_ridge_height() {
+    let project = json!({
+        "uid": 22701,
+        "types": {
+            "roof": { "Roof 250": { "thickness": 250.0 } }
+        },
+        "library": {
+            "1": { "kind": "type:roof", "name": "Roof 250", "guid": "rtype-250" }
+        },
+        "elements": {
+            "100001": { "guid": "lvl-1", "category": "level", "name": "Level 1", "elevation": 0.0 },
+            "100002": { "guid": "lvl-2", "category": "level", "name": "Level 2", "elevation": 3000.0 },
+            "100003": {
+                "guid": "roof-gable-1",
+                "category": "roof",
+                "type": "rtype-250",
+                "level": "lvl-2",
+                "boundary": [[0.0, 0.0], [8000.0, 0.0], [8000.0, 6000.0], [0.0, 6000.0]],
+                "slope": 30.0,
+                "gable": true,
+                "offset": 0.0
+            }
+        }
+    });
+
+    let mut ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+    validate_and_enrich_ir(&mut ir).unwrap();
+
+    let roof = ir["elements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["kind"] == "roof")
+        .expect("roof element");
+    assert_eq!(roof["slope_deg"].as_f64(), Some(30.0));
+
+    let edge_slopes = roof["edge_slopes"]
+        .as_array()
+        .expect("gable roof must emit edge_slopes");
+    assert_eq!(edge_slopes.len(), 4);
+    assert_eq!(edge_slopes[0]["defines_slope"], json!(true));
+    assert_eq!(edge_slopes[0]["slope_deg"].as_f64(), Some(30.0));
+    assert_eq!(edge_slopes[1]["defines_slope"], json!(false));
+    assert!(edge_slopes[1].get("slope_deg").is_none());
+    assert_eq!(edge_slopes[2]["defines_slope"], json!(true));
+    assert_eq!(edge_slopes[2]["slope_deg"].as_f64(), Some(30.0));
+    assert_eq!(edge_slopes[3]["defines_slope"], json!(false));
+    assert!(edge_slopes[3].get("slope_deg").is_none());
+
+    // Build 3D pitched roof mesh via bimmux-geom and verify ridge underside height matches BIMCraft.
+    let z_eave = 3000.0;
+    let thick = 250.0;
+    let mesh = bimmux_geom::build_roof_mesh_from_ir(roof, &[], 1.0, z_eave, thick)
+        .expect("pitched roof mesh");
+    assert!(bimmux_geom::mesh_is_closed(&mesh), "roof mesh must be closed");
+
+    let expected_ridge_under = z_eave + 3000.0 * 30.0_f64.to_radians().tan();
+    let expected_dz = thick / 30.0_f64.to_radians().cos();
+    let max_top = mesh.0.iter().map(|v| v[2]).fold(f64::NEG_INFINITY, f64::max);
+    let ridge_under = max_top - expected_dz;
+    assert!(
+        (ridge_under - expected_ridge_under).abs() < 0.1,
+        "ridge_under={ridge_under} expected={expected_ridge_under}"
+    );
+}
+
+#[test]
+fn arc227_per_edge_slopes_and_gables_write_without_extensions_and_base_overwrite() {
+    // 1. Hand-built IR with edge_slopes and NO extensions (mixed slopes + gables, CW boundary).
+    let ir_no_ext = json!({
+        "schema_version": "0.4",
+        "units": "mm",
+        "source": { "id": "test:roof-no-ext" },
+        "system_types": [
+            { "kind": "roof", "name": "Roof 250", "thickness_mm": 250.0 }
+        ],
+        "elements": [
+            { "sync_key": "lvl/L1", "kind": "level", "name": "Level 1", "elevation": 3000.0 },
+            {
+                "sync_key": "roof/mixed",
+                "kind": "roof",
+                "level": "Level 1",
+                "type_name": "Roof 250",
+                "offset": 0.0,
+                "boundary": [
+                    { "type": "line", "start": [0.0, 0.0, 3000.0], "end": [8000.0, 0.0, 3000.0] },
+                    { "type": "line", "start": [8000.0, 0.0, 3000.0], "end": [8000.0, 6000.0, 3000.0] },
+                    { "type": "line", "start": [8000.0, 6000.0, 3000.0], "end": [0.0, 6000.0, 3000.0] },
+                    { "type": "line", "start": [0.0, 6000.0, 3000.0], "end": [0.0, 0.0, 3000.0] }
+                ],
+                "edge_slopes": [
+                    { "defines_slope": true, "slope_deg": 25.0 },
+                    { "defines_slope": false },
+                    { "defines_slope": true, "slope_deg": 40.0 },
+                    { "defines_slope": false }
+                ]
+            }
+        ]
+    });
+
+    let written = convert_ir_to_bimc_project_with_diagnostics(&ir_no_ext, None, None).unwrap();
+    let elems = written.project["elements"].as_object().unwrap();
+    let roof = elems
+        .values()
+        .find(|e| e["category"] == "roof")
+        .expect("written roof");
+    assert_eq!(roof["slope"].as_f64(), Some(25.0));
+    assert_eq!(roof["gables"], json!([1, 3]));
+    assert_eq!(roof["slopes"], json!([0.0, 0.0, 40.0, 0.0]));
+
+    // Round-trip back via read -> edge_slopes must match exactly!
+    let ir_rt =
+        convert_bimc_project(&written.project, None, None, "internal", None, false).unwrap();
+    let roof_rt = ir_rt["elements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["kind"] == "roof")
+        .expect("round-trip roof");
+    assert_eq!(
+        roof_rt["edge_slopes"],
+        json!([
+            { "defines_slope": true, "slope_deg": 25.0 },
+            { "defines_slope": false },
+            { "defines_slope": true, "slope_deg": 40.0 },
+            { "defines_slope": false }
+        ])
+    );
+
+    // 2. Writing with --base clears stale gable/gables/slopes when IR supplies uniform slope_deg.
+    let base_proj = written.project.clone();
+    let roof_sk = roof_rt["sync_key"].as_str().unwrap().to_string();
+    let ir_uniform = json!({
+        "schema_version": "0.4",
+        "units": "mm",
+        "source": { "id": "test:roof-base-uniform" },
+        "elements": [
+            { "sync_key": "lvl/L1", "kind": "level", "name": "Level 1", "elevation": 3000.0 },
+            {
+                "sync_key": roof_sk,
+                "kind": "roof",
+                "level": "Level 1",
+                "type_name": "Roof 250",
+                "offset": 0.0,
+                "slope_deg": 35.0,
+                "boundary": [
+                    { "type": "line", "start": [0.0, 0.0, 3000.0], "end": [8000.0, 0.0, 3000.0] },
+                    { "type": "line", "start": [8000.0, 0.0, 3000.0], "end": [8000.0, 6000.0, 3000.0] },
+                    { "type": "line", "start": [8000.0, 6000.0, 3000.0], "end": [0.0, 6000.0, 3000.0] },
+                    { "type": "line", "start": [0.0, 6000.0, 3000.0], "end": [0.0, 0.0, 3000.0] }
+                ],
+                "extensions": {
+                    "bimcraft_roof_overhang": 400.0
+                }
+            }
+        ]
+    });
+    let updated =
+        convert_ir_to_bimc_project_with_diagnostics(&ir_uniform, Some(base_proj), None).unwrap();
+    let upd_roof = updated.project["elements"]
+        .as_object()
+        .unwrap()
+        .values()
+        .find(|e| e["category"] == "roof")
+        .expect("updated roof");
+    assert_eq!(upd_roof["slope"].as_f64(), Some(35.0));
+    assert_eq!(upd_roof["overhang"].as_f64(), Some(400.0));
+    assert!(upd_roof.get("gable").is_none());
+    assert!(upd_roof.get("gables").is_none());
+    assert!(upd_roof.get("slopes").is_none());
+}
+
+#[test]
+fn arc227_roof_unsupported_features_emit_structured_warnings() {
+    let project = json!({
+        "uid": 22702,
+        "types": {
+            "roof": { "Roof 250": { "thickness": 250.0 } }
+        },
+        "library": {
+            "1": { "kind": "type:roof", "name": "Roof 250", "guid": "rtype-250" }
+        },
+        "elements": {
+            "100001": { "guid": "lvl-1", "category": "level", "name": "Level 1", "elevation": 3000.0 },
+            // 1. gable: true on a pentagon (non-rectangle) + plate_offsets
+            "100002": {
+                "guid": "roof-pentagon",
+                "category": "roof",
+                "type": "rtype-250",
+                "level": "lvl-1",
+                "boundary": [[0.0, 0.0], [6000.0, 0.0], [7000.0, 4000.0], [3000.0, 6000.0], [0.0, 4000.0]],
+                "slope": 30.0,
+                "gable": true,
+                "plate_offsets": [0.0, 300.0, 0.0, 0.0, 0.0]
+            },
+            // 2. sloped courtyard roof
+            "100003": {
+                "guid": "roof-courtyard",
+                "category": "roof",
+                "type": "rtype-250",
+                "level": "lvl-1",
+                "boundary": [[0.0, 0.0], [10000.0, 0.0], [10000.0, 10000.0], [0.0, 10000.0]],
+                "courtyards": [[[3000.0, 3000.0], [7000.0, 3000.0], [7000.0, 7000.0], [3000.0, 7000.0]]],
+                "slope": 25.0
+            },
+            // 3. extrusion roof
+            "100004": {
+                "guid": "roof-extrusion",
+                "category": "roof",
+                "type": "rtype-250",
+                "level": "lvl-1",
+                "extrusion": { "line": [[0.0, 0.0], [6000.0, 0.0]], "profile": [[0.0, 0.0], [3000.0, 1500.0], [6000.0, 0.0]], "from": 0.0, "to": 8000.0 }
+            }
+        }
+    });
+
+    let ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+    let warns: Vec<&Value> = ir["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["level"] == "warn" && d["code"] == "BIMCRAFT_ROOF_SLOPE_UNSUPPORTED")
+        .collect();
+    assert_eq!(warns.len(), 4, "expected 4 roof warnings: {warns:#?}");
+    assert!(warns.iter().any(|d| d["reason"].as_str().is_some_and(|r| r.contains("non-rectangular"))));
+    assert!(warns.iter().any(|d| d["reason"].as_str().is_some_and(|r| r.contains("plate_offsets"))));
+    assert!(warns.iter().any(|d| d["reason"].as_str().is_some_and(|r| r.contains("courtyards"))));
+    assert!(warns.iter().any(|d| d["reason"].as_str().is_some_and(|r| r.contains("extrusion"))));
+    for w in &warns {
+        assert!(w["sync_key"].as_str().is_some_and(|s| !s.is_empty()));
+        assert_eq!(w["metrics"]["sync_key"], w["sync_key"]);
+    }
+}
+
+#[test]
+fn arc227_write_base_flattens_roof_and_remaps_shaft_notched_edge_slopes() {
+    // Case A: flattening a pitched gable roof (IR omits both slope_deg and edge_slopes,
+    // matching Revit pull for a flat roof) must clear stale --base slope/gable/gables/slopes.
+    let base_pitched = json!({
+        "format": 22,
+        "name": "Roof Base Flatten",
+        "uid": 22703,
+        "next_id": 100010,
+        "units": "mm",
+        "materials": {},
+        "families": {},
+        "types": { "roof": { "Roof 250": { "thickness": 250.0 } } },
+        "library": {
+            "1": { "kind": "type:roof", "name": "Roof 250", "guid": "rt-250" }
+        },
+        "elements": {
+            "100001": { "guid": "lvl-1", "category": "level", "name": "Level 1", "elevation": 3000.0 },
+            "100002": {
+                "guid": "roof-base-1",
+                "category": "roof",
+                "type": "rt-250",
+                "level": "lvl-1",
+                "boundary": [[0.0, 0.0], [8000.0, 0.0], [8000.0, 6000.0], [0.0, 6000.0]],
+                "slope": 30.0,
+                "gables": [1, 3],
+                "slopes": [25.0, 0.0, 35.0, 0.0],
+                "params": { "bimmux_sync_key": "roof/flatten_me" }
+            }
+        }
+    });
+
+    let ir_flat = json!({
+        "schema_version": "0.4",
+        "units": "mm",
+        "source": { "id": "revit:flatten-test" },
+        "elements": [
+            { "sync_key": "lvl/L1", "kind": "level", "name": "Level 1", "elevation": 3000.0 },
+            {
+                "sync_key": "roof/flatten_me",
+                "kind": "roof",
+                "level": "Level 1",
+                "type_name": "Roof 250",
+                "offset": 0.0,
+                "boundary": [
+                    { "type": "line", "start": [0.0, 0.0, 3000.0], "end": [8000.0, 0.0, 3000.0] },
+                    { "type": "line", "start": [8000.0, 0.0, 3000.0], "end": [8000.0, 6000.0, 3000.0] },
+                    { "type": "line", "start": [8000.0, 6000.0, 3000.0], "end": [0.0, 6000.0, 3000.0] },
+                    { "type": "line", "start": [0.0, 6000.0, 3000.0], "end": [0.0, 0.0, 3000.0] }
+                ]
+            }
+        ]
+    });
+
+    let flattened =
+        convert_ir_to_bimc_project_with_diagnostics(&ir_flat, Some(base_pitched), None).unwrap();
+    let flat_roof = flattened.project["elements"]
+        .as_object()
+        .unwrap()
+        .values()
+        .find(|e| e["guid"] == "roof-base-1")
+        .expect("flattened roof");
+    assert_eq!(flat_roof.get("slope").and_then(Value::as_f64).unwrap_or(0.0), 0.0);
+    assert!(flat_roof.get("gable").is_none());
+    assert!(flat_roof.get("gables").is_none());
+    assert!(flat_roof.get("slopes").is_none());
+
+    // Case B: shaft-notched 4-edge roof read -> 8-edge notched IR -> write --base must
+    // preserve the 4-edge base boundary AND remap edge_slopes back onto indices 0..4!
+    let base_notched = json!({
+        "format": 22,
+        "name": "Roof Shaft Notch",
+        "uid": 22704,
+        "next_id": 100020,
+        "units": "mm",
+        "materials": {},
+        "families": {},
+        "types": { "roof": { "Roof 250": { "thickness": 250.0 } } },
+        "library": {
+            "1": { "kind": "type:roof", "name": "Roof 250", "guid": "rt-250" }
+        },
+        "elements": {
+            "100001": { "guid": "lvl-1", "category": "level", "name": "Level 1", "elevation": 0.0 },
+            "100002": { "guid": "lvl-2", "category": "level", "name": "Level 2", "elevation": 3000.0 },
+            "100003": {
+                "guid": "roof-notched-1",
+                "category": "roof",
+                "type": "rt-250",
+                "level": "lvl-2",
+                "boundary": [[0.0, 0.0], [8000.0, 0.0], [8000.0, 6000.0], [0.0, 6000.0]],
+                "slope": 25.0,
+                "gables": [1, 3],
+                "slopes": [0.0, 0.0, 40.0, 0.0],
+                "offset": 0.0
+            },
+            // Shaft notching edge 0 (y=0, x in [3000..5000]) into an 8-edge notched roof boundary
+            "100004": {
+                "guid": "shaft-notch-1",
+                "category": "shaft",
+                "level": "lvl-1",
+                "base_offset": -500.0,
+                "height": 6500.0,
+                "boundary": [[3000.0, -500.0], [5000.0, -500.0], [5000.0, 1500.0], [3000.0, 1500.0]]
+            }
+        }
+    });
+
+    let ir_notched =
+        convert_bimc_project(&base_notched, None, None, "internal", None, false).unwrap();
+    let ir_roof = ir_notched["elements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["kind"] == "roof")
+        .expect("notched roof in IR");
+    let notched_edge_count = ir_roof["boundary"].as_array().unwrap().len();
+    assert!(
+        notched_edge_count > 4,
+        "expected shaft-notched boundary with >4 edges, got {notched_edge_count}"
+    );
+    assert_eq!(
+        ir_roof["edge_slopes"].as_array().unwrap().len(),
+        notched_edge_count
+    );
+
+    let written_back =
+        convert_ir_to_bimc_project_with_diagnostics(&ir_notched, Some(base_notched), None).unwrap();
+    let wb_roof = written_back.project["elements"]
+        .as_object()
+        .unwrap()
+        .values()
+        .find(|e| e["guid"] == "roof-notched-1")
+        .expect("written back notched roof");
+
+    // Base 4-edge boundary preserved AND remapped gables/slopes stay strictly within 0..4!
+    assert_eq!(wb_roof["boundary"].as_array().unwrap().len(), 4);
+    assert_eq!(wb_roof["slope"].as_f64(), Some(25.0));
+    assert_eq!(wb_roof["gables"], json!([1, 3]));
+    assert_eq!(wb_roof["slopes"], json!([0.0, 0.0, 40.0, 0.0]));
+}

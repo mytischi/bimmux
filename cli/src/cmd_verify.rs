@@ -1580,12 +1580,7 @@ fn collect_slab_top_z_by_key(
         if kind != "floor" && kind != "roof" {
             continue;
         }
-        if kind == "roof"
-            && el
-                .get("slope_deg")
-                .and_then(Value::as_f64)
-                .is_some_and(|s| s > 1e-3)
-        {
+        if kind == "roof" && bimmux_geom::roof_has_positive_slope(el) {
             continue;
         }
         let Some(sk) = el
@@ -1829,8 +1824,10 @@ fn build_expected_element(
                 let z_top = resolve_level_offset_z_mm(lvl_z_opt, off, first_z);
                 let mesh_opt = if kind == "toposolid" {
                     build_toposolid_mesh(&pts_xy, &holes_xy, el, scale, z_top, resolved_t.mm)
+                } else if kind == "roof" {
+                    bimmux_geom::build_roof_mesh_from_ir(el, &holes_xy, scale, z_top, resolved_t.mm)
                 } else {
-                    let (z0, z1) = if kind == "roof" || kind == "ceiling" {
+                    let (z0, z1) = if kind == "ceiling" {
                         (z_top, z_top + resolved_t.mm)
                     } else {
                         (z_top - resolved_t.mm, z_top)
@@ -5130,5 +5127,98 @@ mod tests {
         };
         let rbb = parts_bbox(&ramp_parts).unwrap();
         assert!((rbb[5] - 5700.0).abs() < 1.0, "ramp max_z={} expected 5700", rbb[5]);
+    }
+
+    #[test]
+    fn arc227_verify_pitched_gable_roof_matches_exact_bbox_and_volume() {
+        let ir = json!({
+            "schema_version": "0.4",
+            "units": "mm",
+            "elements": [
+                { "sync_key": "lvl/L2", "kind": "level", "name": "Level 2", "elevation": 3000.0 },
+                {
+                    "sync_key": "roof/gable_1",
+                    "kind": "roof",
+                    "level": "Level 2",
+                    "offset": 0.0,
+                    "thickness_mm": 250.0,
+                    "boundary": [
+                        { "type": "line", "start": [0.0, 0.0, 3000.0], "end": [8000.0, 0.0, 3000.0] },
+                        { "type": "line", "start": [8000.0, 0.0, 3000.0], "end": [8000.0, 6000.0, 3000.0] },
+                        { "type": "line", "start": [8000.0, 6000.0, 3000.0], "end": [0.0, 6000.0, 3000.0] },
+                        { "type": "line", "start": [0.0, 6000.0, 3000.0], "end": [0.0, 0.0, 3000.0] }
+                    ],
+                    "edge_slopes": [
+                        { "defines_slope": true, "slope_deg": 30.0 },
+                        { "defines_slope": false },
+                        { "defines_slope": true, "slope_deg": 30.0 },
+                        { "defines_slope": false }
+                    ]
+                }
+            ]
+        });
+
+        let roof_el = &ir["elements"][1];
+        let expected_mesh = bimmux_geom::build_roof_mesh_from_ir(roof_el, &[], 1.0, 3000.0, 250.0)
+            .expect("pitched roof mesh");
+        let dz = 250.0 / 30.0_f64.to_radians().cos();
+        let expected_top = 3000.0 + 3000.0 * 30.0_f64.to_radians().tan() + dz;
+        let expected_vol = 8000.0 * 6000.0 * dz;
+
+        let snap = RevitVerifySnapshot {
+            document: "GableRoofVerify".into(),
+            elements: vec![
+                RevitElementSnapshot {
+                    sync_key: "lvl/L2".into(),
+                    element_id: 1,
+                    kind: "level".into(),
+                    ..Default::default()
+                },
+                raw_mesh_to_revit_element(
+                    "roof/gable_1",
+                    10,
+                    "roof",
+                    &expected_mesh,
+                    [0.0; 3],
+                    &[],
+                ),
+            ],
+            ..Default::default()
+        };
+
+        let rep = verify_ir_against_revit(&ir, &snap, &VerifyOptions::default());
+        assert!(rep.passed, "pitched gable roof must pass verify: {:?}", rep);
+        assert_eq!(rep.summary.matched_ok, 1);
+
+        // Also check collect_slab_top_z_by_key skips edge_slopes-only pitched roof.
+        let mut level_z = HashMap::new();
+        level_z.insert("level 2".to_string(), 3000.0);
+        let ctx = IrV03Context::from_doc(&ir, 1.0, &level_z);
+        let flat_tops = collect_slab_top_z_by_key(ir["elements"].as_array().unwrap(), 1.0, &level_z, &ctx);
+        assert!(
+            !flat_tops.contains_key("roof/gable_1"),
+            "edge_slopes-only pitched roof must not be treated as a flat roof top"
+        );
+
+        let ExpectedGeom::Comparable { parts, .. } = build_expected_element(
+            roof_el,
+            "roof/gable_1",
+            "roof",
+            1.0,
+            &level_z,
+            &ctx,
+            &HashMap::new(),
+            &HashMap::new(),
+        ) else {
+            panic!("expected comparable roof");
+        };
+        let bb = parts_bbox(&parts).unwrap();
+        assert!((bb[2] - 3000.0).abs() < 0.2, "min_z={}", bb[2]);
+        assert!((bb[5] - expected_top).abs() < 0.2, "max_z={} expected={expected_top}", bb[5]);
+        let vol = parts.iter().map(|p| bimmux_geom::mesh_signed_volume(p).abs()).sum::<f64>();
+        assert!(
+            (vol - expected_vol).abs() / expected_vol < 1e-4,
+            "vol={vol} expected={expected_vol}"
+        );
     }
 }

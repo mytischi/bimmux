@@ -447,13 +447,10 @@ pub fn bodies_from_ir_with_diagnostics(
                         bimmux_geom::build_toposolid_mesh(
                             &pts_xy, &holes_xy, el, scale, z_top, thick,
                         )
+                    } else if kind == "roof" {
+                        bimmux_geom::build_roof_mesh_from_ir(el, &holes_xy, scale, z_top, thick)
                     } else {
-                        let (z0, z1) = if kind == "roof" {
-                            (z_top, z_top + thick)
-                        } else {
-                            (z_top - thick, z_top)
-                        };
-                        extruded_polygon_prism_with_holes(&pts_xy, &holes_xy, z0, z1)
+                        extruded_polygon_prism_with_holes(&pts_xy, &holes_xy, z_top - thick, z_top)
                     }
                 } else {
                     None
@@ -1406,5 +1403,81 @@ mod tests {
         assert!(pair.contains(&"duct/hit_pier"));
         assert!(!pair.contains(&"duct/through_win"));
         assert!(!pair.contains(&"col/off_plane"));
+    }
+
+    #[test]
+    fn gable_roof_clash_uses_actual_sloped_solid_not_flat_box() {
+        // 8000x6000 gable roof at z_eave=3000, 30 deg slope on y=0 and y=6000 edges,
+        // gables on x=8000 and x=0 edges. Ridge underside at y=3000 is ~4732.05 mm.
+        let doc = json!({
+            "schema_version": "0.4",
+            "units": "mm",
+            "elements": [
+                { "kind": "level", "sync_key": "lvl/L1", "name": "Level 1", "elevation": 0.0 },
+                {
+                    "kind": "roof",
+                    "sync_key": "roof/gable",
+                    "level": "Level 1",
+                    "offset": 3000.0,
+                    "thickness_mm": 250.0,
+                    "slope_deg": 30.0,
+                    "boundary": [
+                        { "type": "line", "start": [0.0, 0.0, 3000.0], "end": [8000.0, 0.0, 3000.0] },
+                        { "type": "line", "start": [8000.0, 0.0, 3000.0], "end": [8000.0, 6000.0, 3000.0] },
+                        { "type": "line", "start": [8000.0, 6000.0, 3000.0], "end": [0.0, 6000.0, 3000.0] },
+                        { "type": "line", "start": [0.0, 6000.0, 3000.0], "end": [0.0, 0.0, 3000.0] }
+                    ],
+                    "edge_slopes": [
+                        { "defines_slope": true, "slope_deg": 30.0 },
+                        { "defines_slope": false },
+                        { "defines_slope": true, "slope_deg": 30.0 },
+                        { "defines_slope": false }
+                    ]
+                },
+                // 1. Attic beam at y=3000, z=3600..3900 (strictly under gable ridge ~4732 mm, above eave 3000 mm).
+                // A flat roof at 3000..3250 wouldn't catch a beam at 4800, and a beam at 3100 would falsely clash with a flat box.
+                {
+                    "kind": "duct",
+                    "sync_key": "duct/attic_clear",
+                    "width_mm": 200.0,
+                    "height_mm": 200.0,
+                    "curve": { "type": "line", "start": [1000.0, 3000.0, 3125.0], "end": [7000.0, 3000.0, 3125.0] }
+                },
+                // 2. Duct punching directly through the sloped gable roof near ridge (y=3000, z=4800).
+                {
+                    "kind": "duct",
+                    "sync_key": "duct/hits_ridge",
+                    "width_mm": 250.0,
+                    "height_mm": 250.0,
+                    "curve": { "type": "line", "start": [4000.0, 2000.0, 4800.0], "end": [4000.0, 4000.0, 4800.0] }
+                }
+            ]
+        });
+
+        let bodies = bodies_from_ir(&doc, "test");
+        let roof = bodies
+            .iter()
+            .find(|b| b.sync_key == "roof/gable")
+            .expect("gable roof body");
+        let expected_top = 3000.0 + 3000.0 * 30.0_f64.to_radians().tan() + 250.0 / 30.0_f64.to_radians().cos();
+        assert!((roof.aabb_max[2] - expected_top).abs() < 0.1);
+
+        let report = crate::engine::run_clash_detection(
+            &bodies,
+            &crate::types::ClashMatrixConfig::default(),
+        );
+        assert_eq!(
+            report.clashes.len(),
+            1,
+            "only duct/hits_ridge should clash with sloped gable roof: {:?}",
+            report.clashes
+        );
+        let pair = [
+            report.clashes[0].element_a.sync_key.as_str(),
+            report.clashes[0].element_b.sync_key.as_str(),
+        ];
+        assert!(pair.contains(&"roof/gable"));
+        assert!(pair.contains(&"duct/hits_ridge"));
+        assert!(!pair.contains(&"duct/attic_clear"));
     }
 }

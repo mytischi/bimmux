@@ -749,6 +749,33 @@ fn compile_scene_element(
                     )
                     .mm;
                     dimensions.insert("thickness_mm".into(), json!((t * 10.0).round() / 10.0));
+                    if kind == "roof" {
+                        let off = el.get("offset").and_then(Value::as_f64).unwrap_or(0.0) * scale;
+                        let first_z = el
+                            .get("boundary")
+                            .and_then(Value::as_array)
+                            .and_then(|bnd| extract_curve_loop_xy(bnd, scale).1);
+                        let z_eave = if !lvl_name.is_empty()
+                            && level_z.contains_key(&lvl_name.to_lowercase())
+                        {
+                            lvl_z_mm + off
+                        } else {
+                            first_z.unwrap_or(0.0) + off
+                        };
+                        if let Some(summary) = crate::roof::summarize_roof_geom(el, scale, z_eave, t)
+                        {
+                            if let Some(sdeg) = summary.primary_slope_deg {
+                                dimensions.insert(
+                                    "slope_deg".into(),
+                                    json!((sdeg * 100.0).round() / 100.0),
+                                );
+                                dimensions.insert(
+                                    "ridge_z_mm".into(),
+                                    json!((summary.max_top_z_mm * 10.0).round() / 10.0),
+                                );
+                            }
+                        }
+                    }
                 }
                 "property_line" => {
                     let h = crate::property_line::property_line_height_mm(el, scale);

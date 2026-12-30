@@ -7,6 +7,308 @@ using Autodesk.Revit.DB.Architecture;
 namespace Bimmux.RevitDaemon
 {
     /// <summary>
+    /// Pure-managed per-edge roof slope resolution, geometric boundary-curve matching,
+    /// and pull summarization (shared between <see cref="BimBuilder"/> and <see cref="SyncEngine"/>).
+    /// </summary>
+    internal readonly struct RoofEdgeSlope
+    {
+        public bool DefinesSlope { get; }
+        public double SlopeDeg { get; }
+        public double SlopeTan => DefinesSlope ? Math.Tan(SlopeDeg * Math.PI / 180.0) : 0.0;
+
+        public RoofEdgeSlope(bool definesSlope, double slopeDeg)
+        {
+            if (definesSlope && !double.IsNaN(slopeDeg) && !double.IsInfinity(slopeDeg) && slopeDeg > 1e-6 && slopeDeg < 89.9)
+            {
+                DefinesSlope = true;
+                SlopeDeg = slopeDeg;
+            }
+            else
+            {
+                DefinesSlope = false;
+                SlopeDeg = 0.0;
+            }
+        }
+
+        public static RoofEdgeSlope Gable => new RoofEdgeSlope(false, 0.0);
+    }
+
+    internal readonly struct RoofEdgeSegment2d
+    {
+        public double MidX { get; }
+        public double MidY { get; }
+        public double DirX { get; }
+        public double DirY { get; }
+        public double Length { get; }
+
+        public RoofEdgeSegment2d(double midX, double midY, double dirX, double dirY, double length)
+        {
+            MidX = midX;
+            MidY = midY;
+            double norm = Math.Sqrt(dirX * dirX + dirY * dirY);
+            if (norm > 1e-9)
+            {
+                DirX = dirX / norm;
+                DirY = dirY / norm;
+            }
+            else
+            {
+                DirX = 0.0;
+                DirY = 0.0;
+            }
+            Length = length;
+        }
+
+        public static RoofEdgeSegment2d FromEndpoints(double x0, double y0, double x1, double y1)
+        {
+            double dx = x1 - x0;
+            double dy = y1 - y0;
+            double len = Math.Sqrt(dx * dx + dy * dy);
+            return new RoofEdgeSegment2d(0.5 * (x0 + x1), 0.5 * (y0 + y1), dx, dy, len);
+        }
+    }
+
+    internal static class RoofSlopeHelper
+    {
+        private static double? TryReadDouble(Dictionary<string, object> dict, string key)
+        {
+            if (dict == null || !dict.TryGetValue(key, out var raw) || raw == null)
+                return null;
+            if (raw is double d)
+                return (double.IsNaN(d) || double.IsInfinity(d)) ? (double?)null : d;
+            if (raw is float f)
+                return (float.IsNaN(f) || float.IsInfinity(f)) ? (double?)null : (double)f;
+            if (raw is int i) return (double)i;
+            if (raw is long l) return (double)l;
+            if (raw is decimal dec) return (double)dec;
+            if (double.TryParse(raw.ToString(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var parsed)
+                && !double.IsNaN(parsed) && !double.IsInfinity(parsed))
+                return parsed;
+            return null;
+        }
+
+        private static bool TryReadBool(Dictionary<string, object> dict, string key, out bool value)
+        {
+            value = false;
+            if (dict == null || !dict.TryGetValue(key, out var raw) || raw == null)
+                return false;
+            if (raw is bool b)
+            {
+                value = b;
+                return true;
+            }
+            if (bool.TryParse(raw.ToString(), out var parsed))
+            {
+                value = parsed;
+                return true;
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// Resolve per-edge <see cref="RoofEdgeSlope"/> entries from IR <c>edge_slopes</c>
+        /// with backward-compatible fallback to scalar <c>slope_deg</c>.
+        /// </summary>
+        internal static List<RoofEdgeSlope> ResolveEdgeSlopes(Dictionary<string, object> el, int edgeCount)
+        {
+            var result = new List<RoofEdgeSlope>(Math.Max(edgeCount, 0));
+            if (edgeCount <= 0)
+                return result;
+
+            double? scalarDeg = TryReadDouble(el, "slope_deg");
+            var scalarFallback = (scalarDeg.HasValue && scalarDeg.Value > 1e-6 && scalarDeg.Value < 89.9)
+                ? new RoofEdgeSlope(true, scalarDeg.Value)
+                : RoofEdgeSlope.Gable;
+
+            IList<object> rawEdgeSlopes = null;
+            if (el != null && el.TryGetValue("edge_slopes", out var esObj) && esObj is IList<object> list && list.Count > 0)
+                rawEdgeSlopes = list;
+
+            for (int i = 0; i < edgeCount; i++)
+            {
+                if (rawEdgeSlopes != null && i < rawEdgeSlopes.Count && rawEdgeSlopes[i] is Dictionary<string, object> item)
+                {
+                    bool defines = TryReadBool(item, "defines_slope", out var parsedDefines) && parsedDefines;
+                    if (!defines)
+                    {
+                        result.Add(RoofEdgeSlope.Gable);
+                        continue;
+                    }
+                    double? edgeDeg = TryReadDouble(item, "slope_deg") ?? scalarDeg;
+                    if (edgeDeg.HasValue && edgeDeg.Value > 1e-6 && edgeDeg.Value < 89.9)
+                        result.Add(new RoofEdgeSlope(true, edgeDeg.Value));
+                    else
+                        result.Add(RoofEdgeSlope.Gable);
+                }
+                else
+                {
+                    result.Add(scalarFallback);
+                }
+            }
+
+            return result;
+        }
+
+        /// <summary>
+        /// Match created/observed curves back to target boundary edges geometrically by midpoint
+        /// distance and undirected tangent alignment (one-to-one greedy best match), falling back
+        /// to index order if geometry is unavailable or degenerate.
+        /// </summary>
+        internal static int[] MatchCurvesToBoundaryEdges(
+            IReadOnlyList<RoofEdgeSegment2d> sourceCurves,
+            IReadOnlyList<RoofEdgeSegment2d> targetEdges,
+            double midpointTolerance = 0.05)
+        {
+            int srcCount = sourceCurves?.Count ?? 0;
+            int tgtCount = targetEdges?.Count ?? 0;
+            var matches = new int[srcCount];
+            for (int i = 0; i < srcCount; i++)
+                matches[i] = -1;
+
+            if (srcCount == 0 || tgtCount == 0)
+                return matches;
+
+            var candidates = new List<(double Score, int SrcIdx, int TgtIdx)>();
+            for (int s = 0; s < srcCount; s++)
+            {
+                var sc = sourceCurves[s];
+                for (int t = 0; t < tgtCount; t++)
+                {
+                    var te = targetEdges[t];
+                    double dx = sc.MidX - te.MidX;
+                    double dy = sc.MidY - te.MidY;
+                    double midDist = Math.Sqrt(dx * dx + dy * dy);
+                    if (midDist > midpointTolerance)
+                        continue;
+
+                    double absDot = 1.0;
+                    if (sc.Length > 1e-6 && te.Length > 1e-6)
+                    {
+                        absDot = Math.Abs(sc.DirX * te.DirX + sc.DirY * te.DirY);
+                        if (absDot < 0.85)
+                            continue;
+                    }
+
+                    double lenDiff = Math.Abs(sc.Length - te.Length);
+                    double score = midDist + (1.0 - absDot) * 1.0 + lenDiff * 0.1;
+                    candidates.Add((score, s, t));
+                }
+            }
+
+            candidates.Sort((a, b) => a.Score.CompareTo(b.Score));
+            var usedTgt = new bool[tgtCount];
+            foreach (var cand in candidates)
+            {
+                if (matches[cand.SrcIdx] == -1 && !usedTgt[cand.TgtIdx])
+                {
+                    matches[cand.SrcIdx] = cand.TgtIdx;
+                    usedTgt[cand.TgtIdx] = true;
+                }
+            }
+
+            // Fallback for any unmatched source curve: prefer same index if unused, else nearest unused.
+            for (int s = 0; s < srcCount; s++)
+            {
+                if (matches[s] != -1) continue;
+                if (s < tgtCount && !usedTgt[s])
+                {
+                    matches[s] = s;
+                    usedTgt[s] = true;
+                    continue;
+                }
+                int bestT = -1;
+                double bestDist = double.PositiveInfinity;
+                var sc = sourceCurves[s];
+                for (int t = 0; t < tgtCount; t++)
+                {
+                    if (usedTgt[t]) continue;
+                    double dx = sc.MidX - targetEdges[t].MidX;
+                    double dy = sc.MidY - targetEdges[t].MidY;
+                    double d = Math.Sqrt(dx * dx + dy * dy);
+                    if (d < bestDist)
+                    {
+                        bestDist = d;
+                        bestT = t;
+                    }
+                }
+                if (bestT >= 0)
+                {
+                    matches[s] = bestT;
+                    usedTgt[bestT] = true;
+                }
+                else
+                {
+                    matches[s] = s % tgtCount;
+                }
+            }
+
+            return matches;
+        }
+
+        /// <summary>
+        /// Summarize pulled per-edge roof slopes (in boundary edge order) into optional scalar
+        /// <c>slope_deg</c> and optional <c>edge_slopes</c> array.
+        /// Emits <c>edge_slopes</c> whenever edges differ or any edge has <c>defines_slope == false</c>
+        /// alongside sloped edges.
+        /// </summary>
+        internal static (double? ScalarSlopeDeg, List<Dictionary<string, object>> EdgeSlopesField) SummarizePulledEdgeSlopes(
+            IReadOnlyList<RoofEdgeSlope> orderedEdges)
+        {
+            if (orderedEdges == null || orderedEdges.Count == 0)
+                return (null, null);
+
+            var definingSlopes = new List<double>();
+            bool hasNonSloping = false;
+            foreach (var edge in orderedEdges)
+            {
+                if (edge.DefinesSlope && edge.SlopeDeg > 1e-6)
+                    definingSlopes.Add(Math.Round(edge.SlopeDeg, 3));
+                else
+                    hasNonSloping = true;
+            }
+
+            if (definingSlopes.Count == 0)
+                return (null, null);
+
+            double firstDeg = definingSlopes[0];
+            bool slopesDiffer = false;
+            for (int i = 1; i < definingSlopes.Count; i++)
+            {
+                if (Math.Abs(definingSlopes[i] - firstDeg) > 1e-3)
+                {
+                    slopesDiffer = true;
+                    break;
+                }
+            }
+
+            if (!hasNonSloping && !slopesDiffer)
+                return (firstDeg, null);
+
+            var list = new List<Dictionary<string, object>>(orderedEdges.Count);
+            foreach (var edge in orderedEdges)
+            {
+                if (edge.DefinesSlope && edge.SlopeDeg > 1e-6)
+                {
+                    list.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["defines_slope"] = true,
+                        ["slope_deg"] = Math.Round(edge.SlopeDeg, 3)
+                    });
+                }
+                else
+                {
+                    list.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["defines_slope"] = false
+                    });
+                }
+            }
+
+            return (firstDeg, list);
+        }
+    }
+
+    /// <summary>
     /// Architecture element builders: levels, grids, walls (curve, profile, curtain),
     /// floors, ceilings, roofs (incl. SketchEditScope in-place updates), toposolids, openings, rooms &amp; areas.
     /// </summary>
@@ -833,15 +1135,93 @@ namespace Bimmux.RevitDaemon
             return new BimApplyItemResult { Element = created, Action = recreated ? "recreated" : "created" };
         }
 
+        internal static RoofEdgeSegment2d ToRoofEdgeSegment2d(Curve c)
+        {
+            if (c == null)
+                return new RoofEdgeSegment2d(0.0, 0.0, 0.0, 0.0, 0.0);
+            try
+            {
+                var mid = c.Evaluate(0.5, true);
+                var deriv = c.ComputeDerivatives(0.5, true);
+                var tan = deriv?.BasisX;
+                if (tan == null || (Math.Abs(tan.X) < 1e-9 && Math.Abs(tan.Y) < 1e-9))
+                {
+                    var p0 = c.GetEndPoint(0);
+                    var p1 = c.GetEndPoint(1);
+                    return RoofEdgeSegment2d.FromEndpoints(p0.X, p0.Y, p1.X, p1.Y);
+                }
+                return new RoofEdgeSegment2d(mid.X, mid.Y, tan.X, tan.Y, c.Length);
+            }
+            catch
+            {
+                try
+                {
+                    var p0 = c.GetEndPoint(0);
+                    var p1 = c.GetEndPoint(1);
+                    return RoofEdgeSegment2d.FromEndpoints(p0.X, p0.Y, p1.X, p1.Y);
+                }
+                catch
+                {
+                    return new RoofEdgeSegment2d(0.0, 0.0, 0.0, 0.0, 0.0);
+                }
+            }
+        }
+
+        private static void ApplyRoofEdgeSlopes(
+            FootPrintRoof roof,
+            IReadOnlyList<ModelCurve> createdCurves,
+            IReadOnlyList<RoofEdgeSegment2d> boundarySegments,
+            IReadOnlyList<RoofEdgeSlope> edgeSlopes,
+            string syncKey,
+            List<Dictionary<string, object>> warnings)
+        {
+            if (roof == null || createdCurves == null || createdCurves.Count == 0 || edgeSlopes == null || edgeSlopes.Count == 0)
+                return;
+
+            var createdSegments = new List<RoofEdgeSegment2d>(createdCurves.Count);
+            foreach (var mc in createdCurves)
+                createdSegments.Add(ToRoofEdgeSegment2d(mc?.GeometryCurve));
+
+            int[] matched = RoofSlopeHelper.MatchCurvesToBoundaryEdges(createdSegments, boundarySegments);
+            for (int i = 0; i < createdCurves.Count; i++)
+            {
+                var mc = createdCurves[i];
+                if (mc == null) continue;
+                int bIdx = (matched[i] >= 0 && matched[i] < edgeSlopes.Count)
+                    ? matched[i]
+                    : (i % edgeSlopes.Count);
+                var es = edgeSlopes[bIdx];
+                try
+                {
+                    roof.set_DefinesSlope(mc, es.DefinesSlope);
+                    if (es.DefinesSlope)
+                        roof.set_SlopeAngle(mc, es.SlopeTan);
+                }
+                catch (Exception ex)
+                {
+                    warnings?.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["source"] = "roof_slope",
+                        ["severity"] = "warning",
+                        ["sync_key"] = syncKey,
+                        ["message"] = $"Failed setting roof edge #{bIdx} slope (defines_slope={es.DefinesSlope}, deg={es.SlopeDeg}): {ex.Message}"
+                    });
+                }
+            }
+        }
+
         private static BimApplyItemResult UpsertRoof(BimBuildContext b, Dictionary<string, object> el, TrackRecord existing)
         {
             var syncKey = JsonCodec.GetString(el, "sync_key", string.Empty);
             var level = ResolveLevel(b, JsonCodec.GetString(el, "level"), syncKey);
             var roofType = ResolveRoofType(b, JsonCodec.GetString(el, "type_name"), syncKey);
             double offsetFt = b.Ctx.ToFeet(GetDouble(el, "offset", 0.0));
-            double? slopeDeg = TryGetOptionalDouble(el, "slope_deg");
 
             var loops = BuildLoopsWithOpenings(b, el);
+            var boundarySegments = new List<RoofEdgeSegment2d>();
+            foreach (var c in loops[0])
+                boundarySegments.Add(ToRoofEdgeSegment2d(c));
+            var edgeSlopes = RoofSlopeHelper.ResolveEdgeSlopes(el, boundarySegments.Count);
 
             var levelId = level.Id;
             var roofTypeId = roofType.Id;
@@ -862,18 +1242,7 @@ namespace Bimmux.RevitDaemon
                         {
                             var roofInScope = b.Doc.GetElement(roofId) as FootPrintRoof;
                             if (roofInScope == null) return;
-                            bool defineSlope = slopeDeg.HasValue && slopeDeg.Value > 0.0 && slopeDeg.Value < 89.9;
-                            double slopeTan = defineSlope ? Math.Tan(slopeDeg.Value * Math.PI / 180.0) : 0.0;
-                            foreach (var mc in createdCurves)
-                            {
-                                try
-                                {
-                                    roofInScope.set_DefinesSlope(mc, defineSlope);
-                                    if (defineSlope)
-                                        roofInScope.set_SlopeAngle(mc, slopeTan);
-                                }
-                                catch { }
-                            }
+                            ApplyRoofEdgeSlopes(roofInScope, createdCurves, boundarySegments, edgeSlopes, syncKey, b.Warnings);
                         }));
 
                     if (sketchOk)
@@ -933,27 +1302,15 @@ namespace Bimmux.RevitDaemon
             var created = b.Doc.Create.NewFootPrintRoof(curveArray, freshLevel, freshRoofType, out mapping);
             created.get_Parameter(BuiltInParameter.ROOF_LEVEL_OFFSET_PARAM)?.Set(offsetFt);
 
-            if (slopeDeg.HasValue && slopeDeg.Value > 0.0 && slopeDeg.Value < 89.9 && mapping != null)
+            if (mapping != null)
             {
-                double slopeTan = Math.Tan(slopeDeg.Value * Math.PI / 180.0);
+                var createdCurves = new List<ModelCurve>();
                 foreach (ModelCurve mc in mapping)
                 {
-                    try
-                    {
-                        created.set_DefinesSlope(mc, true);
-                        created.set_SlopeAngle(mc, slopeTan);
-                    }
-                    catch (Exception ex)
-                    {
-                        b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
-                        {
-                            ["source"] = "roof_slope",
-                            ["severity"] = "warning",
-                            ["sync_key"] = syncKey,
-                            ["message"] = $"Failed setting roof slope ({slopeDeg.Value} deg): {ex.Message}"
-                        });
-                    }
+                    if (mc != null)
+                        createdCurves.Add(mc);
                 }
+                ApplyRoofEdgeSlopes(created, createdCurves, boundarySegments, edgeSlopes, syncKey, b.Warnings);
             }
 
             CutRoofOpenings(b, created, loops, syncKey);

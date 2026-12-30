@@ -1162,6 +1162,27 @@
               "type": "number",
               "minimum": 0,
               "exclusiveMaximum": 90
+            },
+            "edge_slopes": {
+              "type": "array",
+              "description": "Optional per-edge slope specification parallel to `boundary` segments (roof elements). Overrides scalar `slope_deg` per edge; set `defines_slope: false` for gable/non-sloping edges.",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "defines_slope"
+                ],
+                "properties": {
+                  "defines_slope": {
+                    "type": "boolean"
+                  },
+                  "slope_deg": {
+                    "type": "number",
+                    "minimum": 0,
+                    "exclusiveMaximum": 90
+                  }
+                }
+              }
             }
           }
         }
