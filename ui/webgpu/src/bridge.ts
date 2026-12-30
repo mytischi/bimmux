@@ -1135,16 +1135,24 @@ export class BimmuxWebGPUViewer {
     this.renderer.getCamera().setSceneBounds(yBounds);
   }
 
-  // Colour overrides work per element, but a window needs an opaque frame and clear glass at once,
-  // so monochrome recolours the meshes themselves. Vertex data is shared, not copied.
+  // Colour overrides work per element, but a window or curtain wall needs opaque frames/mullions
+  // and clear glass at once, so monochrome recolours the meshes themselves. Vertex data is shared, not copied.
   private clayMeshes(): MeshData[] {
     const { meshes, sleeves } = this.source!;
-    const hasGlass = new Set<number>();
-    for (const m of meshes) if (m.color[3] < 0.72) hasGlass.add(m.expressId);
+    // Key mixed-glazing detection by parent element syncKey (not expressId) because curtain wall
+    // mullions and glass panels have distinct synthetic subpart expressIds under one parent wall.
+    const hasGlass = new Set<string>();
+    for (const m of meshes) {
+      if (m.color[3] < 0.72) {
+        const sk = this.idToSyncKey.get(m.expressId);
+        if (sk) hasGlass.add(sk);
+      }
+    }
     return meshes.map((m, i) => {
-      const el = this.sceneElementsByKey.get(this.idToSyncKey.get(m.expressId) ?? '') ?? {};
+      const sk = this.idToSyncKey.get(m.expressId) ?? '';
+      const el = this.sceneElementsByKey.get(sk) ?? {};
       const role = sleeves[i] ? 'insulation' : 'solid';
-      const { rgb, opacity } = this.hooks.clayFinish!(el, role, { mixed: hasGlass.has(m.expressId) }, m.color[3]);
+      const { rgb, opacity } = this.hooks.clayFinish!(el, role, { mixed: hasGlass.has(sk) }, m.color[3]);
       return {
         ...m,
         color: [rgb[0] / 255, rgb[1] / 255, rgb[2] / 255, opacity] as [number, number, number, number],

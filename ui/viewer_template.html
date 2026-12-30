@@ -7021,6 +7021,7 @@ function isolateElements(keys, opts = {}) {
   STATE.isolated = true;
   STATE.isolatedKeys = new Set(valid);
   STATE.hostHighlightKeys = null;
+  STATE.hostHighlightSubpartIds = null;
   STATE.hostGhostRest = false;
   STATE.hostColorOverrides = null;
   afterVisibilityChange({ refreshStyles: true });
@@ -7060,6 +7061,7 @@ function focusElementFromHost(syncKey, isolate) {
   if (!el) return;
   clearClashSelection(false);
   STATE.hostHighlightKeys = null;
+  STATE.hostHighlightSubpartIds = null;
   STATE.hostGhostRest = false;
   if (!matchesSearch(el)) {
     STATE.search = "";
@@ -7096,6 +7098,7 @@ function unhideAllElements() {
   STATE.isolated = false;
   STATE.isolatedKeys = null;
   STATE.hostHighlightKeys = null;
+  STATE.hostHighlightSubpartIds = null;
   STATE.hostGhostRest = false;
   STATE.hostColorOverrides = null;
   afterVisibilityChange({ refreshStyles: true });
@@ -7133,7 +7136,8 @@ function openContextMenu(syncKey, clientX, clientY, pointZup) {
   const hasHiddenOrIsolated =
     getHiddenElementCount() > 0 ||
     STATE.isolated ||
-    Boolean(STATE.hostHighlightKeys && STATE.hostHighlightKeys.size > 0);
+    Boolean(STATE.hostHighlightKeys && STATE.hostHighlightKeys.size > 0) ||
+    Boolean(STATE.hostHighlightSubpartIds && STATE.hostHighlightSubpartIds.size > 0);
 
   menu.innerHTML = "";
   const addItem = (label, kbd, onClick, isDanger = false) => {
@@ -7500,7 +7504,8 @@ function updateIsolateButtons() {
   const canUnhideAll =
     hiddenCount > 0 ||
     STATE.isolated ||
-    Boolean(STATE.hostHighlightKeys && STATE.hostHighlightKeys.size > 0);
+    Boolean(STATE.hostHighlightKeys && STATE.hostHighlightKeys.size > 0) ||
+    Boolean(STATE.hostHighlightSubpartIds && STATE.hostHighlightSubpartIds.size > 0);
 
   if (dockBtn) dockBtn.classList.toggle("active", STATE.isolated);
   if (inspBtn) {
@@ -9695,12 +9700,16 @@ function wireControls() {
       emitDisplayState();
     } else if (msg.type === "bimmux:highlightKeys") {
       const arr = resolveElementKeys(msg.syncKeys);
+      STATE.isolated = false;
+      STATE.isolatedKeys = null;
       STATE.hostColorOverrides = null;
       STATE.hostHighlightSubpartIds = null;
       STATE.hostHighlightKeys = arr.length > 0 ? new Set(arr) : null;
       STATE.hostHighlightColor = Array.isArray(msg.colorRgba) ? msg.colorRgba : null;
-      STATE.hostGhostRest = Boolean(msg.ghostRest);
+      STATE.hostGhostRest = arr.length > 0 ? Boolean(msg.ghostRest) : false;
       updateIsolateButtons();
+      syncMultiInspectorVisibilityRows();
+      renderTreeRows();
       if (VIEWER) {
         VIEWER.refreshVisibility();
         VIEWER.refreshStyles();
@@ -9708,15 +9717,20 @@ function wireControls() {
           VIEWER.focusElements(arr);
         }
       }
+      renderPlanAndConnectorsOverlay();
       emitDisplayState();
     } else if (msg.type === "bimmux:highlightSubparts") {
       const spArr = Array.isArray(msg.subpartIds) ? msg.subpartIds.filter((s) => typeof s === "string" && s) : [];
+      STATE.isolated = false;
+      STATE.isolatedKeys = null;
       STATE.hostColorOverrides = null;
       STATE.hostHighlightKeys = null;
       STATE.hostHighlightSubpartIds = spArr.length > 0 ? new Set(spArr) : null;
       STATE.hostHighlightColor = Array.isArray(msg.colorRgba) ? msg.colorRgba : null;
       STATE.hostGhostRest = spArr.length > 0 ? Boolean(msg.ghostRest) : false;
       updateIsolateButtons();
+      syncMultiInspectorVisibilityRows();
+      renderTreeRows();
       if (VIEWER) {
         VIEWER.refreshVisibility();
         VIEWER.refreshStyles();
@@ -9724,9 +9738,11 @@ function wireControls() {
           VIEWER.focusSubparts(spArr);
         }
       }
+      renderPlanAndConnectorsOverlay();
       emitDisplayState();
     } else if (msg.type === "bimmux:colorByMetric") {
       STATE.hostHighlightKeys = null;
+      STATE.hostHighlightSubpartIds = null;
       if (msg.overridesByKey && typeof msg.overridesByKey === "object") {
         const m = new Map();
         for (const [k, v] of Object.entries(msg.overridesByKey)) {
@@ -9738,10 +9754,12 @@ function wireControls() {
         STATE.hostColorOverrides = null;
         STATE.hostGhostRest = false;
       }
+      updateIsolateButtons();
       if (VIEWER) {
         VIEWER.refreshVisibility();
         VIEWER.refreshStyles();
       }
+      emitDisplayState();
     } else if (msg.type === "bimmux:setCameraState") {
       if (VIEWER && typeof VIEWER.setCameraState === "function" && msg.state) {
         VIEWER.setCameraState(msg.state, Boolean(msg.animate));

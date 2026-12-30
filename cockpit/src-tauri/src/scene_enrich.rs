@@ -398,7 +398,7 @@ fn wall_straight_frame_mm(
     let dx = p1[0] - p0[0];
     let dy = p1[1] - p0[1];
     let len = dx.hypot(dy);
-    if len < 1e-6 {
+    if len < 5.0 {
         return None;
     }
     Some((p0, [dx / len, dy / len]))
@@ -755,7 +755,7 @@ fn build_curtain_subparts(
         .flatten()
         .filter_map(|p| {
             let cell = read_cell(p)?;
-            let raw_t = text(p, "type").or_else(|| text(p, "type_name"));
+            let raw_t = text(p, "type");
             let resolved = raw_t
                 .as_ref()
                 .and_then(|t| ctx.catalog.panels_by_name.get(&t.to_lowercase()));
@@ -1202,8 +1202,11 @@ pub fn enrich_scene_from_ir(
         }
     }
 
-    // Inspect IR diagnostics for lossy signals
-    let mut unattributed_reasons: BTreeMap<String, (String, String, usize)> = BTreeMap::new();
+    // Inspect IR diagnostics for lossy signals:
+    // - `summary_by_reason` holds per-reason total floors from `BIMCRAFT_LOSSY_SUMMARY.metrics.by_reason`.
+    // - `direct_unattributed` counts individual unattributed lossy diagnostics (no matching scene element).
+    let mut summary_by_reason: BTreeMap<String, (String, String, usize)> = BTreeMap::new();
+    let mut direct_unattributed: BTreeMap<String, (String, String, usize)> = BTreeMap::new();
     let mut summary_reported_count: usize = 0;
 
     if let Some(diags) = ir_doc.get("diagnostics").and_then(Value::as_array) {
@@ -1252,7 +1255,7 @@ pub fn enrich_scene_from_ir(
                         for (rk, rv) in by_r {
                             let c = rv.as_u64().unwrap_or(0) as usize;
                             if c > 0 {
-                                let entry = unattributed_reasons
+                                let entry = summary_by_reason
                                     .entry(rk.clone())
                                     .or_insert_with(|| (humanize_lossy_code(rk), message.clone(), 0));
                                 entry.2 = entry.2.max(c);
@@ -1287,7 +1290,7 @@ pub fn enrich_scene_from_ir(
                     lossy_by_key.entry(sk).or_default().push(rec.clone());
                 }
             } else if !code.eq_ignore_ascii_case("BIMCRAFT_LOSSY_SUMMARY") {
-                let entry = unattributed_reasons
+                let entry = direct_unattributed
                     .entry(code.clone())
                     .or_insert_with(|| (rec.reason.clone(), rec.detail.clone(), 0));
                 entry.2 += 1;
@@ -1382,8 +1385,14 @@ pub fn enrich_scene_from_ir(
     }
 
     // Build top-level `lossy_summary`
-    let mut reason_buckets: BTreeMap<String, (String, String, Vec<String>, usize)> =
-        BTreeMap::new();
+    struct ReasonBucket {
+        label: String,
+        detail: String,
+        keys: Vec<String>,
+        direct_unattributed: usize,
+        summary_floor: usize,
+    }
+    let mut reason_buckets: BTreeMap<String, ReasonBucket> = BTreeMap::new();
     let mut all_element_keys: Vec<String> = Vec::new();
 
     for (sk, recs) in &lossy_by_key {
@@ -1400,36 +1409,71 @@ pub fn enrich_scene_from_ir(
             }
             let entry = reason_buckets
                 .entry(bucket_key)
-                .or_insert_with(|| (r.reason.clone(), r.detail.clone(), Vec::new(), 0));
-            if entry.1.is_empty() && !r.detail.is_empty() {
-                entry.1 = r.detail.clone();
+                .or_insert_with(|| ReasonBucket {
+                    label: r.reason.clone(),
+                    detail: r.detail.clone(),
+                    keys: Vec::new(),
+                    direct_unattributed: 0,
+                    summary_floor: 0,
+                });
+            if entry.detail.is_empty() && !r.detail.is_empty() {
+                entry.detail = r.detail.clone();
             }
-            entry.2.push(sk.clone());
-            entry.3 = entry.2.len();
+            entry.keys.push(sk.clone());
         }
     }
-    for (code, (label, detail, cnt)) in unattributed_reasons {
+    for (code, (label, detail, cnt)) in direct_unattributed {
         let entry = reason_buckets
             .entry(code)
-            .or_insert_with(|| (label, detail, Vec::new(), 0));
-        entry.3 = entry.3.max(cnt);
+            .or_insert_with(|| ReasonBucket {
+                label,
+                detail: detail.clone(),
+                keys: Vec::new(),
+                direct_unattributed: 0,
+                summary_floor: 0,
+            });
+        if entry.detail.is_empty() && !detail.is_empty() {
+            entry.detail = detail;
+        }
+        entry.direct_unattributed += cnt;
+    }
+    for (code, (label, detail, floor)) in summary_by_reason {
+        let entry = reason_buckets
+            .entry(code)
+            .or_insert_with(|| ReasonBucket {
+                label,
+                detail: detail.clone(),
+                keys: Vec::new(),
+                direct_unattributed: 0,
+                summary_floor: 0,
+            });
+        if entry.detail.is_empty() && !detail.is_empty() {
+            entry.detail = detail;
+        }
+        entry.summary_floor = entry.summary_floor.max(floor);
     }
 
+    let mut unattributed_total = 0usize;
     let reasons_json: Vec<Value> = reason_buckets
         .into_iter()
-        .map(|(code, (label, detail, keys, count))| {
+        .map(|(code, b)| {
             let clean_code = code.strip_prefix("LOSSY:").unwrap_or(&code).to_string();
+            let extra_unattrib = b
+                .direct_unattributed
+                .max(b.summary_floor.saturating_sub(b.keys.len()));
+            unattributed_total += extra_unattrib;
+            let count = b.keys.len() + extra_unattrib;
             json!({
                 "code": clean_code,
-                "label": label,
-                "detail": detail,
-                "count": count.max(keys.len()),
-                "element_keys": keys,
+                "label": b.label,
+                "detail": b.detail,
+                "count": count,
+                "element_keys": b.keys,
             })
         })
         .collect();
 
-    let count = all_element_keys.len().max(summary_reported_count);
+    let count = (all_element_keys.len() + unattributed_total).max(summary_reported_count);
     let summary = json!({
         "count": count,
         "element_keys": all_element_keys,
@@ -1442,10 +1486,16 @@ pub fn enrich_scene_from_ir(
 
 /// Merge `lossy_summary` objects across federated sources in `build_combined_scene_json`.
 pub fn merge_lossy_summaries<'a>(scenes: impl IntoIterator<Item = &'a Value>) -> Value {
+    struct MergeReasonBucket {
+        label: String,
+        detail: String,
+        keys: Vec<String>,
+        unattributed_sum: usize,
+    }
     let mut element_keys: Vec<String> = Vec::new();
     let mut seen_keys: HashSet<String> = HashSet::new();
     let mut total_unattributed_floor = 0usize;
-    let mut by_reason: BTreeMap<String, (String, String, Vec<String>, usize)> = BTreeMap::new();
+    let mut by_reason: BTreeMap<String, MergeReasonBucket> = BTreeMap::new();
 
     for sc in scenes {
         let Some(ls) = sc.get("lossy_summary").and_then(Value::as_object) else {
@@ -1468,40 +1518,46 @@ pub fn merge_lossy_summaries<'a>(scenes: impl IntoIterator<Item = &'a Value>) ->
                 let detail = text(r, "detail").unwrap_or_default();
                 let rkeys = collect_string_array(r.get("element_keys"));
                 let rcnt = r.get("count").and_then(Value::as_u64).unwrap_or(0) as usize;
+                let src_unattrib = rcnt.saturating_sub(rkeys.len());
                 let entry = by_reason
                     .entry(format!("{}::{}", code, label))
-                    .or_insert_with(|| (label, detail.clone(), Vec::new(), 0));
-                if entry.1.is_empty() && !detail.is_empty() {
-                    entry.1 = detail;
+                    .or_insert_with(|| MergeReasonBucket {
+                        label,
+                        detail: detail.clone(),
+                        keys: Vec::new(),
+                        unattributed_sum: 0,
+                    });
+                if entry.detail.is_empty() && !detail.is_empty() {
+                    entry.detail = detail;
                 }
-                let prev_len = entry.2.len();
                 for rk in rkeys {
-                    if !entry.2.contains(&rk) {
-                        entry.2.push(rk);
+                    if !entry.keys.contains(&rk) {
+                        entry.keys.push(rk);
                     }
                 }
-                let added = entry.2.len() - prev_len;
-                let unattrib = rcnt.saturating_sub(added);
-                entry.3 = (entry.3 + unattrib).max(entry.2.len());
+                entry.unattributed_sum += src_unattrib;
             }
         }
     }
 
+    let mut max_reason_count = 0usize;
     let reasons_json: Vec<Value> = by_reason
         .into_iter()
-        .map(|(k, (label, detail, keys, count))| {
+        .map(|(k, b)| {
             let code = k.split("::").next().unwrap_or("LOSSY_ELEMENT");
+            let count = b.keys.len() + b.unattributed_sum;
+            max_reason_count = max_reason_count.max(count);
             json!({
                 "code": code,
-                "label": label,
-                "detail": detail,
-                "count": count.max(keys.len()),
-                "element_keys": keys,
+                "label": b.label,
+                "detail": b.detail,
+                "count": count,
+                "element_keys": b.keys,
             })
         })
         .collect();
 
-    let count = element_keys.len() + total_unattributed_floor;
+    let count = (element_keys.len() + total_unattributed_floor).max(max_reason_count);
     let mut out = Map::new();
     out.insert("count".into(), json!(count));
     out.insert("element_keys".into(), json!(element_keys));
@@ -1810,5 +1866,96 @@ mod tests {
         assert!(keys.contains(&"wall/W_ExtLossy"));
         assert!(keys.contains(&"fi/Arch_1"));
         assert!(!keys.contains(&"wall/W_Clean"));
+    }
+
+    #[test]
+    fn merge_lossy_summaries_preserves_attributed_and_unattributed_reason_counts() {
+        let s1 = json!({
+            "lossy_summary": {
+                "count": 3,
+                "element_keys": ["a::w1"],
+                "reasons": [
+                    {
+                        "code": "BIMCRAFT_CURTAIN_SIMPLIFIED",
+                        "label": "Curtain wall simplified",
+                        "detail": "Mixed mullions collapsed",
+                        "count": 3,
+                        "element_keys": ["a::w1"]
+                    }
+                ]
+            }
+        });
+        let single_merged = merge_lossy_summaries([&s1]);
+        assert_eq!(single_merged["count"], 3);
+        assert_eq!(single_merged["reasons"][0]["count"], 3);
+
+        let s2 = json!({
+            "lossy_summary": {
+                "count": 4,
+                "element_keys": ["b::w1", "b::w2"],
+                "reasons": [
+                    {
+                        "code": "BIMCRAFT_CURTAIN_SIMPLIFIED",
+                        "label": "Curtain wall simplified",
+                        "detail": "Mixed mullions collapsed",
+                        "count": 4,
+                        "element_keys": ["b::w1", "b::w2"]
+                    }
+                ]
+            }
+        });
+        let two_merged = merge_lossy_summaries([&s1, &s2]);
+        assert_eq!(two_merged["count"], 7);
+        assert_eq!(two_merged["reasons"][0]["count"], 7);
+        assert_eq!(
+            two_merged["reasons"][0]["element_keys"].as_array().unwrap().len(),
+            3
+        );
+    }
+
+    #[test]
+    fn unattributed_lossy_diagnostics_without_summary_still_increment_top_count() {
+        let ir = json!({
+            "schema_version": "0.4",
+            "units": "mm",
+            "elements": [
+                { "kind": "level", "sync_key": "lvl/L1", "name": "Level 1", "elevation": 0.0 },
+                {
+                    "kind": "wall",
+                    "sync_key": "wall/W1",
+                    "level": "Level 1",
+                    "height": 3000.0,
+                    "curve": { "type": "line", "start": [0, 0, 0], "end": [3000, 0, 0] }
+                }
+            ],
+            "diagnostics": [
+                {
+                    "filter": "bimmux-bimcraft",
+                    "level": "warn",
+                    "code": "BIMCRAFT_CURTAIN_EDITS_DROPPED",
+                    "message": "Curtain wall manual edits dropped",
+                    "metrics": {}
+                },
+                {
+                    "filter": "bimmux-bimcraft",
+                    "level": "warn",
+                    "code": "BIMCRAFT_FORM_CURVE_TESSELLATED",
+                    "message": "Unplaced family arc tessellated",
+                    "metrics": { "family": "UnplacedFamily", "form_id": "f1" }
+                }
+            ]
+        });
+
+        let opts = SceneOptions::default();
+        let mut scene = ir_to_viewer_scene(&ir, None, None, &opts);
+        enrich_scene_from_ir(&mut scene, &ir, None, &opts);
+
+        let ls = &scene["lossy_summary"];
+        assert_eq!(ls["count"], 2);
+        assert_eq!(ls["element_keys"].as_array().unwrap().len(), 0);
+        assert_eq!(ls["reasons"].as_array().unwrap().len(), 2);
+
+        let merged = merge_lossy_summaries([&scene]);
+        assert_eq!(merged["count"], 2);
     }
 }

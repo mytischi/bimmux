@@ -469,6 +469,7 @@ export function PropertiesPanel({
 
         {modelCurtainAudit.subparts.length > 0 ? (
           <CurtainAuditSection
+            key="cw:model"
             title={t("cw.modelBreakdown")}
             gridLabel={t("cw.wallsCount", { n: modelCurtainAudit.wallCount })}
             hint={t("cw.pickHint")}
@@ -869,6 +870,7 @@ export function PropertiesPanel({
 
         {wallAudit.subparts.length > 0 ? (
           <CurtainAuditSection
+            key={`cw:${el.sync_key}`}
             title={t("cw.wallBreakdown")}
             gridLabel={gridLabel}
             subparts={wallAudit.subparts}
@@ -1095,6 +1097,7 @@ export function PropertiesPanel({
       {/* Curtain wall sub-part filter & breakdown */}
       {wallCurtainAudit && wallCurtainAudit.subparts.length > 0 ? (
         <CurtainAuditSection
+          key={`cw:${el.sync_key}`}
           title={t("cw.wallBreakdown")}
           gridLabel={
             el.curtain_breakdown

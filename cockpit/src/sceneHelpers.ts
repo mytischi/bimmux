@@ -186,7 +186,8 @@ export function analyzeLossyScene(
   };
 
   let summaryCountFloor = precomputed?.count ?? 0;
-  const unattributedReasons = new Map<string, { code: string; label: string; detail: string; count: number }>();
+  const directUnattributed = new Map<string, { code: string; label: string; detail: string; count: number }>();
+  const summaryByReason = new Map<string, { code: string; label: string; detail: string; floor: number }>();
 
   for (const d of diagnostics || []) {
     const code = typeof d?.code === "string" ? d.code.trim() : "";
@@ -221,12 +222,12 @@ export function analyzeLossyScene(
           for (const [rk, rv] of Object.entries(byR as Record<string, unknown>)) {
             const c = Number(rv);
             if (Number.isFinite(c) && c > 0) {
-              const prev = unattributedReasons.get(rk);
-              unattributedReasons.set(rk, {
+              const prev = summaryByReason.get(rk);
+              summaryByReason.set(rk, {
                 code: rk,
                 label: humanizeLossyCode(rk),
                 detail: prev?.detail || msg,
-                count: Math.max(prev?.count ?? 0, c),
+                floor: Math.max(prev?.floor ?? 0, c),
               });
             }
           }
@@ -247,8 +248,8 @@ export function analyzeLossyScene(
     if (matched.size > 0) {
       for (const sk of matched) addForElement(sk, item);
     } else if (code.toUpperCase() !== "BIMCRAFT_LOSSY_SUMMARY") {
-      const prev = unattributedReasons.get(code);
-      unattributedReasons.set(code, {
+      const prev = directUnattributed.get(code);
+      directUnattributed.set(code, {
         code,
         label: item.reason,
         detail: prev?.detail || detail,
@@ -261,22 +262,23 @@ export function analyzeLossyScene(
   if (precomputed) {
     for (const r of precomputed.reasons || []) {
       const rKeys = Array.isArray(r.element_keys) ? r.element_keys : [];
-      if (rKeys.length > 0) {
-        for (const sk of rKeys) {
-          addForElement(sk, {
-            code: r.code || "LOSSY_ELEMENT",
-            reason: r.label || humanizeLossyCode(r.code || ""),
-            ...(r.detail ? { detail: r.detail } : {}),
-          });
-        }
-      } else if (r.count > 0) {
-        const key = r.code || r.label;
-        const prev = unattributedReasons.get(key);
-        unattributedReasons.set(key, {
-          code: r.code || "LOSSY_ELEMENT",
-          label: r.label || humanizeLossyCode(r.code || ""),
+      const rCode = r.code || "LOSSY_ELEMENT";
+      const rLabel = r.label || humanizeLossyCode(rCode);
+      for (const sk of rKeys) {
+        addForElement(sk, {
+          code: rCode,
+          reason: rLabel,
+          ...(r.detail ? { detail: r.detail } : {}),
+        });
+      }
+      if (r.count > 0) {
+        const key = rCode === "LOSSY_ELEMENT" ? `LOSSY:${rLabel}` : rCode;
+        const prev = summaryByReason.get(key);
+        summaryByReason.set(key, {
+          code: rCode,
+          label: rLabel,
           detail: prev?.detail || r.detail || "",
-          count: Math.max(prev?.count ?? 0, r.count),
+          floor: Math.max(prev?.floor ?? 0, r.count),
         });
       }
     }
@@ -289,7 +291,14 @@ export function analyzeLossyScene(
 
   const bucketMap = new Map<
     string,
-    { code: string; label: string; detail: string; keys: Set<string>; count: number }
+    {
+      code: string;
+      label: string;
+      detail: string;
+      keys: Set<string>;
+      directUnattributed: number;
+      summaryFloor: number;
+    }
   >();
 
   for (const [sk, items] of byElementKey.entries()) {
@@ -302,17 +311,17 @@ export function analyzeLossyScene(
           label: it.reason,
           detail: it.detail || "",
           keys: new Set<string>(),
-          count: 0,
+          directUnattributed: 0,
+          summaryFloor: 0,
         };
         bucketMap.set(bKey, b);
       }
       if (!b.detail && it.detail) b.detail = it.detail;
       b.keys.add(sk);
-      b.count = b.keys.size;
     }
   }
 
-  for (const [, u] of unattributedReasons.entries()) {
+  for (const [, u] of directUnattributed.entries()) {
     const bKey = u.code === "LOSSY_ELEMENT" ? `LOSSY:${u.label}` : u.code;
     let b = bucketMap.get(bKey);
     if (!b) {
@@ -321,27 +330,55 @@ export function analyzeLossyScene(
         label: u.label,
         detail: u.detail,
         keys: new Set<string>(),
-        count: u.count,
+        directUnattributed: u.count,
+        summaryFloor: 0,
       };
       bucketMap.set(bKey, b);
     } else {
-      b.count = Math.max(b.count, u.count);
+      b.directUnattributed += u.count;
       if (!b.detail && u.detail) b.detail = u.detail;
     }
   }
 
+  for (const [, s] of summaryByReason.entries()) {
+    const bKey = s.code === "LOSSY_ELEMENT" ? `LOSSY:${s.label}` : s.code;
+    let b = bucketMap.get(bKey);
+    if (!b) {
+      b = {
+        code: s.code,
+        label: s.label,
+        detail: s.detail,
+        keys: new Set<string>(),
+        directUnattributed: 0,
+        summaryFloor: s.floor,
+      };
+      bucketMap.set(bKey, b);
+    } else {
+      b.summaryFloor = Math.max(b.summaryFloor, s.floor);
+      if (!b.detail && s.detail) b.detail = s.detail;
+    }
+  }
+
   const elementKeys = Array.from(byElementKey.keys()).sort();
+  let unattributedTotal = 0;
   const reasons: LossyReasonGroup[] = Array.from(bucketMap.values())
-    .map((b) => ({
-      code: b.code,
-      label: b.label,
-      ...(b.detail ? { detail: b.detail } : {}),
-      count: Math.max(b.count, b.keys.size),
-      element_keys: Array.from(b.keys).sort(),
-    }))
+    .map((b) => {
+      const extraUnattrib = Math.max(
+        b.directUnattributed,
+        Math.max(0, b.summaryFloor - b.keys.size)
+      );
+      unattributedTotal += extraUnattrib;
+      return {
+        code: b.code,
+        label: b.label,
+        ...(b.detail ? { detail: b.detail } : {}),
+        count: b.keys.size + extraUnattrib,
+        element_keys: Array.from(b.keys).sort(),
+      };
+    })
     .sort((a, b) => b.count - a.count || a.label.localeCompare(b.label));
 
-  const count = Math.max(elementKeys.length, summaryCountFloor);
+  const count = Math.max(elementKeys.length + unattributedTotal, summaryCountFloor);
   return { count, elementKeys, reasons, byElementKey };
 }
 

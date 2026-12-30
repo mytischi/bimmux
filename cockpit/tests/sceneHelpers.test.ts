@@ -134,3 +134,52 @@ test("aggregateCurtainAudit and filterCurtainSubparts count and filter mullions 
   assert.equal(filterCurtainSubparts(subparts, "panel", "Panel_Glass", "").length, 1);
   assert.equal(filterCurtainSubparts(subparts, "all", null, "(1, 0)").length, 2);
 });
+
+test("analyzeLossyScene surfaces unattributed diagnostics without BIMCRAFT_LOSSY_SUMMARY", () => {
+  const elements: SceneElement[] = [
+    { sync_key: "wall/W_Clean", kind: "wall" },
+  ];
+  const diagnostics: SceneDiagnostic[] = [
+    {
+      filter: "bimmux-bimcraft",
+      level: "warn",
+      code: "BIMCRAFT_CURTAIN_EDITS_DROPPED",
+      message: "Curtain wall manual edits dropped",
+      metrics: {},
+    },
+    {
+      filter: "bimmux-bimcraft",
+      level: "warn",
+      code: "BIMCRAFT_FORM_CURVE_TESSELLATED",
+      message: "Family UnplacedArc tessellated",
+      metrics: { family: "UnplacedArc", form_id: "f1" },
+    },
+  ];
+
+  const res = analyzeLossyScene(elements, diagnostics);
+  assert.equal(res.count, 2);
+  assert.deepEqual(res.elementKeys, []);
+  assert.equal(res.reasons.length, 2);
+});
+
+test("analyzeLossyScene preserves mixed attributed and unattributed counts from precomputed summary", () => {
+  const elements: SceneElement[] = [
+    { sync_key: "wall/CW_1", kind: "wall", type_name: "CW_Standard" },
+  ];
+  const res = analyzeLossyScene(elements, [], {
+    count: 3,
+    element_keys: ["wall/CW_1"],
+    reasons: [
+      {
+        code: "BIMCRAFT_CURTAIN_SIMPLIFIED",
+        label: "Curtain wall simplified",
+        count: 3,
+        element_keys: ["wall/CW_1"],
+      },
+    ],
+  });
+  assert.equal(res.count, 3);
+  assert.deepEqual(res.elementKeys, ["wall/CW_1"]);
+  assert.equal(res.reasons.length, 1);
+  assert.equal(res.reasons[0].count, 3);
+});
