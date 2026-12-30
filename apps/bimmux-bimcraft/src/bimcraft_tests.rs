@@ -8720,6 +8720,25 @@ fn arc244_lossy_tags_and_grouped_summary_diagnostic_schema_valid() {
     assert_lossy("c-ell", "BIMCRAFT_FORM_CURVE_TESSELLATED");
     assert_lossy("c-sw", "BIMCRAFT_FAMILY_PARAMETRIC_DROPPED");
 
+    // When BIMCRAFT_FORM_CURVE_TESSELLATED is emitted (F_Ellipse), raw un-chained / elliptical
+    // `curves` must NOT be attached onto the tessellated `polygon_extrusion` form.
+    let f_ell_def = ir["family_definitions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["name"] == "F_Ellipse")
+        .expect("F_Ellipse definition present");
+    let f_ell_form = &f_ell_def["parametric"]["forms"][0];
+    assert_eq!(f_ell_form["kind"], "polygon_extrusion");
+    assert!(
+        f_ell_form.get("curves").is_none(),
+        "tessellated elliptical polygon_extrusion must not attach raw curves: {f_ell_form:?}"
+    );
+    assert!(
+        f_ell_form["profile"].as_array().is_some_and(|p| p.len() >= 12),
+        "tessellated elliptical polygon_extrusion must retain tessellated profile"
+    );
+
     // Exactly one grouped BIMCRAFT_LOSSY_SUMMARY diagnostic with exact counts
     let diags = ir["diagnostics"].as_array().unwrap();
     let summaries: Vec<&Value> = diags

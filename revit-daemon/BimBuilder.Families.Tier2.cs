@@ -929,10 +929,73 @@ namespace Bimmux.RevitDaemon
             };
         }
 
+        internal enum RevitArcBuildKind
+        {
+            Invalid,
+            LineFallback,
+            Arc
+        }
+
         /// <summary>
-        /// Exact signed area (mm^2) of a closed 2D curve loop made of lines and circular arcs
-        /// via Green's theorem: polygonal chord shoelace plus exact circular segment areas
-        /// <c>0.5 * R^2 * (theta - sin(theta))</c>. Positive = CCW, negative = CW.
+        /// Pure-managed decision helper for Revit <c>CurveArray</c> construction: classifies an
+        /// evaluated 2D circular arc as <see cref="RevitArcBuildKind.Arc"/> (safe for
+        /// <c>Arc.Create(p0, p1, pm)</c>), <see cref="RevitArcBuildKind.LineFallback"/> (chord
+        /// exceeds <paramref name="shortTolMm"/> so <c>Line.CreateBound(p0, p1)</c> is valid,
+        /// but either sub-chord is &lt;= <paramref name="shortTolMm"/> or the arc is near-collinear),
+        /// or <see cref="RevitArcBuildKind.Invalid"/> (non-finite or chord &lt;= <paramref name="shortTolMm"/>).
+        /// </summary>
+        internal static RevitArcBuildKind ClassifyArcForRevit(
+            double su, double sv,
+            double mu, double mv,
+            double eu, double ev,
+            double shortTolMm,
+            out string error)
+        {
+            error = null;
+            if (double.IsNaN(su) || double.IsInfinity(su) ||
+                double.IsNaN(sv) || double.IsInfinity(sv) ||
+                double.IsNaN(mu) || double.IsInfinity(mu) ||
+                double.IsNaN(mv) || double.IsInfinity(mv) ||
+                double.IsNaN(eu) || double.IsInfinity(eu) ||
+                double.IsNaN(ev) || double.IsInfinity(ev))
+            {
+                error = "arc contains non-finite coordinates";
+                return RevitArcBuildKind.Invalid;
+            }
+
+            double dx = eu - su;
+            double dy = ev - sv;
+            double chord = Math.Sqrt(dx * dx + dy * dy);
+            if (chord <= shortTolMm)
+            {
+                error = $"arc chord ({chord:F3} mm) is shorter than ShortCurveTolerance ({shortTolMm:F3} mm)";
+                return RevitArcBuildKind.Invalid;
+            }
+
+            double dStartMid = Math.Sqrt((mu - su) * (mu - su) + (mv - sv) * (mv - sv));
+            double dMidEnd = Math.Sqrt((eu - mu) * (eu - mu) + (ev - mv) * (ev - mv));
+            if (dStartMid <= shortTolMm || dMidEnd <= shortTolMm)
+            {
+                return RevitArcBuildKind.LineFallback;
+            }
+
+            if (!ValidateArcSegment2D(
+                su, sv, mu, mv, eu, ev,
+                minChordMm: shortTolMm,
+                minSagittaMm: Math.Max(1e-3, shortTolMm * 0.1),
+                out _, out _, out bool isCollinear, out error))
+            {
+                return RevitArcBuildKind.Invalid;
+            }
+
+            return isCollinear ? RevitArcBuildKind.LineFallback : RevitArcBuildKind.Arc;
+        }
+
+        /// <summary>
+        /// Exact signed area (mm^2) of a closed 2D curve loop made of lines, circular arcs,
+        /// and elliptical arcs via Green's theorem: polygonal chord shoelace plus exact circular
+        /// segment areas <c>0.5 * R^2 * (theta - sin(theta))</c> and elliptical segment areas
+        /// <c>0.5 * Rx * Ry * (dTheta - sin(dTheta))</c>. Positive = CCW, negative = CW.
         /// </summary>
         internal static double ComputeExactCurveLoopSignedAreaMm2(IReadOnlyList<EvaluatedSketchCurve2D> loop)
         {
@@ -952,6 +1015,14 @@ namespace Bimmux.RevitDaemon
                     {
                         double theta = sweepDeg * Math.PI / 180.0;
                         area += 0.5 * r * r * (theta - Math.Sin(theta));
+                    }
+                }
+                else if (c.Kind == "elliptical_arc" && c.RxMm > 0.0 && c.RyMm > 0.0)
+                {
+                    double dTheta = (c.EndDeg - c.StartDeg) * Math.PI / 180.0;
+                    if (!double.IsNaN(dTheta) && !double.IsInfinity(dTheta) && Math.Abs(dTheta) > 1e-9)
+                    {
+                        area += 0.5 * c.RxMm * c.RyMm * (dTheta - Math.Sin(dTheta));
                     }
                 }
             }
@@ -5912,14 +5983,14 @@ namespace Bimmux.RevitDaemon
                     XYZ pm = mapPt(c.MidU, c.MidV);
                     if (p0.DistanceTo(p1) <= shortTol)
                         throw new InvalidOperationException($"Degenerate {formLabel} arc chord shorter than ShortCurveTolerance.");
-                    if (!ParametricFormulaEngine.ValidateArcSegment2D(
+                    var arcKind = ParametricFormulaEngine.ClassifyArcForRevit(
                         c.StartU, c.StartV, c.MidU, c.MidV, c.EndU, c.EndV,
-                        minChordMm: shortTolMm, minSagittaMm: Math.Max(1e-3, shortTolMm * 0.1),
-                        out _, out _, out bool isCollinear, out string arcErr))
-                    {
+                        shortTolMm, out string arcErr);
+                    if (arcKind == ParametricFormulaEngine.RevitArcBuildKind.Invalid)
                         throw new InvalidOperationException($"Invalid {formLabel} arc segment: {arcErr}");
-                    }
-                    if (isCollinear || p0.DistanceTo(pm) <= shortTol || p1.DistanceTo(pm) <= shortTol)
+                    if (arcKind == ParametricFormulaEngine.RevitArcBuildKind.LineFallback
+                        || p0.DistanceTo(pm) <= shortTol
+                        || p1.DistanceTo(pm) <= shortTol)
                     {
                         ca.Append(Line.CreateBound(p0, p1));
                     }

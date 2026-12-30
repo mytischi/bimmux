@@ -304,5 +304,118 @@ namespace Bimmux.RevitDaemon.Tests
                     $"Explicitly mirrored hosted door with facing=({fx},{fy}) must produce left-handed hand=({lhX},{lhY})");
             }
         }
+
+        [Fact]
+        public void EllipticalArcLoops_ComputeExactSignedAreaAndEvaluateFullAndPartialEllipses()
+        {
+            var vars = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+
+            // 1. Full 360-deg rotated ellipse (rx=200, ry=100, rot=30 deg) extruded 0..500 mm:
+            //    split into two 180-deg halves must NOT be rejected as zero-area and must match pi*rx*ry exactly.
+            var fullEllipseFd = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["id"] = "ellipse_full",
+                ["kind"] = "polygon_extrusion",
+                ["plane"] = "xy",
+                ["from"] = 0.0,
+                ["to"] = 500.0,
+                ["curves"] = new List<object>
+                {
+                    new Dictionary<string, object>
+                    {
+                        ["type"] = "elliptical_arc",
+                        ["center"] = new List<object> { 50.0, -30.0 },
+                        ["rx"] = 200.0,
+                        ["ry"] = 100.0,
+                        ["rotation_deg"] = 30.0,
+                        ["start_deg"] = 0.0,
+                        ["end_deg"] = 360.0
+                    }
+                }
+            };
+            Assert.True(ParametricFormulaEngine.TryEvaluatePolygonExtrusion(fullEllipseFd, vars, out var evalFull));
+            Assert.True(evalFull.HasExactCurves);
+            Assert.Single(evalFull.CurveLoops);
+            Assert.Equal(2, evalFull.CurveLoops[0].Count);
+            double fullArea = ParametricFormulaEngine.ComputeExactCurveLoopSignedAreaMm2(evalFull.CurveLoops[0]);
+            Assert.Equal(Math.PI * 200.0 * 100.0, fullArea, 2);
+            Assert.True(ParametricFormulaEngine.TryComputeExtrusionAreaAndVolumeMm(evalFull, out double netFull, out double volFull));
+            Assert.Equal(Math.PI * 200.0 * 100.0, netFull, 2);
+            Assert.Equal(Math.PI * 200.0 * 100.0 * 500.0, volFull, 0);
+
+            // 2. Line + partial elliptical arc loop: rectangle [0..400] x [0..200] with elliptical right cap
+            //    (center=(400,100), rx=80, ry=100, start_deg=-90, end_deg=90 -> +0.5*pi*80*100).
+            var partialEllipseFd = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["id"] = "ellipse_cap",
+                ["kind"] = "polygon_extrusion",
+                ["plane"] = "xy",
+                ["from"] = 0.0,
+                ["to"] = 1000.0,
+                ["curves"] = new List<object>
+                {
+                    new Dictionary<string, object> { ["type"] = "line", ["start"] = new List<object> { 0.0, 0.0 }, ["end"] = new List<object> { 400.0, 0.0 } },
+                    new Dictionary<string, object>
+                    {
+                        ["type"] = "elliptical_arc",
+                        ["center"] = new List<object> { 400.0, 100.0 },
+                        ["rx"] = 80.0,
+                        ["ry"] = 100.0,
+                        ["start_deg"] = -90.0,
+                        ["end_deg"] = 90.0
+                    },
+                    new Dictionary<string, object> { ["type"] = "line", ["start"] = new List<object> { 400.0, 200.0 }, ["end"] = new List<object> { 0.0, 200.0 } },
+                    new Dictionary<string, object> { ["type"] = "line", ["start"] = new List<object> { 0.0, 200.0 }, ["end"] = new List<object> { 0.0, 0.0 } }
+                }
+            };
+            Assert.True(ParametricFormulaEngine.TryEvaluatePolygonExtrusion(partialEllipseFd, vars, out var evalPartial));
+            Assert.True(evalPartial.HasExactCurves);
+            Assert.Single(evalPartial.CurveLoops);
+            Assert.Equal(4, evalPartial.CurveLoops[0].Count);
+            double expectedPartialArea = 400.0 * 200.0 + 0.5 * Math.PI * 80.0 * 100.0;
+            Assert.Equal(expectedPartialArea, ParametricFormulaEngine.ComputeExactCurveLoopSignedAreaMm2(evalPartial.CurveLoops[0]), 2);
+            Assert.True(ParametricFormulaEngine.TryComputeExtrusionAreaAndVolumeMm(evalPartial, out double netPartial, out double volPartial));
+            Assert.Equal(expectedPartialArea, netPartial, 2);
+            Assert.Equal(expectedPartialArea * 1000.0, volPartial, 0);
+        }
+
+        [Fact]
+        public void ClassifyArcForRevit_ValidShortChordFilletArcFallsBackToLineInsteadOfThrowing()
+        {
+            // Revit ShortCurveTolerance = 1/384 ft ~= 0.79375 mm
+            const double revitShortTolMm = 304.8 / 384.0;
+
+            // R = 1.0 mm 90-deg fillet: chord = sqrt(2) ~= 1.414 mm (> 0.794 mm),
+            // but sub-chords d(start, mid) = d(mid, end) = 2*sin(22.5 deg) ~= 0.765 mm (<= 0.794 mm).
+            // Must cleanly classify as LineFallback (Line.CreateBound) instead of Invalid/throwing!
+            double midCoord = Math.Sqrt(0.5);
+            var filletKind = ParametricFormulaEngine.ClassifyArcForRevit(
+                1.0, 0.0, midCoord, midCoord, 0.0, 1.0,
+                revitShortTolMm, out string filletErr);
+            Assert.Equal(ParametricFormulaEngine.RevitArcBuildKind.LineFallback, filletKind);
+            Assert.Null(filletErr);
+
+            // Near-collinear micro-sagitta arc with long chord -> LineFallback
+            var colKind = ParametricFormulaEngine.ClassifyArcForRevit(
+                0.0, 0.0, 50.0, 0.001, 100.0, 0.0,
+                revitShortTolMm, out string colErr);
+            Assert.Equal(ParametricFormulaEngine.RevitArcBuildKind.LineFallback, colKind);
+            Assert.Null(colErr);
+
+            // Normal R = 50 mm 90-deg arc -> native Revit Arc
+            double s50 = 50.0 * Math.Sqrt(0.5);
+            var normalKind = ParametricFormulaEngine.ClassifyArcForRevit(
+                50.0, 0.0, s50, s50, 0.0, 50.0,
+                revitShortTolMm, out string normalErr);
+            Assert.Equal(ParametricFormulaEngine.RevitArcBuildKind.Arc, normalKind);
+            Assert.Null(normalErr);
+
+            // Chord itself <= ShortCurveTolerance -> Invalid
+            var tinyKind = ParametricFormulaEngine.ClassifyArcForRevit(
+                0.0, 0.0, 0.25, 0.1, 0.5, 0.0,
+                revitShortTolMm, out string tinyErr);
+            Assert.Equal(ParametricFormulaEngine.RevitArcBuildKind.Invalid, tinyKind);
+            Assert.Contains("ShortCurveTolerance", tinyErr, StringComparison.OrdinalIgnoreCase);
+        }
     }
 }

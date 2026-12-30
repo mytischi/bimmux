@@ -5081,16 +5081,21 @@ fn extract_parametric_family_spec(
                             fo.insert("void_loops".to_string(), Value::Array(vl_json));
                         }
                     }
-                } else if let Some(ref curves_arr) = exact_curves {
-                    if s_idx == 0 {
-                        if extracted.used_arc_or_circle || multi || custom_plane_guid.is_some() {
-                            fo.insert("curves".to_string(), Value::Array(curves_arr.clone()));
+                } else if !extracted.used_arc_or_circle {
+                    // Only attach fallback `exact_curves` for straight-line multi-solid / custom-plane
+                    // sketches; never attach raw un-chained or non-circular curves when
+                    // `BIMCRAFT_FORM_CURVE_TESSELLATED` was emitted.
+                    if let Some(ref curves_arr) = exact_curves {
+                        if s_idx == 0 {
+                            if multi || custom_plane_guid.is_some() {
+                                fo.insert("curves".to_string(), Value::Array(curves_arr.clone()));
+                            }
+                        } else {
+                            fo.insert(
+                                "curves_merged_into".to_string(),
+                                json!(format!("{}_0", form_id)),
+                            );
                         }
-                    } else {
-                        fo.insert(
-                            "curves_merged_into".to_string(),
-                            json!(format!("{}_0", form_id)),
-                        );
                     }
                 }
                 fo.insert("from".to_string(), json!(f_expr));
