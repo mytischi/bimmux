@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Autodesk.Revit.DB;
@@ -19,6 +20,70 @@ namespace Bimmux.RevitDaemon
         public bool Retryable { get; set; }
         public Dictionary<string, object> ErrorContext { get; set; }
         public List<Dictionary<string, object>> Warnings { get; set; } = new List<Dictionary<string, object>>();
+
+        /// <summary>
+        /// Pure-managed helper merging application-level <c>FailuresProcessing</c> records into an
+        /// error <see cref="ExecutionOutcome"/> so rollback failures captured outside a single
+        /// <see cref="IFailuresPreprocessor"/> are never dropped.
+        /// </summary>
+        internal static ExecutionOutcome EnrichErrorOutcomeWithAppFailures(
+            BimmuxException classified,
+            FailureCollector appFailureCollector,
+            List<Dictionary<string, object>> warnings)
+        {
+            var ctx = classified.Context != null
+                ? new Dictionary<string, object>(classified.Context, StringComparer.Ordinal)
+                : null;
+            string errorMessage = classified.Message;
+
+            if (appFailureCollector != null && appFailureCollector.Count > 0)
+            {
+                bool isRollback = string.Equals(classified.ErrorCode, "REVIT_TRANSACTION_ROLLED_BACK", StringComparison.Ordinal);
+                var fallbackFailures = isRollback
+                    ? appFailureCollector.GetRollbackFailureDicts()
+                    : appFailureCollector.GetErrorRecords().Select(r => r.ToDictionary()).ToList();
+
+                if (fallbackFailures.Count > 0)
+                {
+                    ctx ??= new Dictionary<string, object>(StringComparer.Ordinal);
+                    List<Dictionary<string, object>> existingFailures = null;
+                    if (ctx.TryGetValue("failures", out var existingObj) && existingObj is List<Dictionary<string, object>> existingList)
+                        existingFailures = existingList;
+
+                    var merged = FailureCollector.MergeFailureDicts(existingFailures, fallbackFailures);
+                    ctx["failures"] = merged;
+
+                    if (isRollback &&
+                        (existingFailures == null || existingFailures.Count == 0) &&
+                        merged.Count > 0)
+                    {
+                        var msgs = new List<string>();
+                        foreach (var f in merged)
+                        {
+                            string m = JsonCodec.GetString(f, "message", string.Empty);
+                            if (!string.IsNullOrWhiteSpace(m))
+                                msgs.Add(m.Trim());
+                        }
+                        if (msgs.Count > 0)
+                        {
+                            string statusName = JsonCodec.GetString(ctx, "transaction_status", "RolledBack");
+                            errorMessage = $"Revit transaction {statusName}: {string.Join(" | ", msgs)}";
+                        }
+                    }
+                }
+            }
+
+            return new ExecutionOutcome
+            {
+                Ok = false,
+                ErrorCode = classified.ErrorCode,
+                ErrorMessage = errorMessage,
+                ErrorHint = classified.Hint,
+                Retryable = classified.Retryable,
+                ErrorContext = ctx,
+                Warnings = warnings ?? new List<Dictionary<string, object>>()
+            };
+        }
     }
 
     /// <summary>
@@ -295,6 +360,7 @@ namespace Bimmux.RevitDaemon
 
                 item.Started = true;
                 var warnings = new List<Dictionary<string, object>>();
+                var appFailureCollector = new FailureCollector();
                 try
                 {
                     if (item.SuppressDialogs)
@@ -306,14 +372,17 @@ namespace Bimmux.RevitDaemon
                         }
                     }
 
-                    var result = item.Action(app, warnings);
-                    item.Completed = true;
-                    item.Completion.TrySetResult(new ExecutionOutcome
+                    using (new FailuresProcessingScope(app?.Application, null, appFailureCollector))
                     {
-                        Ok = true,
-                        Result = result ?? new Dictionary<string, object>(StringComparer.Ordinal),
-                        Warnings = warnings
-                    });
+                        var result = item.Action(app, warnings);
+                        item.Completed = true;
+                        item.Completion.TrySetResult(new ExecutionOutcome
+                        {
+                            Ok = true,
+                            Result = result ?? new Dictionary<string, object>(StringComparer.Ordinal),
+                            Warnings = warnings
+                        });
+                    }
                 }
                 catch (GuardViolationException gex)
                 {
@@ -334,17 +403,9 @@ namespace Bimmux.RevitDaemon
                 {
                     item.Completed = true;
                     var classified = BimmuxException.Classify(ex);
-                    _registry.Log($"ERROR [{classified.ErrorCode}] UI execution failed: {ex}");
-                    item.Completion.TrySetResult(new ExecutionOutcome
-                    {
-                        Ok = false,
-                        ErrorCode = classified.ErrorCode,
-                        ErrorMessage = classified.Message,
-                        ErrorHint = classified.Hint,
-                        Retryable = classified.Retryable,
-                        ErrorContext = classified.Context,
-                        Warnings = warnings
-                    });
+                    var enrichedOutcome = ExecutionOutcome.EnrichErrorOutcomeWithAppFailures(classified, appFailureCollector, warnings);
+                    _registry.Log($"ERROR [{enrichedOutcome.ErrorCode}] UI execution failed: {ex}");
+                    item.Completion.TrySetResult(enrichedOutcome);
                 }
                 finally
                 {
@@ -611,21 +672,25 @@ namespace Bimmux.RevitDaemon
 
         /// <summary>
         /// Helper for M1 apply/mutation batches: executes inside a TransactionGroup with
-        /// automatic IFailuresPreprocessor warning suppression.
+        /// automatic IFailuresPreprocessor warning suppression and scoped FailuresProcessing capture.
         /// </summary>
         public static void RunBatchTransaction(
             Document doc,
             string groupName,
             Action<Document, List<Dictionary<string, object>>> body,
             List<Dictionary<string, object>> warnings,
-            bool autoResolveErrors = false)
+            bool autoResolveErrors = false,
+            Func<long, string> resolveSyncKeyByElementId = null,
+            LastElementContext lastElement = null)
         {
+            var collector = new FailureCollector(resolveSyncKeyByElementId);
+            using (new FailuresProcessingScope(doc?.Application, doc, collector, resolveSyncKeyByElementId))
             using (var group = new TransactionGroup(doc, groupName))
             {
                 group.Start();
                 using (var tx = new Transaction(doc, groupName))
                 {
-                    var preprocessor = new BimmuxFailuresPreprocessor(autoResolveErrors);
+                    var preprocessor = new BimmuxFailuresPreprocessor(autoResolveErrors, collector, resolveSyncKeyByElementId);
                     var opts = tx.GetFailureHandlingOptions();
                     opts.SetFailuresPreprocessor(preprocessor);
                     opts.SetClearAfterRollback(true);
@@ -635,16 +700,36 @@ namespace Bimmux.RevitDaemon
                     body(doc, warnings);
                     var status = tx.Commit();
 
-                    if (preprocessor.CapturedWarnings.Count > 0)
-                        warnings.AddRange(preprocessor.CapturedWarnings);
+                    var collectedWarnings = collector.GetWarningDicts(resolveSyncKeyByElementId);
+                    if (collectedWarnings.Count > 0)
+                        warnings?.AddRange(collectedWarnings);
 
                     if (status != TransactionStatus.Committed)
                     {
+                        var rollbackFailures = collector.GetRollbackFailureDicts(resolveSyncKeyByElementId);
                         group.RollBack();
-                        throw new InvalidOperationException("Revit transaction finished with status: " + status);
+                        throw BatchTransactionContext.BuildRollbackException(
+                            status.ToString(),
+                            rollbackFailures,
+                            resolveSyncKeyByElementId,
+                            lastElement);
                     }
                 }
-                group.Assimilate();
+
+                collector.Reset();
+                var groupStatus = group.Assimilate();
+                if (groupStatus != TransactionStatus.Committed)
+                {
+                    var assimilateWarnings = collector.GetWarningDicts(resolveSyncKeyByElementId);
+                    if (assimilateWarnings.Count > 0)
+                        warnings?.AddRange(assimilateWarnings);
+                    var rollbackFailures = collector.GetRollbackFailureDicts(resolveSyncKeyByElementId);
+                    throw BatchTransactionContext.BuildRollbackException(
+                        groupStatus.ToString(),
+                        rollbackFailures,
+                        resolveSyncKeyByElementId,
+                        lastElement);
+                }
             }
         }
 

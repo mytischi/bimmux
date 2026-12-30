@@ -911,6 +911,7 @@ namespace Bimmux.RevitDaemon
             string baseDir = JsonCodec.GetString(paramObj, "base_dir", string.Empty);
             string expectedDoc = JsonCodec.GetString(paramObj, "expected_doc", string.Empty);
             string sharedParamsPath = JsonCodec.GetString(paramObj, "shared_params", string.Empty);
+            bool bisectOnRollback = JsonCodec.GetBool(paramObj, "bisect_on_rollback", false);
             var onlyPatterns = ExtractStringListParam(paramObj, "only_patterns");
             var unmatchedIrOnlyPatterns = ExtractStringListParam(paramObj, "unmatched_ir_only_patterns");
 
@@ -942,7 +943,7 @@ namespace Bimmux.RevitDaemon
                         throw new InvalidOperationException("No active Revit document is open.");
                     GuardPolicy.AssertExpectedDocument(doc, expectedDoc);
                     GuardPolicy.AssertWritable(doc, Process.GetCurrentProcess().Id, uiapp.Application.VersionNumber);
-                    return SyncEngine.Apply(doc, ir, prune, fallbackTypes, applyAnnotations, applyColors, baseDir, warnings, progress, ApplyBatch.FromParams(paramObj), onlyPatterns, unmatchedIrOnlyPatterns, sharedParamsPath);
+                    return SyncEngine.Apply(doc, ir, prune, fallbackTypes, applyAnnotations, applyColors, baseDir, warnings, progress, ApplyBatch.FromParams(paramObj), onlyPatterns, unmatchedIrOnlyPatterns, sharedParamsPath, bisectOnRollback);
                 }, timeoutMs: clampedTimeoutMs, suppressDialogs: true, progress: progress).ConfigureAwait(false);
 
                 return outcome.Ok

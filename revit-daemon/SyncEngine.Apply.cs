@@ -24,7 +24,8 @@ namespace Bimmux.RevitDaemon
             ApplyBatch batch = null,
             IList<string> onlyPatterns = null,
             IList<string> unmatchedIrOnlyPatterns = null,
-            string sharedParamsPath = null)
+            string sharedParamsPath = null,
+            bool bisectOnRollback = false)
         {
             batch ??= new ApplyBatch(0, null);
             ValidateSchemaVersion(ir);
@@ -73,6 +74,12 @@ namespace Bimmux.RevitDaemon
             if (batch.NextIndex == 0)
                 WarnOnMonitoredLevelsAndGrids(doc, elements, tracked, warnings);
 
+            Dictionary<string, BimBuilder.PrecompiledFamilyInfo> precompiledFamilies = null;
+            int batchStartIndex = batch.NextIndex;
+            int batchProcessedEnd = batchStartIndex;
+            BimmuxException deferredRollbackForBisect = null;
+            LastElementContext lastElementForBisect = null;
+
             using (var txContext = new BatchTransactionContext(
                 doc,
                 "bimmux apply (" + sourceId + ")",
@@ -95,7 +102,6 @@ namespace Bimmux.RevitDaemon
                 // Pre-Pass 0: Compile any missing Tier-2 / Tier-3 .rfa families OUTSIDE any Transaction / TransactionGroup on doc.
                 // Revit's Application.NewFamilyDocument triggers internal PostLoadDocument.cpp upgrade transactions that collide
                 // with an open host Transaction/UndoMgr and cause 0xc0000005 if invoked while txContext is active.
-                Dictionary<string, BimBuilder.PrecompiledFamilyInfo> precompiledFamilies = null;
                 if (ir.ContainsKey("family_definitions"))
                 {
                     progress?.SetPhase("precompile_families");
@@ -177,11 +183,14 @@ namespace Bimmux.RevitDaemon
                     }
                     if (progress?.IsCancelRequested == true)
                         throw new OperationCanceledException($"Apply cancelled due to RPC timeout after {processedIdx}/{elements.Count} elements.");
+                    int currentElementIndex = processedIdx;
                     processedIdx++;
+                    batchProcessedEnd = processedIdx;
                     batch.AdvanceTo(processedIdx);
                     progress?.SetElementsProcessed(processedIdx);
                     var syncKey = JsonCodec.GetString(el, "sync_key", string.Empty);
                     var kind = (JsonCodec.GetString(el, "kind", string.Empty) ?? string.Empty).ToLowerInvariant();
+                    txContext.SetCurrentElement(syncKey, kind, currentElementIndex, elements.Count);
                     var hashes = ElementTracker.ComputeHashes(el, includeAnnotationWriteParams: applyAnnotations);
                     seenKeys.Add(syncKey);
 
@@ -197,6 +206,8 @@ namespace Bimmux.RevitDaemon
                             tracked[syncKey] = adoptedRec;
                             trackedUniqueIds.Add(adoptedRec.UniqueId);
                             buildCtx.ElementsBySyncKey[syncKey] = adoptedRec.Element;
+                            elementIdToSyncKey[adoptedRec.ElementId] = syncKey;
+                            txContext.RegisterCreatedElement(adoptedRec.ElementId, syncKey);
                         }
                     }
                     string invalidatedPriorOwner = null;
@@ -307,17 +318,20 @@ namespace Bimmux.RevitDaemon
                         // Case C — Create or Full Upsert (including SketchEditScope in-place updates & UniqueId adoption)
                         txContext.BeginElement();
                         var itemRes = BimBuilder.Upsert(buildCtx, el, existing, applyAnnotations, applyColors);
-                        // Revit reports an impossible wall or slab only when it regenerates: do it here, while the
-                        // failure can still be tied to this element and undone alone.
-                        doc.Regenerate();
+                        // Register ElementId -> sync_key BEFORE Regenerate/Commit so any Revit failure raised
+                        // during regeneration or rollback can resolve sync_key before elements are invalidated.
                         if (itemRes?.Element != null)
                         {
                             long eid = itemRes.Element.Id.Value;
                             elementIdToSyncKey[eid] = syncKey;
+                            txContext.RegisterCreatedElement(eid, syncKey);
                             seenElementIds.Add(eid);
                             batch.ProtectElementId(eid);
                             buildCtx.ElementsBySyncKey[syncKey] = itemRes.Element;
                         }
+                        // Revit reports an impossible wall or slab only when it regenerates: do it here, while the
+                        // failure can still be tied to this element and undone alone.
+                        doc.Regenerate();
                         if (existing != null && existing.ElementId > 0)
                         {
                             seenElementIds.Add(existing.ElementId);
@@ -621,8 +635,43 @@ namespace Bimmux.RevitDaemon
                     var partialEx = RecordApplyFailure(ex, progress, txContext.CommitTracker, warnings);
                     if (partialEx != null)
                         throw partialEx;
-                    throw;
+
+                    if (bisectOnRollback &&
+                        !txContext.HasCommittedBeforeCurrentGroup &&
+                        ex is BimmuxException rollbackEx &&
+                        string.Equals(rollbackEx.ErrorCode, "REVIT_TRANSACTION_ROLLED_BACK", StringComparison.Ordinal) &&
+                        batchProcessedEnd > batchStartIndex)
+                    {
+                        deferredRollbackForBisect = rollbackEx;
+                        lastElementForBisect = txContext.LastElement;
+                    }
+                    else
+                    {
+                        throw;
+                    }
                 }
+            }
+
+            if (deferredRollbackForBisect != null)
+            {
+                throw RunRollbackBisectionAndEnrich(
+                    doc,
+                    ir,
+                    ctx,
+                    elements,
+                    batchStartIndex,
+                    batchProcessedEnd,
+                    sourceId,
+                    fallbackTypes,
+                    applyAnnotations,
+                    applyColors,
+                    baseDir,
+                    sharedParamFile,
+                    onlyPatterns,
+                    precompiledFamilies,
+                    deferredRollbackForBisect,
+                    lastElementForBisect,
+                    progress);
             }
 
             return BuildApplyResult();
@@ -661,6 +710,265 @@ namespace Bimmux.RevitDaemon
             if (batch.Enabled)
                 applyRes["batch"] = batch.ToResult(elements.Count);
             return applyRes;
+            }
+        }
+
+        private static BimmuxException RunRollbackBisectionAndEnrich(
+            Document doc,
+            Dictionary<string, object> ir,
+            CoordContext coordCtx,
+            List<Dictionary<string, object>> elements,
+            int batchStartIndex,
+            int batchProcessedEnd,
+            string sourceId,
+            bool fallbackTypes,
+            bool applyAnnotations,
+            bool applyColors,
+            string baseDir,
+            SharedParameterFile sharedParamFile,
+            IList<string> onlyPatterns,
+            Dictionary<string, BimBuilder.PrecompiledFamilyInfo> precompiledFamilies,
+            BimmuxException originalRollbackEx,
+            LastElementContext lastElement,
+            ApplyProgressTracker progress)
+        {
+            var candidates = new List<BisectCandidate>();
+            int clampedStart = Math.Max(0, batchStartIndex);
+            int clampedEnd = Math.Min(elements.Count, batchProcessedEnd);
+            for (int i = clampedStart; i < clampedEnd; i++)
+            {
+                var el = elements[i];
+                candidates.Add(new BisectCandidate
+                {
+                    SyncKey = JsonCodec.GetString(el, "sync_key", string.Empty),
+                    Kind = (JsonCodec.GetString(el, "kind", string.Empty) ?? string.Empty).ToLowerInvariant(),
+                    Index = i
+                });
+            }
+
+            if (candidates.Count == 0)
+                return originalRollbackEx;
+
+            string statusName = originalRollbackEx.Context != null
+                ? JsonCodec.GetString(originalRollbackEx.Context, "transaction_status", "RolledBack")
+                : "RolledBack";
+            List<Dictionary<string, object>> originalFailures = null;
+            if (originalRollbackEx.Context != null &&
+                originalRollbackEx.Context.TryGetValue("failures", out var fObj) &&
+                fObj is List<Dictionary<string, object>> fList)
+            {
+                originalFailures = fList;
+            }
+
+            var knownBatchFailure = BisectProbeResult.Fail(originalRollbackEx.Message, originalFailures);
+            progress?.SetPhase("bisect_rollback");
+
+            var report = RollbackBisector.FindCulprits(
+                candidates,
+                subset => RunBisectDryRunProbe(
+                    doc,
+                    ir,
+                    coordCtx,
+                    elements,
+                    subset,
+                    sourceId,
+                    fallbackTypes,
+                    applyAnnotations,
+                    applyColors,
+                    baseDir,
+                    sharedParamFile,
+                    onlyPatterns,
+                    precompiledFamilies),
+                knownBatchFailure: knownBatchFailure,
+                maxProbes: RollbackBisector.DefaultMaxProbes,
+                isCancelled: () => progress?.IsCancelRequested == true);
+
+            var culpritFailures = new List<Dictionary<string, object>>();
+            var bisectCulpritDicts = new List<Dictionary<string, object>>();
+            foreach (var c in report.Culprits)
+            {
+                bisectCulpritDicts.Add(c.ToDictionary());
+                if (c.Failures != null && c.Failures.Count > 0)
+                    culpritFailures.AddRange(c.Failures);
+            }
+
+            var mergedFailures = FailureCollector.MergeFailureDicts(originalFailures, culpritFailures);
+            return BatchTransactionContext.BuildRollbackException(
+                statusName,
+                mergedFailures,
+                resolveSyncKeyByElementId: null,
+                lastElement: lastElement,
+                culpritSyncKeys: report.CulpritSyncKeys,
+                bisectCulprits: bisectCulpritDicts,
+                bisectProbes: report.ProbeCount,
+                bisectInteractionOnly: report.InteractionOnly);
+        }
+
+        private static BisectProbeResult RunBisectDryRunProbe(
+            Document doc,
+            Dictionary<string, object> ir,
+            CoordContext coordCtx,
+            List<Dictionary<string, object>> allElements,
+            IReadOnlyList<BisectCandidate> subset,
+            string sourceId,
+            bool fallbackTypes,
+            bool applyAnnotations,
+            bool applyColors,
+            string baseDir,
+            SharedParameterFile sharedParamFile,
+            IList<string> onlyPatterns,
+            Dictionary<string, BimBuilder.PrecompiledFamilyInfo> precompiledFamilies)
+        {
+            var probeWarnings = new List<Dictionary<string, object>>();
+            var subsetIndices = subset.Select(c => c.Index).ToList();
+            var expandedIndices = RollbackBisector.ExpandWithDependencies(allElements, subsetIndices);
+            if (expandedIndices.Count == 0)
+                return BisectProbeResult.Pass();
+
+            var probeTracked = ElementTracker.ScanTrackedElements(doc, probeWarnings);
+            var probeTrackedUids = new HashSet<string>(
+                probeTracked.Values.Where(v => !string.IsNullOrEmpty(v.UniqueId)).Select(v => v.UniqueId),
+                StringComparer.Ordinal);
+            var probeIdToSyncKey = new Dictionary<long, string>();
+            foreach (var kv in probeTracked)
+                probeIdToSyncKey[kv.Value.ElementId] = kv.Key;
+
+            using (var probeTx = new BatchTransactionContext(
+                doc,
+                "bimmux bisect dry-run probe",
+                probeWarnings,
+                resolveSyncKeyByElementId: id => probeIdToSyncKey.TryGetValue(id, out var sk) ? sk : null,
+                dryRun: true))
+            {
+                try
+                {
+                    var probeBuildCtx = new BimBuildContext(
+                        doc, coordCtx, fallbackTypes, baseDir, probeTracked, probeWarnings, probeTx, ir, sourceId);
+                    if (sharedParamFile != null)
+                        probeBuildCtx.SharedParams = new SharedParamSession(sharedParamFile, doc);
+
+                    probeTx.Start();
+
+                    if (ir.ContainsKey("materials") || ir.ContainsKey("system_types") || ir.ContainsKey("family_definitions"))
+                        BimBuilder.ApplyPass0Definitions(probeBuildCtx, ir, sourceId, precompiledFamilies, new ApplyBatch(0, null));
+
+                    if (probeBuildCtx.SharedParams != null)
+                    {
+                        var subsetElements = expandedIndices.Select(idx => allElements[idx]).ToList();
+                        var sharedPlan = BimBuilder.PlanSharedParametersForIr(
+                            doc,
+                            ir,
+                            subsetElements,
+                            probeBuildCtx.SharedParams,
+                            probeTracked,
+                            applyAnnotations,
+                            onlyPatterns,
+                            probeBuildCtx.FamilySymbols);
+                        BimBuilder.ExecuteSharedParameterBindings(doc, probeBuildCtx.SharedParams, sharedPlan, probeWarnings);
+                    }
+
+                    foreach (int idx in expandedIndices)
+                    {
+                        var el = allElements[idx];
+                        string syncKey = JsonCodec.GetString(el, "sync_key", string.Empty);
+                        string kind = (JsonCodec.GetString(el, "kind", string.Empty) ?? string.Empty).ToLowerInvariant();
+                        probeTx.SetCurrentElement(syncKey, kind, idx, allElements.Count);
+
+                        var hashes = ElementTracker.ComputeHashes(el, includeAnnotationWriteParams: applyAnnotations);
+                        probeTracked.TryGetValue(syncKey, out var existing);
+                        if (existing == null)
+                        {
+                            var adoptedRec = TryAdoptByUniqueId(doc, el, syncKey, kind, probeTracked, probeTrackedUids);
+                            if (adoptedRec != null)
+                            {
+                                existing = adoptedRec;
+                                probeTracked[syncKey] = adoptedRec;
+                                probeTrackedUids.Add(adoptedRec.UniqueId);
+                                probeBuildCtx.ElementsBySyncKey[syncKey] = adoptedRec.Element;
+                                probeIdToSyncKey[adoptedRec.ElementId] = syncKey;
+                                probeTx.RegisterCreatedElement(adoptedRec.ElementId, syncKey);
+                            }
+                        }
+                        if (existing != null && !IsElementAlive(doc, existing.Element))
+                        {
+                            probeBuildCtx.ElementsBySyncKey.Remove(syncKey);
+                            existing = null;
+                        }
+
+                        string plannedAction = ClassifyTrackedAction(
+                            hasLiveElement: existing != null && existing.Element != null,
+                            storedHashEncoded: existing?.ContentHash,
+                            currentHashes: hashes,
+                            applyAnnotations: applyAnnotations,
+                            hasWriteParams: ElementTracker.HasWriteParameters(el),
+                            colorsRequested: false);
+                        if (plannedAction == "noop")
+                            continue;
+
+                        try
+                        {
+                            if (plannedAction == "updated_params_only")
+                            {
+                                BimBuilder.ApplyParametersAndAnnotations(probeBuildCtx, existing.Element, el, applyAnnotations, applyColors);
+                                ElementTracker.Write(existing.Element, syncKey, sourceId, hashes.Encoded, existing.OriginOwner);
+                                continue;
+                            }
+
+                            probeTx.BeginElement();
+                            var itemRes = BimBuilder.Upsert(probeBuildCtx, el, existing, applyAnnotations, applyColors);
+                            if (itemRes?.Element != null)
+                            {
+                                long eid = itemRes.Element.Id.Value;
+                                probeIdToSyncKey[eid] = syncKey;
+                                probeTx.RegisterCreatedElement(eid, syncKey);
+                                probeBuildCtx.ElementsBySyncKey[syncKey] = itemRes.Element;
+                            }
+                            doc.Regenerate();
+                            if (itemRes?.Element != null)
+                            {
+                                ElementTracker.Write(itemRes.Element, syncKey, sourceId, hashes.Encoded, existing?.OriginOwner);
+                                probeTracked[syncKey] = new TrackRecord
+                                {
+                                    SyncKey = syncKey,
+                                    SourceId = sourceId,
+                                    ContentHash = hashes.Encoded,
+                                    OriginOwner = existing?.OriginOwner,
+                                    ElementId = itemRes.Element.Id.Value,
+                                    UniqueId = itemRes.Element.UniqueId ?? string.Empty,
+                                    Element = itemRes.Element
+                                };
+                            }
+                            probeTx.EndElement(keep: true);
+                        }
+                        catch (BimmuxException be) when (string.Equals(be.ErrorCode, "REVIT_TRANSACTION_ROLLED_BACK", StringComparison.Ordinal))
+                        {
+                            throw;
+                        }
+                        catch
+                        {
+                            if (probeTx.EndElement(keep: false))
+                                probeBuildCtx.ForgetUndoneElements();
+                        }
+                    }
+
+                    probeTx.CommitForDryRunProbe();
+                    return BisectProbeResult.Pass();
+                }
+                catch (BimmuxException be) when (string.Equals(be.ErrorCode, "REVIT_TRANSACTION_ROLLED_BACK", StringComparison.Ordinal))
+                {
+                    List<Dictionary<string, object>> failures = null;
+                    if (be.Context != null &&
+                        be.Context.TryGetValue("failures", out var fObj) &&
+                        fObj is List<Dictionary<string, object>> fList)
+                    {
+                        failures = fList;
+                    }
+                    return BisectProbeResult.Fail(be.Message, failures);
+                }
+                catch (Exception ex)
+                {
+                    return BisectProbeResult.Fail(ex.Message);
+                }
             }
         }
     }

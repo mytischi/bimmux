@@ -219,17 +219,34 @@ impl CliError {
                 if !failures.is_empty() {
                     let _ = writeln!(&mut out, "  revit failures ({}):", failures.len());
                     for f in failures.iter().take(20) {
-                        let msg = f["message"].as_str().unwrap_or("(no message)");
-                        let fid = f["failure_id"].as_str().unwrap_or("");
-                        let ids: Vec<String> = f["element_ids"]
-                            .as_array()
-                            .map(|a| a.iter().filter_map(|v| v.as_i64().map(|n| n.to_string())).collect())
+                        let msg = f
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .unwrap_or("(no message)");
+                        let sev = f.get("severity").and_then(Value::as_str).unwrap_or("");
+                        let fid = f.get("failure_id").and_then(Value::as_str).unwrap_or("");
+                        let res_cap = f
+                            .get("resolution_caption")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let ids: Vec<String> = f
+                            .get("element_ids")
+                            .and_then(Value::as_array)
+                            .map(|a| {
+                                a.iter()
+                                    .filter_map(|v| v.as_i64().map(|n| n.to_string()))
+                                    .collect()
+                            })
                             .unwrap_or_default();
-                        let sks: Vec<&str> = f["sync_keys"]
-                            .as_array()
+                        let sks: Vec<&str> = f
+                            .get("sync_keys")
+                            .and_then(Value::as_array)
                             .map(|a| a.iter().filter_map(Value::as_str).collect())
                             .unwrap_or_default();
                         let mut meta = Vec::new();
+                        if !sev.is_empty() {
+                            meta.push(format!("severity={}", sev));
+                        }
                         if !fid.is_empty() {
                             meta.push(format!("failure_id={}", fid));
                         }
@@ -239,11 +256,53 @@ impl CliError {
                         if !sks.is_empty() {
                             meta.push(format!("sync_keys=[{}]", sks.join(",")));
                         }
+                        if !res_cap.is_empty() {
+                            meta.push(format!("resolution={}", res_cap));
+                        }
                         if meta.is_empty() {
                             let _ = writeln!(&mut out, "    - {}", msg);
                         } else {
                             let _ = writeln!(&mut out, "    - {} ({})", msg, meta.join(", "));
                         }
+                    }
+                }
+            }
+            if let Some(le) = ctx.get("last_element").and_then(Value::as_object) {
+                let sk = le.get("sync_key").and_then(Value::as_str).unwrap_or("");
+                let kind = le.get("kind").and_then(Value::as_str).unwrap_or("");
+                let idx = le.get("index").and_then(Value::as_u64);
+                let total = le.get("total").and_then(Value::as_u64);
+                if !sk.is_empty() || !kind.is_empty() {
+                    let pos = match (idx, total) {
+                        (Some(i), Some(t)) if t > 0 => format!(" ({}/{})", i.saturating_add(1), t),
+                        (Some(i), _) => format!(" (index={})", i),
+                        _ => String::new(),
+                    };
+                    let _ = writeln!(&mut out, "  last processed element: {} {}{}", kind, sk, pos);
+                }
+            }
+            if let Some(culprits) = ctx.get("culprit_sync_keys").and_then(Value::as_array) {
+                let keys: Vec<&str> = culprits.iter().filter_map(Value::as_str).collect();
+                if !keys.is_empty() {
+                    let probes = ctx
+                        .get("bisect_probes")
+                        .and_then(Value::as_u64)
+                        .map(|p| format!(" ({} probes)", p))
+                        .unwrap_or_default();
+                    let _ = writeln!(
+                        &mut out,
+                        "  bisect culprits{}: {}",
+                        probes,
+                        keys.join(", ")
+                    );
+                }
+            }
+            if let Some(bisect_culprits) = ctx.get("bisect_culprits").and_then(Value::as_array) {
+                for c in bisect_culprits.iter().take(20) {
+                    let sk = c.get("sync_key").and_then(Value::as_str).unwrap_or("");
+                    let msg = c.get("error_message").and_then(Value::as_str).unwrap_or("");
+                    if !sk.is_empty() && !msg.is_empty() {
+                        let _ = writeln!(&mut out, "    - {}: {}", sk, msg);
                     }
                 }
             }
@@ -459,5 +518,59 @@ mod tests {
         assert_eq!(env["error"]["context"]["failures"][0]["failure_id"], "a1b2c3d4-0000-0000-0000-000000000001");
         assert_eq!(env["error"]["context"]["failures"][0]["sync_keys"][0], "level/L2");
         assert_eq!(env["warnings"][0]["code"], "MONITORED_LINK_ELEMENT");
+    }
+
+    #[test]
+    fn arc233_cli_error_formats_last_element_and_bisect_culprits() {
+        let rpc_resp = json!({
+            "id": "req-233",
+            "ok": false,
+            "error": {
+                "code": "REVIT_TRANSACTION_ROLLED_BACK",
+                "message": "Revit transaction RolledBack (no failure message emitted by Revit; last processed element: wall 'wall/W14' [14/22]); bisect culprits: [wall/W14]",
+                "retryable": false,
+                "context": {
+                    "transaction_status": "RolledBack",
+                    "failures": [
+                        {
+                            "severity": "error",
+                            "failure_id": "22222222-3333-4444-5555-666666666666",
+                            "message": "Highlighted walls overlap.",
+                            "element_ids": [42001, 42002],
+                            "sync_keys": ["wall/W14"],
+                            "resolution_caption": "Delete Element(s)"
+                        }
+                    ],
+                    "last_element": {
+                        "sync_key": "wall/W14",
+                        "kind": "wall",
+                        "index": 13,
+                        "total": 22
+                    },
+                    "culprit_sync_keys": ["wall/W14"],
+                    "bisect_probes": 10,
+                    "bisect_culprits": [
+                        {
+                            "sync_key": "wall/W14",
+                            "kind": "wall",
+                            "index": 13,
+                            "error_message": "Revit transaction RolledBack: Highlighted walls overlap. [wall/W14]"
+                        }
+                    ]
+                }
+            }
+        });
+
+        let err = CliError::from_rpc(&rpc_resp);
+        let human = err.format_human();
+        assert!(human.contains("severity=error"), "human={}", human);
+        assert!(human.contains("resolution=Delete Element(s)"), "human={}", human);
+        assert!(human.contains("last processed element: wall wall/W14 (14/22)"), "human={}", human);
+        assert!(human.contains("bisect culprits (10 probes): wall/W14"), "human={}", human);
+        assert!(human.contains("Highlighted walls overlap."), "human={}", human);
+
+        let env = err.to_json_envelope();
+        assert_eq!(env["error"]["context"]["last_element"]["sync_key"], "wall/W14");
+        assert_eq!(env["error"]["context"]["culprit_sync_keys"][0], "wall/W14");
     }
 }

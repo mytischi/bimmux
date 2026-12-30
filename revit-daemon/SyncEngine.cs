@@ -997,4 +997,361 @@ namespace Bimmux.RevitDaemon
             }
         }
     }
+
+    internal sealed class BisectProbeResult
+    {
+        public bool RolledBack { get; set; }
+        public string ErrorMessage { get; set; } = string.Empty;
+        public List<Dictionary<string, object>> Failures { get; set; } = new List<Dictionary<string, object>>();
+
+        public static BisectProbeResult Pass() => new BisectProbeResult { RolledBack = false };
+
+        public static BisectProbeResult Fail(
+            string errorMessage = null,
+            List<Dictionary<string, object>> failures = null) =>
+            new BisectProbeResult
+            {
+                RolledBack = true,
+                ErrorMessage = errorMessage ?? string.Empty,
+                Failures = failures ?? new List<Dictionary<string, object>>()
+            };
+    }
+
+    internal sealed class BisectCandidate
+    {
+        public string SyncKey { get; set; }
+        public string Kind { get; set; }
+        public int Index { get; set; }
+    }
+
+    internal sealed class BisectCulprit
+    {
+        public string SyncKey { get; set; }
+        public string Kind { get; set; }
+        public int Index { get; set; }
+        public string ErrorMessage { get; set; }
+        public List<Dictionary<string, object>> Failures { get; set; } = new List<Dictionary<string, object>>();
+
+        public Dictionary<string, object> ToDictionary()
+        {
+            return new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["sync_key"] = SyncKey ?? string.Empty,
+                ["kind"] = Kind ?? string.Empty,
+                ["index"] = Index,
+                ["error_message"] = ErrorMessage ?? string.Empty,
+                ["failures"] = Failures ?? new List<Dictionary<string, object>>()
+            };
+        }
+    }
+
+    internal sealed class BisectReport
+    {
+        public List<BisectCulprit> Culprits { get; } = new List<BisectCulprit>();
+        public int ProbeCount { get; set; }
+        public bool InteractionOnly { get; set; }
+        public bool TruncatedByProbeLimit { get; set; }
+
+        public List<string> CulpritSyncKeys =>
+            Culprits
+                .Select(c => c.SyncKey)
+                .Where(k => !string.IsNullOrEmpty(k))
+                .Distinct(StringComparer.Ordinal)
+                .ToList();
+    }
+
+    /// <summary>
+    /// Pure-managed binary-search bisection planner isolating minimal failing element(s) in a
+    /// rolled-back batch in O(k log N) probes (including 2-element cross-half interaction conflicts).
+    /// </summary>
+    internal static class RollbackBisector
+    {
+        public const int DefaultMaxProbes = 64;
+
+        public static BisectReport FindCulprits(
+            IReadOnlyList<BisectCandidate> candidates,
+            Func<IReadOnlyList<BisectCandidate>, BisectProbeResult> probe,
+            BisectProbeResult knownBatchFailure = null,
+            int maxProbes = DefaultMaxProbes,
+            Func<bool> isCancelled = null)
+        {
+            var report = new BisectReport();
+            if (candidates == null || candidates.Count == 0 || probe == null)
+                return report;
+
+            int budget = Math.Max(1, maxProbes);
+            var recordedIndices = new HashSet<int>();
+
+            BisectProbeResult ExecuteProbe(IReadOnlyList<BisectCandidate> subset, out bool budgetReached)
+            {
+                budgetReached = false;
+                if (isCancelled?.Invoke() == true)
+                {
+                    budgetReached = true;
+                    return BisectProbeResult.Pass();
+                }
+                if (report.ProbeCount >= budget)
+                {
+                    report.TruncatedByProbeLimit = true;
+                    budgetReached = true;
+                    return BisectProbeResult.Pass();
+                }
+                report.ProbeCount++;
+                return probe(subset) ?? BisectProbeResult.Pass();
+            }
+
+            void RecordCulprit(BisectCandidate candidate, BisectProbeResult failure)
+            {
+                if (candidate == null || !recordedIndices.Add(candidate.Index))
+                    return;
+                report.Culprits.Add(new BisectCulprit
+                {
+                    SyncKey = candidate.SyncKey ?? string.Empty,
+                    Kind = candidate.Kind ?? string.Empty,
+                    Index = candidate.Index,
+                    ErrorMessage = failure?.ErrorMessage ?? string.Empty,
+                    Failures = failure?.Failures != null
+                        ? new List<Dictionary<string, object>>(failure.Failures)
+                        : new List<Dictionary<string, object>>()
+                });
+            }
+
+            BisectProbeResult rootFailure = knownBatchFailure;
+            if (rootFailure == null)
+            {
+                rootFailure = ExecuteProbe(candidates, out bool hitLimit);
+                if (hitLimit || !rootFailure.RolledBack)
+                    return report;
+            }
+            else if (!rootFailure.RolledBack)
+            {
+                return report;
+            }
+
+            // Narrow down a 2-element cross-half conflict where neither half fails alone,
+            // holding one side fixed and binary-searching the other in O(log N) probes.
+            void NarrowCrossHalfInteraction(
+                List<BisectCandidate> left,
+                List<BisectCandidate> right,
+                BisectProbeResult combinedFailure)
+            {
+                report.InteractionOnly = true;
+
+                // 1. Find minimal element in right that fails when combined with left
+                var rightPool = new List<BisectCandidate>(right);
+                BisectProbeResult latestFailure = combinedFailure;
+                while (rightPool.Count > 1)
+                {
+                    int mid = rightPool.Count / 2;
+                    var r1 = rightPool.GetRange(0, mid);
+                    var r2 = rightPool.GetRange(mid, rightPool.Count - mid);
+
+                    var test1 = new List<BisectCandidate>(left.Count + r1.Count);
+                    test1.AddRange(left);
+                    test1.AddRange(r1);
+                    var res1 = ExecuteProbe(test1, out bool hit1);
+                    if (hit1) return;
+
+                    if (res1.RolledBack)
+                    {
+                        rightPool = r1;
+                        latestFailure = res1;
+                        continue;
+                    }
+
+                    var test2 = new List<BisectCandidate>(left.Count + r2.Count);
+                    test2.AddRange(left);
+                    test2.AddRange(r2);
+                    var res2 = ExecuteProbe(test2, out bool hit2);
+                    if (hit2) return;
+
+                    if (res2.RolledBack)
+                    {
+                        rightPool = r2;
+                        latestFailure = res2;
+                        continue;
+                    }
+
+                    // >= 3-element interaction; cannot narrow further with binary pair split.
+                    return;
+                }
+
+                if (rightPool.Count != 1)
+                    return;
+                var rightCulprit = rightPool[0];
+
+                // 2. Find minimal element in left that fails when combined with rightCulprit
+                var leftPool = new List<BisectCandidate>(left);
+                while (leftPool.Count > 1)
+                {
+                    int mid = leftPool.Count / 2;
+                    var l1 = leftPool.GetRange(0, mid);
+                    var l2 = leftPool.GetRange(mid, leftPool.Count - mid);
+
+                    var test1 = new List<BisectCandidate>(l1.Count + 1);
+                    test1.AddRange(l1);
+                    test1.Add(rightCulprit);
+                    var res1 = ExecuteProbe(test1, out bool hit1);
+                    if (hit1) return;
+
+                    if (res1.RolledBack)
+                    {
+                        leftPool = l1;
+                        latestFailure = res1;
+                        continue;
+                    }
+
+                    var test2 = new List<BisectCandidate>(l2.Count + 1);
+                    test2.AddRange(l2);
+                    test2.Add(rightCulprit);
+                    var res2 = ExecuteProbe(test2, out bool hit2);
+                    if (hit2) return;
+
+                    if (res2.RolledBack)
+                    {
+                        leftPool = l2;
+                        latestFailure = res2;
+                        continue;
+                    }
+
+                    return;
+                }
+
+                if (leftPool.Count == 1)
+                {
+                    RecordCulprit(leftPool[0], latestFailure);
+                    RecordCulprit(rightCulprit, latestFailure);
+                }
+            }
+
+            void Search(List<BisectCandidate> slice, BisectProbeResult sliceFailure)
+            {
+                if (slice.Count == 0 || isCancelled?.Invoke() == true)
+                    return;
+
+                if (slice.Count == 1)
+                {
+                    RecordCulprit(slice[0], sliceFailure);
+                    return;
+                }
+
+                int mid = slice.Count / 2;
+                var left = slice.GetRange(0, mid);
+                var right = slice.GetRange(mid, slice.Count - mid);
+
+                var leftRes = ExecuteProbe(left, out bool leftLimit);
+                if (leftLimit) return;
+
+                var rightRes = ExecuteProbe(right, out bool rightLimit);
+                if (rightLimit)
+                {
+                    if (leftRes.RolledBack)
+                        Search(left, leftRes);
+                    return;
+                }
+
+                if (leftRes.RolledBack && rightRes.RolledBack)
+                {
+                    Search(left, leftRes);
+                    Search(right, rightRes);
+                }
+                else if (leftRes.RolledBack)
+                {
+                    Search(left, leftRes);
+                }
+                else if (rightRes.RolledBack)
+                {
+                    Search(right, rightRes);
+                }
+                else
+                {
+                    NarrowCrossHalfInteraction(left, right, sliceFailure);
+                }
+            }
+
+            Search(new List<BisectCandidate>(candidates), rootFailure);
+            report.Culprits.Sort((a, b) => a.Index.CompareTo(b.Index));
+            return report;
+        }
+
+        /// <summary>
+        /// Pure-managed helper expanding a subset of element indices with their transitive
+        /// dependencies (<c>host_sync_key</c>, <c>parent_sync_key</c>, <c>depends_on</c>, and
+        /// referenced <c>level</c>/<c>base_level</c>/<c>top_level</c>) so dry-run probes remain valid.
+        /// </summary>
+        public static List<int> ExpandWithDependencies(
+            IReadOnlyList<Dictionary<string, object>> allElements,
+            IReadOnlyList<int> subsetIndices)
+        {
+            if (allElements == null || allElements.Count == 0 || subsetIndices == null || subsetIndices.Count == 0)
+                return new List<int>();
+
+            var indexBySyncKey = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            var levelIndexByName = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+
+            for (int i = 0; i < allElements.Count; i++)
+            {
+                var el = allElements[i];
+                if (el == null) continue;
+                string sk = JsonCodec.GetString(el, "sync_key", string.Empty)?.Trim();
+                if (!string.IsNullOrEmpty(sk) && !indexBySyncKey.ContainsKey(sk))
+                    indexBySyncKey[sk] = i;
+
+                string kind = (JsonCodec.GetString(el, "kind", string.Empty) ?? string.Empty).Trim();
+                if (string.Equals(kind, "level", StringComparison.OrdinalIgnoreCase))
+                {
+                    string name = JsonCodec.GetString(el, "name", string.Empty)?.Trim();
+                    if (!string.IsNullOrEmpty(name) && !levelIndexByName.ContainsKey(name))
+                        levelIndexByName[name] = i;
+                    if (!string.IsNullOrEmpty(sk) && !levelIndexByName.ContainsKey(sk))
+                        levelIndexByName[sk] = i;
+                }
+            }
+
+            var included = new HashSet<int>();
+            var queue = new Queue<int>();
+            foreach (int idx in subsetIndices)
+            {
+                if (idx >= 0 && idx < allElements.Count && included.Add(idx))
+                    queue.Enqueue(idx);
+            }
+
+            void EnqueueByKey(string key)
+            {
+                if (string.IsNullOrWhiteSpace(key)) return;
+                if (indexBySyncKey.TryGetValue(key.Trim(), out int depIdx) && included.Add(depIdx))
+                    queue.Enqueue(depIdx);
+            }
+
+            void EnqueueByLevel(string levelName)
+            {
+                if (string.IsNullOrWhiteSpace(levelName)) return;
+                if (levelIndexByName.TryGetValue(levelName.Trim(), out int lvlIdx) && included.Add(lvlIdx))
+                    queue.Enqueue(lvlIdx);
+            }
+
+            while (queue.Count > 0)
+            {
+                int idx = queue.Dequeue();
+                var el = allElements[idx];
+                if (el == null) continue;
+
+                EnqueueByKey(JsonCodec.GetString(el, "host_sync_key"));
+                EnqueueByKey(JsonCodec.GetString(el, "parent_sync_key"));
+                if (el.TryGetValue("depends_on", out var depsObj) && depsObj is IList<object> depsList)
+                {
+                    foreach (var d in depsList)
+                        EnqueueByKey(Convert.ToString(d));
+                }
+
+                EnqueueByLevel(JsonCodec.GetString(el, "level"));
+                EnqueueByLevel(JsonCodec.GetString(el, "base_level"));
+                EnqueueByLevel(JsonCodec.GetString(el, "top_level"));
+            }
+
+            var result = included.ToList();
+            result.Sort();
+            return result;
+        }
+    }
 }
