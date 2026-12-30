@@ -2004,7 +2004,7 @@ def extract_mesh(
     )
 
 
-BIMMUX_VERSION = "0.9.0"
+BIMMUX_VERSION = "0.9.1"
 
 
 def _resolve_bimmux_version() -> str:
