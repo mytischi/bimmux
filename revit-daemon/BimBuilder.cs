@@ -84,9 +84,13 @@ namespace Bimmux.RevitDaemon
         private readonly string _groupName;
         private readonly List<Dictionary<string, object>> _warnings;
         private readonly bool _autoResolveErrors;
+        private readonly bool _dryRun;
         private readonly Func<long, string> _resolveSyncKeyByElementId;
         private readonly Action<int, int> _onEarlyCommit;
         private readonly BatchCommitTracker _commitTracker = new BatchCommitTracker();
+        private readonly Dictionary<long, string> _createdElementIdToSyncKey = new Dictionary<long, string>();
+        private readonly FailureCollector _failureCollector;
+        private FailuresProcessingScope _failuresScope;
         private TransactionGroup _group;
         private Transaction _tx;
         private SubTransaction _elementTx;
@@ -98,6 +102,8 @@ namespace Bimmux.RevitDaemon
         public int AssimilatedCount => _commitTracker.AssimilatedCount;
         public int CommittedElementsBeforeCurrentGroup => _commitTracker.CommittedElementsBeforeCurrentGroup;
         public BatchCommitTracker CommitTracker => _commitTracker;
+        public LastElementContext LastElement { get; private set; }
+        public IReadOnlyDictionary<long, string> CreatedElementIdToSyncKey => _createdElementIdToSyncKey;
 
         public BatchTransactionContext(
             Document doc,
@@ -105,18 +111,51 @@ namespace Bimmux.RevitDaemon
             List<Dictionary<string, object>> warnings,
             bool autoResolveErrors = false,
             Func<long, string> resolveSyncKeyByElementId = null,
-            Action<int, int> onEarlyCommit = null)
+            Action<int, int> onEarlyCommit = null,
+            bool dryRun = false)
         {
             _doc = doc;
             _groupName = groupName;
             _warnings = warnings;
             _autoResolveErrors = autoResolveErrors;
+            _dryRun = dryRun;
             _resolveSyncKeyByElementId = resolveSyncKeyByElementId;
             _onEarlyCommit = onEarlyCommit;
+            _failureCollector = new FailureCollector(ResolveSyncKey);
+        }
+
+        private string ResolveSyncKey(long elementId)
+        {
+            if (_createdElementIdToSyncKey.TryGetValue(elementId, out var createdSk) && !string.IsNullOrEmpty(createdSk))
+                return createdSk;
+            return _resolveSyncKeyByElementId?.Invoke(elementId);
+        }
+
+        public void SetCurrentElement(string syncKey, string kind, int index, int total)
+        {
+            LastElement = new LastElementContext
+            {
+                SyncKey = syncKey ?? string.Empty,
+                Kind = kind ?? string.Empty,
+                Index = index,
+                Total = total
+            };
+        }
+
+        public void RegisterCreatedElement(long elementId, string syncKey)
+        {
+            if (elementId > 0 && !string.IsNullOrEmpty(syncKey))
+                _createdElementIdToSyncKey[elementId] = syncKey;
         }
 
         public void Start()
         {
+            _failuresScope ??= new FailuresProcessingScope(
+                _doc?.Application,
+                _doc,
+                _failureCollector,
+                ResolveSyncKey,
+                isolateFromOuterScopes: true);
             _group = new TransactionGroup(_doc, _groupName);
             _group.Start();
             EnsureTransactionStarted();
@@ -170,7 +209,11 @@ namespace Bimmux.RevitDaemon
             CommitActiveTransaction();
             try
             {
-                return scopeAction();
+                bool res = scopeAction();
+                // Any inner transaction failures that scopeAction cleanly recovered from (e.g. sketch edit
+                // fallback to recreate) must not linger and pollute a later unrelated rollback.
+                _failureCollector.Reset();
+                return res;
             }
             finally
             {
@@ -187,18 +230,27 @@ namespace Bimmux.RevitDaemon
         /// </summary>
         public bool RunOutsideTransactionGroup(Func<bool> action)
         {
+            if (_dryRun)
+                return false;
+
             CommitActiveTransaction();
             if (_group != null)
             {
+                TransactionStatus groupStatus = TransactionStatus.Committed;
+                bool assimilated = false;
                 try
                 {
                     if (_group.HasStarted() && !_group.HasEnded())
                     {
-                        _group.Assimilate();
-                        _commitTracker.RecordGroupAssimilated();
-                        _onEarlyCommit?.Invoke(
-                            _commitTracker.CommittedElementsBeforeCurrentGroup,
-                            _commitTracker.AssimilatedCount);
+                        groupStatus = _group.Assimilate();
+                        assimilated = groupStatus == TransactionStatus.Committed;
+                        if (assimilated)
+                        {
+                            _commitTracker.RecordGroupAssimilated();
+                            _onEarlyCommit?.Invoke(
+                                _commitTracker.CommittedElementsBeforeCurrentGroup,
+                                _commitTracker.AssimilatedCount);
+                        }
                     }
                 }
                 finally
@@ -206,6 +258,18 @@ namespace Bimmux.RevitDaemon
                     try { _group.Dispose(); } catch { }
                     _group = null;
                 }
+
+                if (groupStatus != TransactionStatus.Committed)
+                {
+                    var groupWarnings = _failureCollector.GetWarningDicts(ResolveSyncKey);
+                    if (groupWarnings.Count > 0)
+                        _warnings?.AddRange(groupWarnings);
+                    var rollbackFailures = _failureCollector.GetRollbackFailureDicts(ResolveSyncKey);
+                    throw BuildRollbackException(groupStatus.ToString(), rollbackFailures, ResolveSyncKey, LastElement);
+                }
+
+                if (assimilated)
+                    _failureCollector.Reset();
             }
 
             try
@@ -218,6 +282,7 @@ namespace Bimmux.RevitDaemon
                         _commitTracker.CommittedElementsBeforeCurrentGroup,
                         _commitTracker.AssimilatedCount);
                 }
+                _failureCollector.Reset();
                 return committedOutside;
             }
             finally
@@ -230,11 +295,37 @@ namespace Bimmux.RevitDaemon
 
         public void Complete()
         {
+            if (_dryRun)
+            {
+                CommitForDryRunProbe();
+                return;
+            }
+
             CommitActiveTransaction();
             if (_group != null && _group.HasStarted() && !_group.HasEnded())
-                _group.Assimilate();
+            {
+                var groupStatus = _group.Assimilate();
+                if (groupStatus != TransactionStatus.Committed)
+                {
+                    var groupWarnings = _failureCollector.GetWarningDicts(ResolveSyncKey);
+                    if (groupWarnings.Count > 0)
+                        _warnings?.AddRange(groupWarnings);
+                    var rollbackFailures = _failureCollector.GetRollbackFailureDicts(ResolveSyncKey);
+                    throw BuildRollbackException(groupStatus.ToString(), rollbackFailures, ResolveSyncKey, LastElement);
+                }
+            }
             _commitTracker.RecordComplete();
             _completed = true;
+        }
+
+        /// <summary>
+        /// Commits the active inner transaction to trigger full Revit commit-time validation and
+        /// failure capture, while keeping the outer <see cref="TransactionGroup"/> unassimilated so
+        /// <see cref="Dispose"/> always rolls back every change from the dry-run probe.
+        /// </summary>
+        public void CommitForDryRunProbe()
+        {
+            CommitActiveTransaction();
         }
 
         private void EnsureTransactionStarted()
@@ -242,10 +333,11 @@ namespace Bimmux.RevitDaemon
             if (_tx != null && _tx.HasStarted() && !_tx.HasEnded())
                 return;
 
+            _failureCollector.Reset();
             _txIndex++;
             string txName = _txIndex == 1 ? _groupName : $"{_groupName} (part {_txIndex})";
             _tx = new Transaction(_doc, txName);
-            _preprocessor = new BimmuxFailuresPreprocessor(_autoResolveErrors);
+            _preprocessor = new BimmuxFailuresPreprocessor(_autoResolveErrors, _failureCollector, ResolveSyncKey);
             var opts = _tx.GetFailureHandlingOptions();
             opts.SetFailuresPreprocessor(_preprocessor);
             opts.SetClearAfterRollback(true);
@@ -254,16 +346,60 @@ namespace Bimmux.RevitDaemon
         }
 
         /// <summary>
-        /// Pure-managed builder turning captured Revit failure records into a structured
-        /// <see cref="BimmuxException"/> with failure text, failure_id, element_ids, and resolved sync_keys.
+        /// Pure-managed builder producing <c>error.context</c> for <c>REVIT_TRANSACTION_ROLLED_BACK</c>
+        /// with enriched Revit failure records, <c>last_element</c> fallback context, and optional
+        /// bisection culprit details.
         /// </summary>
-        internal static BimmuxException BuildRollbackException(
+        internal static Dictionary<string, object> BuildRollbackErrorContext(
             string statusName,
             List<Dictionary<string, object>> capturedErrors,
-            Func<long, string> resolveSyncKeyByElementId = null)
+            Func<long, string> resolveSyncKeyByElementId = null,
+            LastElementContext lastElement = null,
+            IReadOnlyList<string> culpritSyncKeys = null,
+            IReadOnlyList<Dictionary<string, object>> bisectCulprits = null,
+            int? bisectProbes = null,
+            bool bisectInteractionOnly = false)
+        {
+            var enriched = EnrichRollbackFailures(capturedErrors, resolveSyncKeyByElementId, out _);
+            var ctx = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["transaction_status"] = statusName ?? "RolledBack",
+                ["failures"] = enriched
+            };
+
+            if (lastElement != null &&
+                (!string.IsNullOrEmpty(lastElement.SyncKey) || !string.IsNullOrEmpty(lastElement.Kind)))
+            {
+                ctx["last_element"] = lastElement.ToDictionary();
+            }
+
+            if (culpritSyncKeys != null && culpritSyncKeys.Count > 0)
+            {
+                ctx["culprit_sync_keys"] = culpritSyncKeys
+                    .Where(k => !string.IsNullOrEmpty(k))
+                    .Distinct(StringComparer.Ordinal)
+                    .ToList();
+            }
+
+            if (bisectCulprits != null && bisectCulprits.Count > 0)
+                ctx["bisect_culprits"] = bisectCulprits.ToList();
+
+            if (bisectProbes.HasValue)
+                ctx["bisect_probes"] = bisectProbes.Value;
+
+            if (bisectInteractionOnly)
+                ctx["bisect_interaction_only"] = true;
+
+            return ctx;
+        }
+
+        private static List<Dictionary<string, object>> EnrichRollbackFailures(
+            List<Dictionary<string, object>> capturedErrors,
+            Func<long, string> resolveSyncKeyByElementId,
+            out List<string> summaryParts)
         {
             var enriched = new List<Dictionary<string, object>>();
-            var summaryParts = new List<string>();
+            summaryParts = new List<string>();
 
             if (capturedErrors != null)
             {
@@ -272,6 +408,25 @@ namespace Bimmux.RevitDaemon
                     if (err == null) continue;
                     var copy = new Dictionary<string, object>(err, StringComparer.Ordinal);
                     var resolvedKeys = new List<string>();
+
+                    // Preserve sync_keys already resolved pre-rollback before elements were invalidated.
+                    if (copy.TryGetValue("sync_keys", out var existingKeysObj) &&
+                        existingKeysObj is System.Collections.IEnumerable existingKeysEnum)
+                    {
+                        foreach (var rawKey in existingKeysEnum)
+                        {
+                            string sk = Convert.ToString(rawKey);
+                            if (!string.IsNullOrEmpty(sk) && !resolvedKeys.Contains(sk, StringComparer.Ordinal))
+                                resolvedKeys.Add(sk);
+                        }
+                    }
+                    else
+                    {
+                        string existingSingle = JsonCodec.GetString(copy, "sync_key", string.Empty);
+                        if (!string.IsNullOrEmpty(existingSingle))
+                            resolvedKeys.Add(existingSingle);
+                    }
+
                     if (resolveSyncKeyByElementId != null &&
                         err.TryGetValue("element_ids", out var idsObj) &&
                         idsObj is System.Collections.IEnumerable idsEnum)
@@ -282,7 +437,7 @@ namespace Bimmux.RevitDaemon
                             {
                                 long eid = Convert.ToInt64(rawId);
                                 string sk = resolveSyncKeyByElementId(eid);
-                                if (!string.IsNullOrEmpty(sk) && !resolvedKeys.Contains(sk))
+                                if (!string.IsNullOrEmpty(sk) && !resolvedKeys.Contains(sk, StringComparer.Ordinal))
                                     resolvedKeys.Add(sk);
                             }
                             catch { }
@@ -304,21 +459,77 @@ namespace Bimmux.RevitDaemon
                 }
             }
 
-            string fullMsg = summaryParts.Count > 0
-                ? $"Revit transaction {statusName}: {string.Join(" | ", summaryParts)}"
-                : $"Revit transaction finished with status: {statusName}";
+            return enriched;
+        }
 
-            var ctx = new Dictionary<string, object>(StringComparer.Ordinal)
+        /// <summary>
+        /// Pure-managed builder turning captured Revit failure records into a structured
+        /// <see cref="BimmuxException"/> with failure text, failure_id, element_ids, resolved sync_keys,
+        /// last-processed element fallback, and optional bisection culprit summary.
+        /// </summary>
+        internal static BimmuxException BuildRollbackException(
+            string statusName,
+            List<Dictionary<string, object>> capturedErrors,
+            Func<long, string> resolveSyncKeyByElementId = null,
+            LastElementContext lastElement = null,
+            IReadOnlyList<string> culpritSyncKeys = null,
+            IReadOnlyList<Dictionary<string, object>> bisectCulprits = null,
+            int? bisectProbes = null,
+            bool bisectInteractionOnly = false)
+        {
+            var enriched = EnrichRollbackFailures(capturedErrors, resolveSyncKeyByElementId, out var summaryParts);
+            var ctx = BuildRollbackErrorContext(
+                statusName,
+                enriched,
+                resolveSyncKeyByElementId: null,
+                lastElement: lastElement,
+                culpritSyncKeys: culpritSyncKeys,
+                bisectCulprits: bisectCulprits,
+                bisectProbes: bisectProbes,
+                bisectInteractionOnly: bisectInteractionOnly);
+
+            string effectiveStatus = statusName ?? "RolledBack";
+            string fullMsg;
+            if (summaryParts.Count > 0)
             {
-                ["transaction_status"] = statusName ?? "RolledBack",
-                ["failures"] = enriched
-            };
+                fullMsg = $"Revit transaction {effectiveStatus}: {string.Join(" | ", summaryParts)}";
+            }
+            else if (lastElement != null && !string.IsNullOrEmpty(lastElement.SyncKey))
+            {
+                string pos = lastElement.Total > 0 ? $" [{lastElement.Index + 1}/{lastElement.Total}]" : string.Empty;
+                fullMsg = $"Revit transaction {effectiveStatus} (no failure message emitted by Revit; last processed element: {lastElement.Kind} '{lastElement.SyncKey}'{pos})";
+            }
+            else
+            {
+                fullMsg = $"Revit transaction finished with status: {effectiveStatus}";
+            }
+
+            var distinctCulprits = culpritSyncKeys != null
+                ? culpritSyncKeys.Where(k => !string.IsNullOrEmpty(k)).Distinct(StringComparer.Ordinal).ToList()
+                : null;
+            if (distinctCulprits != null && distinctCulprits.Count > 0)
+            {
+                fullMsg += $"; bisect culprits: [{string.Join(", ", distinctCulprits)}]";
+            }
+
+            string primarySyncKey = null;
+            if (distinctCulprits != null && distinctCulprits.Count == 1)
+                primarySyncKey = distinctCulprits[0];
+            else if (enriched.Count > 0)
+                primarySyncKey = JsonCodec.GetString(enriched[0], "sync_key", null);
+            else if (lastElement != null && !string.IsNullOrEmpty(lastElement.SyncKey))
+                primarySyncKey = lastElement.SyncKey;
+
+            string hint = enriched.Count == 0 && (distinctCulprits == null || distinctCulprits.Count == 0)
+                ? "Revit rolled back without emitting a failure description. Check error.context.last_element or retry apply with \"bisect_on_rollback\": true to pinpoint the failing element."
+                : "Inspect error.context.failures (message, failure_id, element_ids, sync_keys), last_element, and warnings to resolve the Revit constraint or Copy/Monitor conflict.";
 
             return new BimmuxException(
                 "REVIT_TRANSACTION_ROLLED_BACK",
                 fullMsg,
-                hint: "Inspect error.context.failures (message, failure_id, element_ids, sync_keys) and warnings to resolve the Revit constraint or Copy/Monitor conflict.",
+                hint: hint,
                 retryable: false,
+                syncKey: primarySyncKey,
                 context: ctx);
         }
 
@@ -328,18 +539,23 @@ namespace Bimmux.RevitDaemon
             if (_tx == null) return;
 
             TransactionStatus status = TransactionStatus.Uninitialized;
-            List<Dictionary<string, object>> capturedErrors = null;
+            List<Dictionary<string, object>> rollbackFailures = null;
             try
             {
                 if (_tx.HasStarted() && !_tx.HasEnded())
                 {
                     status = _tx.Commit();
-                    if (_preprocessor != null)
+                    var collectedWarnings = _failureCollector.GetWarningDicts(ResolveSyncKey);
+                    if (collectedWarnings.Count > 0)
+                        _warnings.AddRange(collectedWarnings);
+
+                    if (status == TransactionStatus.Committed)
                     {
-                        if (_preprocessor.CapturedWarnings.Count > 0)
-                            _warnings.AddRange(_preprocessor.CapturedWarnings);
-                        if (_preprocessor.CapturedErrors.Count > 0)
-                            capturedErrors = new List<Dictionary<string, object>>(_preprocessor.CapturedErrors);
+                        _failureCollector.Reset();
+                    }
+                    else
+                    {
+                        rollbackFailures = _failureCollector.GetRollbackFailureDicts(ResolveSyncKey);
                     }
                 }
                 else
@@ -355,44 +571,52 @@ namespace Bimmux.RevitDaemon
             }
 
             if (status != TransactionStatus.Committed)
-                throw BuildRollbackException(status.ToString(), capturedErrors, _resolveSyncKeyByElementId);
+                throw BuildRollbackException(status.ToString(), rollbackFailures, ResolveSyncKey, LastElement);
         }
 
         public void Dispose()
         {
-            if (!_completed)
+            try
             {
-                try { EndElement(keep: false); } catch { }
-                if (_tx != null)
+                if (!_completed)
                 {
-                    try
+                    try { EndElement(keep: false); } catch { }
+                    if (_tx != null)
                     {
-                        if (_tx.HasStarted() && !_tx.HasEnded())
-                            _tx.RollBack();
+                        try
+                        {
+                            if (_tx.HasStarted() && !_tx.HasEnded())
+                                _tx.RollBack();
+                        }
+                        catch { }
+                        try { _tx.Dispose(); } catch { }
+                        _tx = null;
                     }
-                    catch { }
-                    try { _tx.Dispose(); } catch { }
-                    _tx = null;
-                }
 
-                if (_group != null)
-                {
-                    try
+                    if (_group != null)
                     {
-                        if (_group.HasStarted() && !_group.HasEnded())
-                            _group.RollBack();
+                        try
+                        {
+                            if (_group.HasStarted() && !_group.HasEnded())
+                                _group.RollBack();
+                        }
+                        catch { }
+                        try { _group.Dispose(); } catch { }
+                        _group = null;
                     }
-                    catch { }
-                    try { _group.Dispose(); } catch { }
+                }
+                else
+                {
+                    try { _tx?.Dispose(); } catch { }
+                    try { _group?.Dispose(); } catch { }
+                    _tx = null;
                     _group = null;
                 }
             }
-            else
+            finally
             {
-                try { _tx?.Dispose(); } catch { }
-                try { _group?.Dispose(); } catch { }
-                _tx = null;
-                _group = null;
+                try { _failuresScope?.Dispose(); } catch { }
+                _failuresScope = null;
             }
         }
     }
