@@ -328,14 +328,94 @@ namespace Bimmux.RevitDaemon
             return targetInternalZFt - baseOffsetFt;
         }
 
+        [ThreadStatic]
+        private static bool _keepExistingLevelsActive;
+
+        private sealed class KeepExistingLevelsScope : IDisposable
+        {
+            private readonly bool _previous;
+            private bool _disposed;
+
+            public KeepExistingLevelsScope(bool active)
+            {
+                _previous = _keepExistingLevelsActive;
+                _keepExistingLevelsActive = active;
+            }
+
+            public void Dispose()
+            {
+                if (_disposed) return;
+                _disposed = true;
+                _keepExistingLevelsActive = _previous;
+            }
+        }
+
+        internal static IDisposable EnterKeepExistingLevelsScope(bool keepExistingLevels)
+        {
+            return new KeepExistingLevelsScope(keepExistingLevels);
+        }
+
+        /// <summary>
+        /// Belt-and-suspenders Copy/Monitor detection on a Revit <see cref="Level"/> (ARC-249):
+        /// checks both <c>IsMonitoringLinkElement()</c> and <c>GetMonitoredLinkElementIds().Count &gt; 0</c>.
+        /// </summary>
+        internal static bool IsMonitoredLevel(Level lvl, out List<long> monitoredLinkIds)
+        {
+            monitoredLinkIds = new List<long>();
+            if (lvl == null || !lvl.IsValidObject)
+                return false;
+
+            bool isMonitoring = false;
+            try { isMonitoring = lvl.IsMonitoringLinkElement(); } catch { }
+            try
+            {
+                var ids = lvl.GetMonitoredLinkElementIds();
+                if (ids != null)
+                {
+                    foreach (var id in ids)
+                    {
+                        if (id != null && id != ElementId.InvalidElementId)
+                            monitoredLinkIds.Add(id.Value);
+                    }
+                }
+            }
+            catch { }
+            return isMonitoring || monitoredLinkIds.Count > 0;
+        }
+
         private static void SetLevelInternalElevation(
             BimBuildContext b,
             Level lvl,
             double targetInternalZFt,
-            string syncKey)
+            string syncKey,
+            bool isExistingLevel = false)
         {
             if (lvl == null) return;
             double curProjZ = lvl.ProjectElevation;
+            if (isExistingLevel)
+            {
+                double irElevMm = targetInternalZFt * 304.8;
+                double revitElevMm = curProjZ * 304.8;
+                double deltaMm = irElevMm - revitElevMm;
+                bool isMonitored = IsMonitoredLevel(lvl, out var monitoredLinkIds);
+                if (BaselineDiffHelper.ShouldProtectMonitoredLevelElevation(isMonitored, monitoredLinkIds.Count, deltaMm))
+                {
+                    b.Warnings.Add(BaselineDiffHelper.BuildMonitoredLevelProtectedWarning(
+                        syncKey,
+                        lvl.Name ?? string.Empty,
+                        lvl.Id.Value,
+                        irElevMm,
+                        revitElevMm,
+                        monitoredLinkIds,
+                        compensatedByKeepExistingLevels: _keepExistingLevelsActive));
+                    return;
+                }
+                if (_keepExistingLevelsActive)
+                {
+                    return;
+                }
+            }
+
             if (Math.Abs(targetInternalZFt - curProjZ) > 1e-6)
             {
                 double targetElevProp = ComputeTargetLevelElevationPropertyFt(targetInternalZFt, curProjZ, lvl.Elevation);
@@ -367,7 +447,7 @@ namespace Bimmux.RevitDaemon
 
             if (existing?.Element is Level existingLvl)
             {
-                SetLevelInternalElevation(b, existingLvl, elevFt, syncKey);
+                SetLevelInternalElevation(b, existingLvl, elevFt, syncKey, isExistingLevel: true);
                 if (!string.IsNullOrEmpty(name) && existingLvl.Name != name)
                     existingLvl.Name = name;
                 if (createView)
@@ -380,7 +460,7 @@ namespace Bimmux.RevitDaemon
             if (!string.IsNullOrEmpty(name) && b.LevelsByName.TryGetValue(name, out var namedLvl))
             {
                 var existingTrack = ElementTracker.TryRead(namedLvl);
-                double elevDiffMm = (elevFt - namedLvl.ProjectElevation) * 304.8;
+                double elevDiffMm = _keepExistingLevelsActive ? 0.0 : (elevFt - namedLvl.ProjectElevation) * 304.8;
                 string decision = ClassifyNamedLevelAdoption(
                     hasNamedLevel: true,
                     namedLevelTracked: existingTrack != null,
@@ -389,7 +469,7 @@ namespace Bimmux.RevitDaemon
                     elevationDiffMm: elevDiffMm);
                 if (decision == "conflict")
                     throw LevelNameConflict(namedLvl, name, syncKey);
-                SetLevelInternalElevation(b, namedLvl, elevFt, syncKey);
+                SetLevelInternalElevation(b, namedLvl, elevFt, syncKey, isExistingLevel: true);
                 if (createView)
                     EnsureFloorPlanViewForLevel(b, namedLvl, syncKey);
                 return new BimApplyItemResult { Element = namedLvl, Action = "adopted" };
@@ -398,7 +478,7 @@ namespace Bimmux.RevitDaemon
             var created = Level.Create(b.Doc, elevFt);
             b.Doc.Regenerate();
             // Adjust if the default LevelType uses a non-zero Project Base Point / Survey Point elevation base
-            SetLevelInternalElevation(b, created, elevFt, syncKey);
+            SetLevelInternalElevation(b, created, elevFt, syncKey, isExistingLevel: false);
             if (!string.IsNullOrEmpty(name))
                 created.Name = name;
             if (createView)
@@ -475,6 +555,10 @@ namespace Bimmux.RevitDaemon
             public long? ElementId;
             public double? MoveMm;
             public BimmuxException Conflict;
+            public bool MonitoredProtected;
+            public List<long> MonitoredLinkIds;
+            public double? IrElevationMm;
+            public double? RevitElevationMm;
         }
 
         /// <summary>
@@ -488,7 +572,8 @@ namespace Bimmux.RevitDaemon
             string syncKey,
             CoordContext ctx,
             Dictionary<string, Level> levelsByName,
-            string sourceId = "")
+            string sourceId = "",
+            bool keepExistingLevels = false)
         {
             string name = JsonCodec.GetString(el, "name")?.Trim();
             if (string.IsNullOrEmpty(name))
@@ -497,19 +582,33 @@ namespace Bimmux.RevitDaemon
             if (kind == "level" && levelsByName.TryGetValue(name, out var lvl))
             {
                 var existingTrack = ElementTracker.TryRead(lvl);
-                double moveMm = (ctx.ToFeet(GetDouble(el, "elevation", 0.0)) + ctx.OriginFeet.Z - lvl.ProjectElevation) * 304.8;
+                double irElevMm = (ctx.ToFeet(GetDouble(el, "elevation", 0.0)) + ctx.OriginFeet.Z) * 304.8;
+                double revitElevMm = lvl.ProjectElevation * 304.8;
+                double moveMm = irElevMm - revitElevMm;
+                bool isMonitored = IsMonitoredLevel(lvl, out var monitoredLinkIds);
+                bool monitoredProtected = BaselineDiffHelper.ShouldProtectMonitoredLevelElevation(
+                    isMonitored,
+                    monitoredLinkIds.Count,
+                    moveMm);
                 string decision = ClassifyNamedLevelAdoption(
                     hasNamedLevel: true,
                     namedLevelTracked: existingTrack != null,
                     trackedSourceId: existingTrack?.SourceId,
                     currentSourceId: sourceId,
-                    elevationDiffMm: moveMm);
+                    elevationDiffMm: keepExistingLevels ? 0.0 : moveMm);
+                double? reportedMoveMm = (!keepExistingLevels && !monitoredProtected && decision == "adopt" && Math.Abs(moveMm) > 0.5)
+                    ? Math.Round(moveMm, 1)
+                    : (double?)null;
                 return new NamedDatumPlan
                 {
                     Action = decision,
                     ElementId = lvl.Id.Value,
-                    MoveMm = decision == "adopt" && Math.Abs(moveMm) > 0.5 ? Math.Round(moveMm, 1) : (double?)null,
-                    Conflict = decision == "conflict" ? LevelNameConflict(lvl, name, syncKey) : null
+                    MoveMm = reportedMoveMm,
+                    Conflict = decision == "conflict" ? LevelNameConflict(lvl, name, syncKey) : null,
+                    MonitoredProtected = monitoredProtected,
+                    MonitoredLinkIds = monitoredLinkIds,
+                    IrElevationMm = irElevMm,
+                    RevitElevationMm = revitElevMm
                 };
             }
 

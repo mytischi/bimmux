@@ -835,6 +835,87 @@ pub(crate) fn enforce_guards_for_target_at(
     Ok(())
 }
 
+pub(crate) fn normalize_delete_keys(raw: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for entry in raw {
+        for part in entry.split(',') {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+                out.push(trimmed.to_string());
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn prepare_baseline_rpc_params_with_threshold(
+    baseline_path: Option<&Path>,
+    delete_keys: &[String],
+    base_params: &mut Map<String, Value>,
+    threshold: usize,
+) -> Result<Option<PathBuf>, CliError> {
+    let normalized_keys = normalize_delete_keys(delete_keys);
+    if !normalized_keys.is_empty() && baseline_path.is_none() {
+        return Err(CliError::validation(
+            "DELETE_KEYS_REQUIRES_BASELINE",
+            "--delete-keys requires --baseline <file.ir.json>.",
+            "Pass --baseline <file.ir.json> alongside --delete-keys, or use --prune for tracked-element cleanup.",
+            None,
+        ));
+    }
+
+    let Some(bp) = baseline_path else {
+        return Ok(None);
+    };
+
+    let loaded_baseline = ir::load_ir(Some(bp))?;
+    let serialized = serde_json::to_string(&loaded_baseline.doc).map_err(|e| {
+        CliError::new(
+            EXIT_INTERNAL,
+            "SERIALIZATION_ERROR",
+            format!("Failed serializing baseline IR payload: {}", e),
+        )
+    })?;
+
+    if !normalized_keys.is_empty() {
+        base_params.insert("explicit_delete_keys".into(), json!(normalized_keys));
+    }
+
+    if serialized.len() > threshold {
+        let ts = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0)
+            + OOB_TEMP_SEQ.fetch_add(1, Ordering::Relaxed) as u128;
+        let tmp_path = std::env::temp_dir().join(format!(
+            "bimmux_baseline_{}_{}.json",
+            std::process::id(),
+            ts
+        ));
+        fs::write(&tmp_path, serialized.as_bytes()).map_err(|e| {
+            CliError::new(
+                EXIT_INTERNAL,
+                "IO_ERROR",
+                format!(
+                    "Failed writing out-of-band baseline IR payload '{}': {}",
+                    tmp_path.display(),
+                    e
+                ),
+            )
+        })?;
+        base_params.insert(
+            "baseline_path".into(),
+            Value::String(tmp_path.to_string_lossy().to_string()),
+        );
+        base_params.insert("baseline_delete_after_read".into(), Value::Bool(false));
+        Ok(Some(tmp_path))
+    } else {
+        base_params.insert("baseline_ir".into(), loaded_baseline.doc);
+        Ok(None)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn run_plan(
     cli: &Cli,
@@ -848,6 +929,9 @@ pub fn run_plan(
     only: &[String],
     shared_params: Option<&Path>,
     families: FamilyPolicy,
+    baseline: Option<&Path>,
+    delete_keys: &[String],
+    keep_existing_levels: bool,
     json_mode: bool,
 ) -> Result<u8, CliError> {
     let mut loaded = ir::load_ir(input)?;
@@ -875,19 +959,38 @@ pub fn run_plan(
 
     let client_lossy = bimmux_ir::summarize_lossy_elements(&loaded.doc);
 
-    let target = pipe::resolve_target(cli.target.as_deref())?;
+    let mut base_params = Map::new();
+    let baseline_tmp = prepare_baseline_rpc_params_with_threshold(
+        baseline,
+        delete_keys,
+        &mut base_params,
+        oob_threshold_bytes(),
+    )?;
+
+    let target = match pipe::resolve_target(cli.target.as_deref()) {
+        Ok(t) => t,
+        Err(e) => {
+            if let Some(tmp) = baseline_tmp {
+                let _ = fs::remove_file(tmp);
+            }
+            return Err(e);
+        }
+    };
     let ir_ver_warn = update::check_ir_source_version(
         &loaded.doc,
         update::CURRENT_VERSION,
         target.meta.daemon_version.as_deref(),
     );
-    let mut base_params = Map::new();
     base_params.insert("prune".into(), Value::Bool(prune));
     base_params.insert("fallback_types".into(), Value::Bool(fallback_types));
     base_params.insert("apply_annotations".into(), Value::Bool(!no_annotations));
     base_params.insert(
         "family_policy".into(),
         Value::String(families.as_str().to_string()),
+    );
+    base_params.insert(
+        "keep_existing_levels".into(),
+        Value::Bool(keep_existing_levels),
     );
     base_params.insert(
         "expected_doc".into(),
@@ -905,7 +1008,11 @@ pub fn run_plan(
             );
         }
     }
-    let mut resp = call_plan(&target.meta.pipe_name, &loaded.doc, base_params, 35000)?;
+    let plan_res = call_plan(&target.meta.pipe_name, &loaded.doc, base_params, 35000);
+    if let Some(tmp) = baseline_tmp {
+        let _ = fs::remove_file(tmp);
+    }
+    let mut resp = plan_res?;
     if let Some(res_obj) = resp.get_mut("result").and_then(Value::as_object_mut) {
         if let Some(ref outcome) = only_outcome {
             res_obj.insert("only_filter".into(), outcome.summary_json.clone());
@@ -966,6 +1073,9 @@ pub fn run_apply(
     shared_params: Option<&Path>,
     families: FamilyPolicy,
     allow_lossy: bool,
+    baseline: Option<&Path>,
+    delete_keys: &[String],
+    keep_existing_levels: bool,
     json_mode: bool,
 ) -> Result<u8, CliError> {
     let effective_timeout_ms = timeout_ms.max(1000);
@@ -994,14 +1104,34 @@ pub fn run_apply(
         None
     };
 
-    let target = pipe::resolve_target(cli.target.as_deref())?;
-    enforce_guards_for_target(&target, cli.doc.as_deref(), "apply")?;
+    let mut base_params = Map::new();
+    let baseline_tmp = prepare_baseline_rpc_params_with_threshold(
+        baseline,
+        delete_keys,
+        &mut base_params,
+        oob_threshold_bytes(),
+    )?;
+
+    let target = match pipe::resolve_target(cli.target.as_deref()) {
+        Ok(t) => t,
+        Err(e) => {
+            if let Some(tmp) = baseline_tmp {
+                let _ = fs::remove_file(tmp);
+            }
+            return Err(e);
+        }
+    };
+    if let Err(e) = enforce_guards_for_target(&target, cli.doc.as_deref(), "apply") {
+        if let Some(tmp) = baseline_tmp {
+            let _ = fs::remove_file(tmp);
+        }
+        return Err(e);
+    }
     let ir_ver_warn = update::check_ir_source_version(
         &loaded.doc,
         update::CURRENT_VERSION,
         target.meta.daemon_version.as_deref(),
     );
-    let mut base_params = Map::new();
     base_params.insert("prune".into(), Value::Bool(prune));
     base_params.insert("fallback_types".into(), Value::Bool(fallback_types));
     base_params.insert("apply_annotations".into(), Value::Bool(!no_annotations));
@@ -1011,6 +1141,10 @@ pub fn run_apply(
         Value::String(families.as_str().to_string()),
     );
     base_params.insert("allow_lossy".into(), Value::Bool(allow_lossy));
+    base_params.insert(
+        "keep_existing_levels".into(),
+        Value::Bool(keep_existing_levels),
+    );
     base_params.insert("base_dir".into(), Value::String(loaded.base_dir));
     base_params.insert(
         "expected_doc".into(),
@@ -1028,14 +1162,18 @@ pub fn run_apply(
             );
         }
     }
-    let mut resp = apply_batches::call_apply(
+    let apply_res = apply_batches::call_apply(
         &target.meta.pipe_name,
         &loaded.doc,
         base_params,
         effective_timeout_ms,
         batch_seconds,
         |batch| eprintln!("{}", apply_batches::progress_line(batch)),
-    )?;
+    );
+    if let Some(tmp) = baseline_tmp {
+        let _ = fs::remove_file(tmp);
+    }
+    let mut resp = apply_res?;
     if let Some(ref outcome) = only_outcome {
         if let Some(res_obj) = resp.get_mut("result").and_then(Value::as_object_mut) {
             res_obj.insert("only_filter".into(), outcome.summary_json.clone());
@@ -1208,6 +1346,126 @@ pub(crate) fn format_plan_family_actions_lines(res: &Value) -> Vec<String> {
     lines
 }
 
+pub(crate) fn format_baseline_diff_lines(res: &Value) -> Vec<String> {
+    let Some(bd) = res.get("baseline_diff").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    let summary = bd.get("summary").and_then(Value::as_object);
+    let unchanged = summary
+        .and_then(|s| s.get("unchanged"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let changed = summary
+        .and_then(|s| s.get("changed"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let added = summary
+        .and_then(|s| s.get("added"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let removed = summary
+        .and_then(|s| s.get("removed"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let explicit_deletes = summary
+        .and_then(|s| s.get("explicit_deletes"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+
+    let mut lines = Vec::new();
+    lines.push(format!(
+        "  Baseline diff: ={} unchanged (skipped), ~{} changed, +{} added, -{} removed ({} explicit delete(s))",
+        unchanged, changed, added, removed, explicit_deletes
+    ));
+    if let Some(changed_arr) = bd.get("changed").and_then(Value::as_array) {
+        for item in changed_arr.iter().take(15) {
+            let sk = item
+                .get("sync_key")
+                .and_then(Value::as_str)
+                .unwrap_or("?");
+            let fields: Vec<&str> = item
+                .get("changed_fields")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            let prot: Vec<&str> = item
+                .get("protected_fields")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            let prot_note = if prot.is_empty() {
+                String::new()
+            } else {
+                format!(" [protected: {}]", prot.join(", "))
+            };
+            lines.push(format!(
+                "    ~ {} changed: {}{}",
+                sk,
+                fields.join(", "),
+                prot_note
+            ));
+        }
+    }
+    lines
+}
+
+pub(crate) fn format_kept_levels_lines(res: &Value) -> Vec<String> {
+    let Some(kl) = res.get("kept_levels").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    let deltas = kl
+        .get("level_deltas")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let comp_count = kl
+        .get("compensated_elements")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if deltas.is_empty() {
+        return vec!["  Kept existing levels (--keep-existing-levels): 0 level elevation delta(s)".to_string()];
+    }
+    let mut lines = Vec::with_capacity(deltas.len() + 1);
+    lines.push(format!(
+        "  Kept existing levels (--keep-existing-levels): {} level delta(s), {} element(s) compensated",
+        deltas.len(),
+        comp_count
+    ));
+    for d in deltas {
+        let name = d
+            .get("level_name")
+            .and_then(Value::as_str)
+            .unwrap_or("?");
+        let ir_z = d
+            .get("ir_elevation_mm")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        let rvt_z = d
+            .get("revit_elevation_mm")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        let dz = d.get("delta_z_mm").and_then(Value::as_f64).unwrap_or(0.0);
+        let elem_cnt = d
+            .get("compensated_elements")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let mon_tag = if d.get("is_monitored").and_then(Value::as_bool) == Some(true) {
+            " [monitored]"
+        } else {
+            ""
+        };
+        lines.push(format!(
+            "    - {}: IR {:.1} mm vs Revit {:.1} mm (delta {:+.1} mm, {} element(s) compensated){}",
+            name, ir_z, rvt_z, dz, elem_cnt, mon_tag
+        ));
+    }
+    lines
+}
+
 pub(crate) fn print_plan_human(res: &Value, latency_ms: f64) {
     let s = &res["summary"];
     println!(
@@ -1221,6 +1479,12 @@ pub(crate) fn print_plan_human(res: &Value, latency_ms: f64) {
         s["noop"].as_u64().unwrap_or(0),
         s["total"].as_u64().unwrap_or(0),
     );
+    for line in format_baseline_diff_lines(res) {
+        println!("{}", line);
+    }
+    for line in format_kept_levels_lines(res) {
+        println!("{}", line);
+    }
     if let Some(lossy_line) = format_plan_lossy_line(res) {
         println!("  {}", lossy_line);
     }
@@ -1415,6 +1679,12 @@ pub(crate) fn print_apply_human(res: &Value, warnings: &Value, latency_ms: f64) 
         s["skipped"].as_u64().unwrap_or(0),
         s["failed"].as_u64().unwrap_or(0),
     );
+    for line in format_baseline_diff_lines(res) {
+        println!("{}", line);
+    }
+    for line in format_kept_levels_lines(res) {
+        println!("{}", line);
+    }
     if let Some(sp) = res["shared_params_created"].as_array() {
         if !sp.is_empty() {
             let names: Vec<&str> = sp
@@ -2681,6 +2951,9 @@ mod tests {
                 None,
                 FamilyPolicy::Existing,
                 false,
+                None,
+                &[],
+                false,
                 true,
             )
             .unwrap_err()
@@ -3467,5 +3740,174 @@ mod tests {
         assert!(fam_lines[2].contains("Pilaster_A") && fam_lines[2].contains("reuse_native"));
         assert!(fam_lines[2].contains("dx=12.5, dy=0.0, dz=8.0, origin=6.2"));
         assert!(fam_lines[3].contains("CW_Standard") && fam_lines[3].contains("create_new"));
+    }
+
+    #[test]
+    fn arc243_arc249_cli_flags_baseline_payload_and_human_formatting() {
+        use crate::cli_args::Commands;
+        use clap::Parser;
+
+        // 1. Clap parsing on plan and apply
+        let p = Cli::try_parse_from([
+            "bimmux",
+            "plan",
+            "incoming.ir.json",
+            "--baseline",
+            "baseline.ir.json",
+            "--delete-keys",
+            "wall/old_1,uid-2",
+            "--delete-keys",
+            "wall/old_3",
+            "--keep-existing-levels",
+        ])
+        .unwrap();
+        match p.command {
+            Commands::Plan {
+                baseline,
+                delete_keys,
+                keep_existing_levels,
+                ..
+            } => {
+                assert_eq!(baseline, Some(PathBuf::from("baseline.ir.json")));
+                assert_eq!(delete_keys, vec!["wall/old_1,uid-2", "wall/old_3"]);
+                assert!(keep_existing_levels);
+            }
+            _ => panic!("expected Plan"),
+        }
+
+        let a = Cli::try_parse_from([
+            "bimmux",
+            "apply",
+            "incoming.ir.json",
+            "--baseline",
+            "baseline.ir.json",
+            "--delete-keys",
+            "wall/old_1",
+            "--keep-existing-levels",
+        ])
+        .unwrap();
+        match a.command {
+            Commands::Apply {
+                baseline,
+                delete_keys,
+                keep_existing_levels,
+                ..
+            } => {
+                assert_eq!(baseline, Some(PathBuf::from("baseline.ir.json")));
+                assert_eq!(delete_keys, vec!["wall/old_1"]);
+                assert!(keep_existing_levels);
+            }
+            _ => panic!("expected Apply"),
+        }
+
+        // 2. normalize_delete_keys splits CSV, trims, and deduplicates
+        let norm = normalize_delete_keys(&[
+            " wall/W1 , uid-2 ".to_string(),
+            "wall/W1".to_string(),
+            " , wall/W3 ".to_string(),
+        ]);
+        assert_eq!(norm, vec!["wall/W1", "uid-2", "wall/W3"]);
+
+        // 3. --delete-keys without --baseline fails validation
+        let mut empty_params = Map::new();
+        let err = prepare_baseline_rpc_params_with_threshold(
+            None,
+            &["wall/W1".to_string()],
+            &mut empty_params,
+            1024,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "DELETE_KEYS_REQUIRES_BASELINE");
+        assert_eq!(err.exit_code, EXIT_VALIDATION_OR_DIFF);
+
+        // 4. Inline vs out-of-band baseline payload
+        let dir = std::env::temp_dir().join(format!(
+            "bimmux_arc243_{}_{}",
+            std::process::id(),
+            crate::errors::now_ms()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let baseline_file = dir.join("baseline.ir.json");
+        fs::write(
+            &baseline_file,
+            r#"{"schema_version":"0.3","units":"mm","elements":[{"sync_key":"wall/W1","kind":"wall","level":"Level 1","type_name":"Wall_A","curve":{"type":"line","start":[0,0,0],"end":[4000,0,0]}}]}"#,
+        )
+        .unwrap();
+
+        let mut inline_params = Map::new();
+        let tmp_none = prepare_baseline_rpc_params_with_threshold(
+            Some(&baseline_file),
+            &["wall/old_1,uid-2".to_string()],
+            &mut inline_params,
+            1024 * 1024,
+        )
+        .unwrap();
+        assert!(tmp_none.is_none());
+        assert!(inline_params.contains_key("baseline_ir"));
+        assert_eq!(
+            inline_params["explicit_delete_keys"],
+            json!(["wall/old_1", "uid-2"])
+        );
+
+        let mut oob_params = Map::new();
+        let tmp_some = prepare_baseline_rpc_params_with_threshold(
+            Some(&baseline_file),
+            &[],
+            &mut oob_params,
+            16,
+        )
+        .unwrap();
+        let tmp_path = tmp_some.expect("baseline OOB temp file should be created");
+        assert!(tmp_path.exists());
+        assert!(oob_params.get("baseline_ir").is_none());
+        assert_eq!(oob_params["baseline_delete_after_read"], Value::Bool(false));
+        let _ = fs::remove_file(&tmp_path);
+        let _ = fs::remove_dir_all(&dir);
+
+        // 5. Human output formatting for baseline_diff and kept_levels
+        let res = json!({
+            "baseline_diff": {
+                "enabled": true,
+                "summary": {
+                    "unchanged": 10,
+                    "changed": 1,
+                    "added": 2,
+                    "removed": 3,
+                    "explicit_deletes": 1
+                },
+                "changed": [
+                    {
+                        "sync_key": "cw/facade_01",
+                        "changed_fields": ["parameters.Mark"],
+                        "protected_fields": ["curtain.panels", "workset"]
+                    }
+                ]
+            },
+            "kept_levels": {
+                "enabled": true,
+                "compensated_elements": 6,
+                "level_deltas": [
+                    {
+                        "level_name": "Level 1",
+                        "ir_elevation_mm": 150.0,
+                        "revit_elevation_mm": 0.0,
+                        "delta_z_mm": 150.0,
+                        "is_monitored": true,
+                        "compensated_elements": 4
+                    }
+                ]
+            }
+        });
+
+        let bd_lines = format_baseline_diff_lines(&res);
+        assert_eq!(bd_lines.len(), 2);
+        assert!(bd_lines[0].contains("=10 unchanged (skipped)"));
+        assert!(bd_lines[0].contains("1 explicit delete(s)"));
+        assert!(bd_lines[1].contains("cw/facade_01") && bd_lines[1].contains("curtain.panels"));
+
+        let kl_lines = format_kept_levels_lines(&res);
+        assert_eq!(kl_lines.len(), 2);
+        assert!(kl_lines[0].contains("1 level delta(s), 6 element(s) compensated"));
+        assert!(kl_lines[1].contains("Level 1") && kl_lines[1].contains("+150.0 mm") && kl_lines[1].contains("[monitored]"));
     }
 }
