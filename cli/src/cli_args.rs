@@ -308,6 +308,9 @@ pub enum Commands {
     /// Derive IPMS 1/2 storey envelope area zones (gross exterior & net interior) from walls, slabs, and shafts
     Zones(ZonesArgs),
 
+    /// Compare two 3D/BIM models across .bimc, IFC, GLB/glTF, OBJ/STL, Scene IR, and live Revit
+    Compare(CompareArgs),
+
     /// Git-style external plugin dispatch (`bimmux <tool> ...` -> `bimmux-<tool> ...`)
     #[command(external_subcommand)]
     External(Vec<String>),
@@ -1154,6 +1157,43 @@ pub struct ZonesDeriveArgs {
     pub source_scope: Option<String>,
 }
 
+#[derive(Args)]
+pub struct CompareArgs {
+    /// Source model: .bimc, .ifc, .glb, .gltf, .obj, .stl, .json, .ndjson, '-' (stdin), or 'revit[:<target>]'
+    pub source: String,
+
+    /// Target model: .bimc, .ifc, .glb, .gltf, .obj, .stl, .json, .ndjson, '-' (stdin), or 'revit[:<target>]'
+    pub target: String,
+
+    /// Displacement threshold in millimeters above which a paired element counts as shifted (default: 5.0)
+    #[arg(long, default_value_t = 5.0)]
+    pub shift_tolerance_mm: f64,
+
+    /// Relative volume difference threshold in percent above which a paired element counts as volume_changed (default: 5.0)
+    #[arg(long, default_value_t = 5.0)]
+    pub volume_tolerance_pct: f64,
+
+    /// Maximum spatial search radius in millimeters for fallback proximity pairing (default: 15000.0)
+    #[arg(long, default_value_t = 15_000.0)]
+    pub match_radius_mm: f64,
+
+    /// Compare only elements matching these normalized kind(s) (repeatable or comma-separated)
+    #[arg(long = "only")]
+    pub only: Vec<String>,
+
+    /// Exclude elements matching these normalized kind(s) (repeatable or comma-separated)
+    #[arg(long = "ignore-kind")]
+    pub ignore_kind: Vec<String>,
+
+    /// Optional Revit document title/path filter when source is 'revit[:<target>]' (overrides global --doc)
+    #[arg(long)]
+    pub source_doc: Option<String>,
+
+    /// Optional Revit document title/path filter when target is 'revit[:<target>]' (overrides global --doc)
+    #[arg(long)]
+    pub target_doc: Option<String>,
+}
+
 pub fn command_name(cmd: &Commands) -> &'static str {
     match cmd {
         Commands::Targets => "targets",
@@ -1200,6 +1240,7 @@ pub fn command_name(cmd: &Commands) -> &'static str {
         Commands::Cockpit(_) => "cockpit",
         Commands::Audit(_) => "audit",
         Commands::Zones(_) => "zones",
+        Commands::Compare(_) => "compare",
         Commands::External(_) => "plugin",
     }
 }
