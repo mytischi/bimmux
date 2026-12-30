@@ -223,21 +223,23 @@ namespace Bimmux.RevitDaemon
         }
 
         /// <summary>
-        /// Returns true ONLY when the existing Revit family carries explicit bimmux ownership provenance
-        /// (<see cref="ElementTracker.OriginOwnerBimmuxCreated"/> in BimmuxOwnershipSchema on the family or its
-        /// symbols, or legacy <c>[bimmux:owned]</c> / <see cref="BimBuilder.OwnTypeMark"/> in Type Comments)
-        /// and is NOT marked <see cref="ElementTracker.OriginOwnerAdoptedNative"/>.
-        /// Any pre-existing studio/native family returns false and is protected from overwrite by default.
+        /// Returns true ONLY when the existing Revit family carries explicit bimmux ownership provenance:
+        /// <list type="bullet">
+        /// <item><see cref="ElementTracker.OriginOwnerBimmuxCreated"/> in BimmuxOwnershipSchema on the family or its symbols,</item>
+        /// <item>legacy <c>[bimmux:owned]</c> / <see cref="BimBuilder.OwnTypeMark"/> in symbol Type Comments, or</item>
+        /// <item>legacy <c>BimmuxTrackSchema</c> sync key starting with <see cref="BimBuilder.FamilyTrackKeyPrefix"/> (<c>family_def:</c>) written by pre-ownership bimmux releases.</item>
+        /// </list>
+        /// Always returns false when <see cref="ElementTracker.OriginOwnerAdoptedNative"/> is recorded on the family or any symbol,
+        /// or when no bimmux ownership marker is present (untracked native/studio family).
         /// </summary>
         internal static bool IsBimmuxOwnedFamily(
             string familyOriginOwner,
             IEnumerable<string> symbolOriginOwners = null,
-            IEnumerable<string> symbolTypeComments = null)
+            IEnumerable<string> symbolTypeComments = null,
+            string familyTrackedSyncKey = null)
         {
             if (ElementTracker.IsAdoptedNativeOwner(familyOriginOwner))
                 return false;
-            if (CurtainTypeDiffHelper.IsBimmuxOwnedType(familyOriginOwner))
-                return true;
 
             bool anySymbolOwned = false;
             if (symbolOriginOwners != null)
@@ -250,6 +252,10 @@ namespace Bimmux.RevitDaemon
                         anySymbolOwned = true;
                 }
             }
+
+            if (CurtainTypeDiffHelper.IsBimmuxOwnedType(familyOriginOwner))
+                return true;
+
             if (anySymbolOwned)
                 return true;
 
@@ -262,7 +268,96 @@ namespace Bimmux.RevitDaemon
                 }
             }
 
+            if (!string.IsNullOrWhiteSpace(familyTrackedSyncKey) &&
+                familyTrackedSyncKey.Trim().StartsWith(BimBuilder.FamilyTrackKeyPrefix, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
             return false;
+        }
+
+        /// <summary>
+        /// Collects deduplicated candidate Revit family names (explicit target_family, sanitized name,
+        /// raw name, and .rfa file stem) so lookup is consistent across Precompile, Apply, Plan, and component_family.
+        /// </summary>
+        internal static List<string> CollectCandidateFamilyNames(
+            string rawName,
+            string sanitizedName,
+            string targetFamily = null,
+            string libraryPath = null)
+        {
+            var names = new List<string>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            void AddName(string candidate)
+            {
+                if (string.IsNullOrWhiteSpace(candidate))
+                    return;
+                string trimmed = candidate.Trim();
+                if (seen.Add(trimmed))
+                    names.Add(trimmed);
+            }
+
+            AddName(targetFamily);
+            AddName(sanitizedName);
+            AddName(rawName);
+            if (!string.IsNullOrWhiteSpace(libraryPath))
+            {
+                try
+                {
+                    string stem = System.IO.Path.GetFileNameWithoutExtension(libraryPath.Trim());
+                    AddName(stem);
+                }
+                catch { }
+            }
+            return names;
+        }
+
+        /// <summary>
+        /// Returns true when an element's <c>family_ref</c> or <c>family_name</c> matches a family that was
+        /// blocked under <c>--families new</c> due to an unowned native collision.
+        /// </summary>
+        internal static bool IsBlockedFamilyReference(
+            string familyRef,
+            string familyName,
+            ISet<string> blockedRefs,
+            ISet<string> blockedNames,
+            out string matchedName)
+        {
+            matchedName = null;
+            if (!string.IsNullOrWhiteSpace(familyRef) && blockedRefs != null && blockedRefs.Contains(familyRef.Trim()))
+            {
+                matchedName = !string.IsNullOrWhiteSpace(familyName) ? familyName.Trim() : familyRef.Trim();
+                return true;
+            }
+            if (!string.IsNullOrWhiteSpace(familyName) && blockedNames != null)
+            {
+                string trimmed = familyName.Trim();
+                string sanitized = BimBuilder.SanitizeFamilyName(trimmed);
+                if (blockedNames.Contains(trimmed) || (!string.IsNullOrEmpty(sanitized) && blockedNames.Contains(sanitized)))
+                {
+                    matchedName = trimmed;
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        internal static BimmuxException BuildBlockedFamilyCollisionException(string syncKey, string familyNameOrRef)
+        {
+            string label = string.IsNullOrWhiteSpace(familyNameOrRef) ? "unknown" : familyNameOrRef.Trim();
+            return new BimmuxException(
+                CodeNativeFamilyCollision,
+                $"Element '{syncKey}' references native Revit family '{label}', which is blocked under --families new to avoid overwriting or reusing an unowned native family.",
+                hint: "Rename the incoming family, use --families existing (default) to reuse the native family as-is, or pass --families replace to explicitly overwrite it.",
+                retryable: false,
+                syncKey: syncKey,
+                context: new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["family"] = label,
+                    ["policy"] = PolicyNew
+                });
         }
 
         /// <summary>
@@ -440,6 +535,55 @@ namespace Bimmux.RevitDaemon
 
             // 3. Parametric forms evaluated with parameter defaults + first type values
             return TryExtractParametricBoundsMm(def);
+        }
+
+        /// <summary>
+        /// Pure-managed extraction of local-space bounds in millimeters for an inline <c>component_family</c>
+        /// element containing <c>mesh.vertices</c> or explicit <c>bbox</c>/<c>bounds</c>.
+        /// </summary>
+        internal static FamilyBoundsMm TryExtractElementBoundsMm(
+            Dictionary<string, object> el,
+            double docUnitsToMm = 1.0)
+        {
+            if (el == null)
+                return null;
+            if (docUnitsToMm <= 0.0)
+                docUnitsToMm = 1.0;
+
+            var explicitBox = JsonCodec.GetObject(el, "bbox") ?? JsonCodec.GetObject(el, "bounds");
+            if (explicitBox != null &&
+                TryReadPoint3(explicitBox, "min", out double bMinX, out double bMinY, out double bMinZ) &&
+                TryReadPoint3(explicitBox, "max", out double bMaxX, out double bMaxY, out double bMaxZ))
+            {
+                return new FamilyBoundsMm(
+                    bMinX * docUnitsToMm, bMinY * docUnitsToMm, bMinZ * docUnitsToMm,
+                    bMaxX * docUnitsToMm, bMaxY * docUnitsToMm, bMaxZ * docUnitsToMm);
+            }
+
+            var mesh = JsonCodec.GetObject(el, "mesh");
+            if (mesh == null || !mesh.TryGetValue("vertices", out var vertsObj) || !(vertsObj is IList<object> verts))
+                return null;
+
+            double minX = double.MaxValue, minY = double.MaxValue, minZ = double.MaxValue;
+            double maxX = double.MinValue, maxY = double.MinValue, maxZ = double.MinValue;
+            int vertexCount = 0;
+            foreach (var v in verts)
+            {
+                if (TryReadPoint3Value(v, out double vx, out double vy, out double vz))
+                {
+                    double x = vx * docUnitsToMm;
+                    double y = vy * docUnitsToMm;
+                    double z = vz * docUnitsToMm;
+                    if (x < minX) minX = x;
+                    if (y < minY) minY = y;
+                    if (z < minZ) minZ = z;
+                    if (x > maxX) maxX = x;
+                    if (y > maxY) maxY = y;
+                    if (z > maxZ) maxZ = z;
+                    vertexCount++;
+                }
+            }
+            return vertexCount > 0 ? new FamilyBoundsMm(minX, minY, minZ, maxX, maxY, maxZ) : null;
         }
 
         private static FamilyBoundsMm TryExtractBakedBoundsMm(Dictionary<string, object> def, double docUnitsToMm)

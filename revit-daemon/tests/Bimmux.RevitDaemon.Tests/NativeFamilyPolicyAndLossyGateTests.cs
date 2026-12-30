@@ -409,5 +409,161 @@ namespace Bimmux.RevitDaemon.Tests
                 },
                 allowLossy: false));
         }
+
+        [Fact]
+        public void LegacyTrackedFamilyDef_IsRecognizedAsBimmuxOwned_UnlessExplicitlyAdoptedNative()
+        {
+            // Legacy bimmux-generated family (written before BimmuxOwnershipSchema existed) has family_def:* sync_key
+            Assert.True(NativeFamilyPolicyHelper.IsBimmuxOwnedFamily(
+                familyOriginOwner: null,
+                symbolOriginOwners: null,
+                symbolTypeComments: null,
+                familyTrackedSyncKey: "family_def:bimcraft/Pilaster_A"));
+
+            // Explicit adopted_native on family or symbol still wins over legacy track key
+            Assert.False(NativeFamilyPolicyHelper.IsBimmuxOwnedFamily(
+                familyOriginOwner: ElementTracker.OriginOwnerAdoptedNative,
+                symbolOriginOwners: null,
+                symbolTypeComments: null,
+                familyTrackedSyncKey: "family_def:bimcraft/Pilaster_A"));
+            Assert.False(NativeFamilyPolicyHelper.IsBimmuxOwnedFamily(
+                familyOriginOwner: null,
+                symbolOriginOwners: new[] { ElementTracker.OriginOwnerAdoptedNative },
+                symbolTypeComments: null,
+                familyTrackedSyncKey: "family_def:bimcraft/Pilaster_A"));
+
+            // Non-family_def:* sync key or null stays unowned native
+            Assert.False(NativeFamilyPolicyHelper.IsBimmuxOwnedFamily(
+                familyOriginOwner: null,
+                symbolOriginOwners: null,
+                symbolTypeComments: null,
+                familyTrackedSyncKey: "wall/W1"));
+            Assert.False(NativeFamilyPolicyHelper.IsBimmuxOwnedFamily(
+                familyOriginOwner: null,
+                symbolOriginOwners: null,
+                symbolTypeComments: null,
+                familyTrackedSyncKey: null));
+
+            // Policy under --families existing and --families new updates legacy bimmux-owned families (no false collision)
+            var paramDef = MakeParametricFamilyDef("fam/pilaster", "Pilaster_A");
+            bool legacyOwned = NativeFamilyPolicyHelper.IsBimmuxOwnedFamily(
+                null, null, null, "family_def:fam/pilaster");
+            Assert.True(legacyOwned);
+
+            var existingDecision = NativeFamilyPolicyHelper.EvaluateFamilyPolicy(
+                NativeFamilyPolicyHelper.PolicyExisting,
+                existingFamilyLoaded: true,
+                existingIsBimmuxOwned: legacyOwned,
+                def: paramDef,
+                existingTrackedHash: "tier2:oldhash");
+            Assert.Equal(NativeFamilyPolicyHelper.ActionUpdateOwned, existingDecision.Action);
+            Assert.True(existingDecision.AllowCompileAndLoad);
+
+            var newDecision = NativeFamilyPolicyHelper.EvaluateFamilyPolicy(
+                NativeFamilyPolicyHelper.PolicyNew,
+                existingFamilyLoaded: true,
+                existingIsBimmuxOwned: legacyOwned,
+                def: paramDef,
+                existingTrackedHash: "tier2:oldhash");
+            Assert.Equal(NativeFamilyPolicyHelper.ActionUpdateOwned, newDecision.Action);
+            Assert.False(newDecision.BlockAndSkip);
+        }
+
+        [Fact]
+        public void BlockedFamilyReference_DetectsRefRawAndSanitizedName_AndBuildsCollisionError()
+        {
+            var blockedRefs = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "fam/pilaster" };
+            var blockedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            {
+                "Pilaster_A",
+                BimBuilder.SanitizeFamilyName("Pilaster:A")
+            };
+
+            Assert.True(NativeFamilyPolicyHelper.IsBlockedFamilyReference(
+                "fam/pilaster", null, blockedRefs, blockedNames, out var matchByRef));
+            Assert.Equal("fam/pilaster", matchByRef);
+
+            Assert.True(NativeFamilyPolicyHelper.IsBlockedFamilyReference(
+                null, "pilaster_a", blockedRefs, blockedNames, out var matchByName));
+            Assert.Equal("pilaster_a", matchByName);
+
+            Assert.True(NativeFamilyPolicyHelper.IsBlockedFamilyReference(
+                null, "Pilaster:A", blockedRefs, blockedNames, out var matchBySanitized));
+            Assert.Equal("Pilaster:A", matchBySanitized);
+
+            Assert.False(NativeFamilyPolicyHelper.IsBlockedFamilyReference(
+                "fam/other", "CW_Standard", blockedRefs, blockedNames, out _));
+
+            var ex = NativeFamilyPolicyHelper.BuildBlockedFamilyCollisionException("inst/pilaster_01", "Pilaster_A");
+            Assert.Equal(NativeFamilyPolicyHelper.CodeNativeFamilyCollision, ex.ErrorCode);
+            Assert.Equal("inst/pilaster_01", ex.SyncKey);
+            Assert.Contains("--families new", ex.Message, StringComparison.Ordinal);
+            Assert.Contains("--families existing", ex.Hint, StringComparison.Ordinal);
+        }
+
+        [Fact]
+        public void CollectCandidateFamilyNames_IncludesTargetSanitizedRawAndLibraryRfaStem()
+        {
+            var names = NativeFamilyPolicyHelper.CollectCandidateFamilyNames(
+                rawName: "Facade:Pilaster",
+                sanitizedName: BimBuilder.SanitizeFamilyName("Facade:Pilaster"),
+                targetFamily: "Studio_Pilaster",
+                libraryPath: @"D:\Library\Native_Pilaster_A.rfa");
+
+            Assert.Equal(4, names.Count);
+            Assert.Equal("Studio_Pilaster", names[0]);
+            Assert.Equal(BimBuilder.SanitizeFamilyName("Facade:Pilaster"), names[1]);
+            Assert.Equal("Facade:Pilaster", names[2]);
+            Assert.Equal("Native_Pilaster_A", names[3]);
+
+            // Deduplicates case-insensitively
+            var dedup = NativeFamilyPolicyHelper.CollectCandidateFamilyNames(
+                rawName: "Pilaster_A",
+                sanitizedName: "Pilaster_A",
+                targetFamily: "pilaster_a",
+                libraryPath: @"C:\Libs\PILASTER_A.rfa");
+            Assert.Single(dedup);
+            Assert.Equal("pilaster_a", dedup[0]);
+        }
+
+        [Fact]
+        public void ComponentFamily_PolicyAndBoundsExtraction_ProtectUnownedNativeFamilies()
+        {
+            var compEl = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["sync_key"] = "comp/pilaster_01",
+                ["kind"] = "component_family",
+                ["family_name"] = "Pilaster_A",
+                ["mesh"] = new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["vertices"] = new List<object>
+                    {
+                        new List<object> { -300.0, -150.0, 0.0 },
+                        new List<object> { 300.0, 150.0, 3000.0 }
+                    }
+                }
+            };
+
+            var bounds = NativeFamilyPolicyHelper.TryExtractElementBoundsMm(compEl, docUnitsToMm: 1.0);
+            Assert.NotNull(bounds);
+            Assert.Equal(600.0, bounds.SizeX, 1);
+            Assert.Equal(300.0, bounds.SizeY, 1);
+            Assert.Equal(3000.0, bounds.SizeZ, 1);
+
+            var existingDecision = NativeFamilyPolicyHelper.EvaluateFamilyPolicy(
+                NativeFamilyPolicyHelper.PolicyExisting, existingFamilyLoaded: true, existingIsBimmuxOwned: false);
+            Assert.Equal(NativeFamilyPolicyHelper.ActionReuseNative, existingDecision.Action);
+            Assert.False(existingDecision.AllowCompileAndLoad);
+
+            var newDecision = NativeFamilyPolicyHelper.EvaluateFamilyPolicy(
+                NativeFamilyPolicyHelper.PolicyNew, existingFamilyLoaded: true, existingIsBimmuxOwned: false);
+            Assert.Equal(NativeFamilyPolicyHelper.ActionBlockedNative, newDecision.Action);
+            Assert.Equal(NativeFamilyPolicyHelper.CodeNativeFamilyCollision, newDecision.WarningCode);
+
+            var replaceDecision = NativeFamilyPolicyHelper.EvaluateFamilyPolicy(
+                NativeFamilyPolicyHelper.PolicyReplace, existingFamilyLoaded: true, existingIsBimmuxOwned: false);
+            Assert.Equal(NativeFamilyPolicyHelper.ActionReplaceNative, replaceDecision.Action);
+            Assert.True(replaceDecision.AllowCompileAndLoad);
+        }
     }
 }

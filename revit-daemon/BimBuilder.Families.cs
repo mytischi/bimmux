@@ -351,7 +351,8 @@ namespace Bimmux.RevitDaemon
 
                 // Native Family Protection (ARC-241) + Provenance Guard: never compile/overwrite an unowned
                 // native Revit family under --families existing (default) or --families new — even when parametric.
-                Family existingGenerated = FindLoadedFamilyByName(b.Doc, famName);
+                var precompileCandidates = NativeFamilyPolicyHelper.CollectCandidateFamilyNames(rawName, famName, targetFamily, libraryPath);
+                Family existingGenerated = FindExistingLoadedFamily(b.Doc, precompileCandidates);
                 string existingHash = existingGenerated != null ? ElementTracker.TryRead(existingGenerated)?.ContentHash : null;
                 bool existingIsOwned = existingGenerated != null && IsBimmuxOwnedFamily(b.Doc, existingGenerated);
                 if (ShouldBlockFamilyOverwrite(def, existingGenerated != null, existingIsOwned, existingHash, b.FamilyPolicy, out _))
@@ -1069,9 +1070,10 @@ namespace Bimmux.RevitDaemon
                 }
 
                 // Native Family Protection (ARC-241): evaluate existing loaded family BEFORE any library_file load
-                // or Tier-2/Tier-3 compile/reload. Unowned native families are never overwritten by default even when
-                // incoming family_definition has parametric forms.
-                Family existingGenerated = FindLoadedFamilyByName(b.Doc, famName);
+                // or Tier-2/Tier-3 compile/reload, checking raw name, sanitized name, target_family, and library .rfa stem.
+                // Unowned native families are never overwritten by default even when incoming family_definition is parametric.
+                var candidateNames = NativeFamilyPolicyHelper.CollectCandidateFamilyNames(rawName, famName, targetFamily, libraryPath);
+                Family existingGenerated = FindExistingLoadedFamily(b.Doc, candidateNames);
                 if (existingGenerated != null)
                 {
                     var trackedFam = ElementTracker.TryRead(existingGenerated);
@@ -1086,6 +1088,8 @@ namespace Bimmux.RevitDaemon
 
                     if (policyDecision.Action == NativeFamilyPolicyHelper.ActionBlockedNative)
                     {
+                        var allBlockedNames = new List<string>(candidateNames) { existingGenerated.Name };
+                        b.RecordBlockedFamily(key, allBlockedNames);
                         b.Warnings.Add(NativeFamilyPolicyHelper.BuildNativeCollisionWarning(key, existingGenerated.Name));
                         return new Dictionary<string, object>(StringComparer.Ordinal)
                         {
@@ -1339,7 +1343,9 @@ namespace Bimmux.RevitDaemon
                 return false;
 
             string familyOwner = null;
+            string trackedSyncKey = null;
             try { familyOwner = ElementTracker.TryReadOriginOwner(family); } catch { }
+            try { trackedSyncKey = ElementTracker.TryRead(family)?.SyncKey; } catch { }
 
             var symbolOwners = new List<string>();
             var symbolComments = new List<string>();
@@ -1371,10 +1377,10 @@ namespace Bimmux.RevitDaemon
                 catch { }
             }
 
-            return NativeFamilyPolicyHelper.IsBimmuxOwnedFamily(familyOwner, symbolOwners, symbolComments);
+            return NativeFamilyPolicyHelper.IsBimmuxOwnedFamily(familyOwner, symbolOwners, symbolComments, trackedSyncKey);
         }
 
-        private static void MarkBimmuxOwnedFamilySymbols(Document doc, Family family)
+        internal static void MarkBimmuxOwnedFamilySymbols(Document doc, Family family)
         {
             if (doc == null || family == null || !family.IsValidObject)
                 return;
@@ -1387,6 +1393,32 @@ namespace Bimmux.RevitDaemon
                 }
             }
             catch { }
+        }
+
+        internal static Family FindExistingLoadedFamily(Document doc, IEnumerable<string> candidateNames)
+        {
+            if (doc == null || candidateNames == null)
+                return null;
+            var wanted = candidateNames
+                .Where(n => !string.IsNullOrWhiteSpace(n))
+                .Select(n => n.Trim())
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+            if (wanted.Count == 0)
+                return null;
+
+            var byName = new Dictionary<string, Family>(StringComparer.OrdinalIgnoreCase);
+            foreach (var f in new FilteredElementCollector(doc).OfClass(typeof(Family)).Cast<Family>())
+            {
+                if (!string.IsNullOrEmpty(f.Name) && !byName.ContainsKey(f.Name))
+                    byName[f.Name] = f;
+            }
+            foreach (var name in wanted)
+            {
+                if (byName.TryGetValue(name, out var found))
+                    return found;
+            }
+            return null;
         }
 
         internal static string ExtractFirstIrFamilyTypeName(Dictionary<string, object> def)
