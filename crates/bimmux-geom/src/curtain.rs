@@ -29,6 +29,7 @@ pub struct CurtainPanel {
 pub struct CurtainType {
     pub bars: HashMap<String, CurtainBar>,
     pub bar_names: HashMap<String, String>,
+    pub has_mullions_spec: bool,
     pub panel: Option<CurtainPanel>,
     pub panel_name: Option<String>,
     pub continuous: String,
@@ -47,6 +48,8 @@ pub struct CurtainCatalog {
 /// Expected mullion and panel counts grouped by type name for verification.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CurtainPartCounts {
+    pub check_mullions: bool,
+    pub check_panels: bool,
     pub mullions_by_type: BTreeMap<String, usize>,
     pub panels_by_type: BTreeMap<String, usize>,
 }
@@ -244,7 +247,9 @@ impl CurtainCatalog {
                 continue;
             };
             let panel_name = text(spec, "panel");
+            let has_mullions_spec = spec.get("mullions").and_then(Value::as_object).is_some();
             let mut ct = CurtainType {
+                has_mullions_spec,
                 panel: panel_name
                     .as_deref()
                     .and_then(|p| out.panels.get(&p.to_lowercase()).cloned()),
@@ -342,32 +347,38 @@ pub fn curtain_expected_part_counts(el: &Value, catalog: &CurtainCatalog) -> Opt
         }
     };
 
-    let mut counts = CurtainPartCounts::default();
-    for line in 0..=cols {
-        for r in 0..rows {
-            let k = (true, line, r);
-            if removed.contains(&k) || removed_grid.contains(&k) {
-                continue;
-            }
-            if let Some(name) = mullion_overrides
-                .get(&k)
-                .or_else(|| ct.bar_names.get(side_of(true, line)))
-            {
-                *counts.mullions_by_type.entry(name.clone()).or_insert(0) += 1;
+    let mut counts = CurtainPartCounts {
+        check_mullions: ct.has_mullions_spec,
+        check_panels: false,
+        ..Default::default()
+    };
+    if ct.has_mullions_spec {
+        for line in 0..=cols {
+            for r in 0..rows {
+                let k = (true, line, r);
+                if removed.contains(&k) || removed_grid.contains(&k) {
+                    continue;
+                }
+                if let Some(name) = mullion_overrides
+                    .get(&k)
+                    .or_else(|| ct.bar_names.get(side_of(true, line)))
+                {
+                    *counts.mullions_by_type.entry(name.clone()).or_insert(0) += 1;
+                }
             }
         }
-    }
-    for line in 0..=rows {
-        for c in 0..cols {
-            let k = (false, line, c);
-            if removed.contains(&k) || removed_grid.contains(&k) {
-                continue;
-            }
-            if let Some(name) = mullion_overrides
-                .get(&k)
-                .or_else(|| ct.bar_names.get(side_of(false, line)))
-            {
-                *counts.mullions_by_type.entry(name.clone()).or_insert(0) += 1;
+        for line in 0..=rows {
+            for c in 0..cols {
+                let k = (false, line, c);
+                if removed.contains(&k) || removed_grid.contains(&k) {
+                    continue;
+                }
+                if let Some(name) = mullion_overrides
+                    .get(&k)
+                    .or_else(|| ct.bar_names.get(side_of(false, line)))
+                {
+                    *counts.mullions_by_type.entry(name.clone()).or_insert(0) += 1;
+                }
             }
         }
     }
@@ -380,18 +391,30 @@ pub fn curtain_expected_part_counts(el: &Value, catalog: &CurtainCatalog) -> Opt
         .filter_map(|p| Some((read_cell(p)?, text(p, "type")?)))
         .collect();
 
+    let mut all_panels_known = true;
+    let mut non_filled_components = 0usize;
     for comp in curtain_merged_components(cols, rows, &removed_grid) {
         if comp.iter().any(|cell| filled.contains(cell)) {
             continue;
         }
+        non_filled_components += 1;
         let panel_name = comp
             .iter()
             .find_map(|cell| own_panels.get(cell).cloned())
             .or_else(|| ct.panel_name.clone());
         if let Some(name) = panel_name {
-            *counts.panels_by_type.entry(name).or_insert(0) += 1;
+            let normalized = if is_empty_panel_name(&name) {
+                "Empty".to_string()
+            } else {
+                name
+            };
+            *counts.panels_by_type.entry(normalized).or_insert(0) += 1;
+        } else {
+            all_panels_known = false;
         }
     }
+    counts.check_panels =
+        ct.panel_name.is_some() || (non_filled_components > 0 && all_panels_known);
 
     Some(counts)
 }
@@ -621,35 +644,42 @@ pub fn curtain_parts(el: &Value, catalog: &CurtainCatalog, scale: f64) -> Option
         let c_max = comp.iter().map(|(c, _)| *c).max().unwrap_or(0);
         let r_min = comp.iter().map(|(_, r)| *r).min().unwrap_or(0);
         let r_max = comp.iter().map(|(_, r)| *r).max().unwrap_or(0);
-        let is_rect = comp.len() == (c_max - c_min + 1) * (r_max - r_min + 1);
 
-        if is_rect {
-            let mut u0 = u[c_min];
-            let mut u1 = u[c_max + 1];
-            for r in r_min..=r_max {
-                let (cu0, _) = clear_u(c_min, r);
-                let (_, cu1) = clear_u(c_max, r);
-                u0 = u0.max(cu0);
-                u1 = u1.min(cu1);
-            }
-            let mut z0 = z[r_min];
-            let mut z1 = z[r_max + 1];
-            for c in c_min..=c_max {
-                let (cz0, _) = clear_z(c, r_min);
-                let (_, cz1) = clear_z(c, r_max);
-                z0 = z0.max(cz0);
-                z1 = z1.min(cz1);
-            }
-            if u1 - u0 > 0.1 && z1 - z0 > 0.1 {
+        let all_interior_segments_removed = (c_min + 1..=c_max)
+            .all(|c| (r_min..=r_max).all(|r| removed_grid.contains(&(true, c, r))))
+            && (r_min + 1..=r_max)
+                .all(|r| (c_min..=c_max).all(|c| removed_grid.contains(&(false, r, c))));
+
+        let (ref_u0, _) = clear_u(c_min, r_min);
+        let (_, ref_u1) = clear_u(c_max, r_min);
+        let (ref_z0, _) = clear_z(c_min, r_min);
+        let (_, ref_z1) = clear_z(c_min, r_max);
+        let uniform_outer_edges = (r_min..=r_max).all(|r| {
+            let (cu0, _) = clear_u(c_min, r);
+            let (_, cu1) = clear_u(c_max, r);
+            (cu0 - ref_u0).abs() <= 1e-6 && (cu1 - ref_u1).abs() <= 1e-6
+        }) && (c_min..=c_max).all(|c| {
+            let (cz0, _) = clear_z(c, r_min);
+            let (_, cz1) = clear_z(c, r_max);
+            (cz0 - ref_z0).abs() <= 1e-6 && (cz1 - ref_z1).abs() <= 1e-6
+        });
+
+        let is_clean_rect = comp.len() == (c_max - c_min + 1) * (r_max - r_min + 1)
+            && all_interior_segments_removed
+            && uniform_outer_edges;
+
+        if is_clean_rect {
+            if ref_u1 - ref_u0 > 0.1 && ref_z1 - ref_z0 > 0.1 {
                 parts.push(CurtainPart {
-                    min: [u0, p.offset_mm - p.thickness_mm / 2.0, z0],
-                    max: [u1, p.offset_mm + p.thickness_mm / 2.0, z1],
+                    min: [ref_u0, p.offset_mm - p.thickness_mm / 2.0, ref_z0],
+                    max: [ref_u1, p.offset_mm + p.thickness_mm / 2.0, ref_z1],
                     material: p.material.clone(),
                     is_panel: true,
                 });
             }
         } else {
-            // General non-rectangular merged cell: emit non-overlapping per-cell boxes that meet seamlessly at removed lines.
+            // General non-rectangular, U-cut, or stepped-border merged cell:
+            // emit non-overlapping per-cell boxes that meet seamlessly at removed lines.
             for &(c, r) in &comp {
                 let (u0, u1) = clear_u(c, r);
                 let (z0, z1) = clear_z(c, r);
@@ -801,10 +831,125 @@ mod tests {
             }
         }
 
-        // Expected part counts match: 11 standard mullions, 1 corner mullion, 3 glass panels.
+        // Expected part counts match: 10 standard mullions, 1 corner mullion, 3 glass panels.
         let counts = curtain_expected_part_counts(&d["elements"][0], &cat).unwrap();
         assert_eq!(counts.mullions_by_type.get("Mullion_Corner_L"), Some(&1));
         assert_eq!(counts.mullions_by_type.get("Mullion_Rect_50x150"), Some(&10));
         assert_eq!(counts.panels_by_type.get("Panel_Glass"), Some(&3));
+    }
+
+    #[test]
+    fn u_cut_merged_component_does_not_overlap_intact_interior_mullion() {
+        // 2x2 grid with 3 of 4 interior segments removed: vertical (line 0, seg 1) stays intact!
+        let d = json!({
+            "system_types": [
+                {
+                    "kind": "wall",
+                    "name": "CW_Standard",
+                    "curtain": {
+                        "panel": "Panel_Glass",
+                        "mullions": {
+                            "left": "Mullion_Rect_50x150",
+                            "right": "Mullion_Rect_50x150",
+                            "bottom": "Mullion_Rect_50x150",
+                            "top": "Mullion_Rect_50x150",
+                            "vertical": "Mullion_Rect_50x150",
+                            "horizontal": "Mullion_Rect_50x150"
+                        }
+                    }
+                },
+                { "kind": "mullion", "name": "Mullion_Rect_50x150", "width_mm": 50, "depth_mm": 150 },
+                { "kind": "curtain_panel", "name": "Panel_Glass", "thickness_mm": 24 }
+            ],
+            "elements": [
+                {
+                    "sync_key": "cw/u_cut",
+                    "kind": "wall",
+                    "type_name": "CW_Standard",
+                    "curtain": {
+                        "columns": [1000, 1000],
+                        "rows": [1500, 1500],
+                        "removed_grid_segments": [
+                            { "axis": "v", "line_index": 0, "segment_index": 0 },
+                            { "axis": "u", "line_index": 0, "segment_index": 0 },
+                            { "axis": "u", "line_index": 0, "segment_index": 1 }
+                        ]
+                    }
+                }
+            ]
+        });
+        let cat = CurtainCatalog::from_doc(&d);
+        let parts = curtain_parts(&d["elements"][0], &cat, 1.0).unwrap();
+        // Intact interior vertical mullion at u=975..1025, z=1500..3000 must exist and NOT overlap any panel!
+        assert!(
+            parts.iter().any(|p| !p.is_panel && (p.min[0] - 975.0).abs() < 1e-6 && (p.max[0] - 1025.0).abs() < 1e-6 && (p.min[2] - 1500.0).abs() < 1e-6),
+            "intact interior mullion must be present"
+        );
+        for (i, a) in parts.iter().enumerate() {
+            for b in &parts[i + 1..] {
+                let over = (0..3).all(|k| a.min[k] < b.max[k] - 1e-6 && b.min[k] < a.max[k] - 1e-6);
+                assert!(!over, "overlap between {a:?} and {b:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn merged_panel_with_stepped_border_mullion_widths_has_zero_gap_and_zero_overlap() {
+        // Vertically merged (0,0)+(0,1) where (0,0) left has 120 mm corner mullion and (0,1) left has 50 mm mullion.
+        let d = json!({
+            "system_types": [
+                {
+                    "kind": "wall",
+                    "name": "CW_Standard",
+                    "curtain": {
+                        "panel": "Panel_Glass",
+                        "mullions": {
+                            "left": "Mullion_Rect_50x150",
+                            "right": "Mullion_Rect_50x150",
+                            "bottom": "Mullion_Rect_50x150",
+                            "top": "Mullion_Rect_50x150",
+                            "vertical": "Mullion_Rect_50x150",
+                            "horizontal": "Mullion_Rect_50x150"
+                        }
+                    }
+                },
+                { "kind": "mullion", "name": "Mullion_Rect_50x150", "width_mm": 50, "depth_mm": 150 },
+                { "kind": "mullion", "name": "Mullion_Corner_L", "width_mm": 120, "depth_mm": 150 },
+                { "kind": "curtain_panel", "name": "Panel_Glass", "thickness_mm": 24 }
+            ],
+            "elements": [
+                {
+                    "sync_key": "cw/stepped",
+                    "kind": "wall",
+                    "type_name": "CW_Standard",
+                    "curtain": {
+                        "columns": [1000],
+                        "rows": [1500, 1500],
+                        "mullion_types": [
+                            { "column": 0, "row": 0, "side": "left", "type": "Mullion_Corner_L" }
+                        ],
+                        "removed_grid_segments": [
+                            { "axis": "u", "line_index": 0, "segment_index": 0 }
+                        ]
+                    }
+                }
+            ]
+        });
+        let cat = CurtainCatalog::from_doc(&d);
+        let parts = curtain_parts(&d["elements"][0], &cat, 1.0).unwrap();
+        let panels: Vec<_> = parts.iter().filter(|p| p.is_panel).collect();
+        assert_eq!(panels.len(), 2, "stepped border must emit two flush panel boxes: {panels:?}");
+        let lower = panels.iter().find(|p| p.min[2] < 500.0).unwrap();
+        let upper = panels.iter().find(|p| p.min[2] >= 1499.0).unwrap();
+        // Lower box flush against 120 mm corner mullion; upper box flush against 50 mm mullion (zero 70 mm gap!).
+        assert!((lower.min[0] - 120.0).abs() < 1e-6, "lower left edge should be 120 mm: {lower:?}");
+        assert!((upper.min[0] - 50.0).abs() < 1e-6, "upper left edge should be 50 mm (no 70 mm gap): {upper:?}");
+        assert!((lower.max[2] - upper.min[2]).abs() < 1e-6, "vertical seam must be flush");
+        for (i, a) in parts.iter().enumerate() {
+            for b in &parts[i + 1..] {
+                let over = (0..3).all(|k| a.min[k] < b.max[k] - 1e-6 && b.min[k] < a.max[k] - 1e-6);
+                assert!(!over, "overlap between {a:?} and {b:?}");
+            }
+        }
     }
 }

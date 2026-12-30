@@ -1499,33 +1499,89 @@ namespace Bimmux.RevitDaemon
             public FamilyInstance Filling;
         }
 
-        /// <summary>Cells of the wall with what fills them now (a system panel, a door, a window), found by position.</summary>
+        /// <summary>
+        /// Reads interior grid segments currently removed via <c>CurtainGridLine.RemoveSegment</c>.
+        /// </summary>
+        private static List<(bool Horizontal, int LineIndex, int SegmentIndex)> ReadSkippedGridSegments(
+            CurtainFrame f,
+            IReadOnlyList<(CurtainGridLine Line, double At)> vLines,
+            IReadOnlyList<(CurtainGridLine Line, double At)> uLines,
+            IReadOnlyList<double> vBounds,
+            IReadOnlyList<double> uBounds)
+        {
+            var skippedSegments = new List<(bool Horizontal, int LineIndex, int SegmentIndex)>();
+            foreach (bool horizontal in new[] { false, true })
+            {
+                var lines = horizontal ? uLines : vLines;
+                var crossBounds = horizontal ? vBounds : uBounds;
+                for (int lineIdx = 0; lineIdx < lines.Count; lineIdx++)
+                {
+                    try
+                    {
+                        foreach (Curve seg in lines[lineIdx].Line.SkippedSegmentCurves)
+                        {
+                            for (int s = 0; s < crossBounds.Count - 1; s++)
+                            {
+                                double mid = (crossBounds[s] + crossBounds[s + 1]) / 2.0;
+                                if (InSegment(f, horizontal, seg, mid))
+                                    skippedSegments.Add((horizontal, lineIdx, s));
+                            }
+                        }
+                    }
+                    catch { }
+                }
+            }
+            return skippedSegments;
+        }
+
+        /// <summary>
+        /// Cells of the wall with what fills them now (a system panel, a door, a window), matched 1-to-1
+        /// against connected merged components so non-rectangular merged panels never steal neighbor cells.
+        /// </summary>
         private static List<CurtainCell> ReadCells(CurtainFrame f)
         {
-            var v = GridLines(f, false).Select(x => x.At).ToList();
-            var u = GridLines(f, true).Select(x => x.At).ToList();
+            var vLines = GridLines(f, false);
+            var uLines = GridLines(f, true);
+            int colCount = vLines.Count + 1;
+            int rowCount = uLines.Count + 1;
+
+            var vBounds = new List<double> { 0.0 };
+            vBounds.AddRange(vLines.Select(x => x.At));
+            vBounds.Add(f.Length);
+
+            var uBounds = new List<double> { 0.0 };
+            uBounds.AddRange(uLines.Select(x => x.At));
+            uBounds.Add(f.Height);
+
             var cells = new List<CurtainCell>();
-            for (int c = 0; c <= v.Count; c++)
+            var cellLookup = new Dictionary<(int Column, int Row), CurtainCell>();
+            for (int c = 0; c < colCount; c++)
             {
-                for (int r = 0; r <= u.Count; r++)
+                for (int r = 0; r < rowCount; r++)
                 {
-                    cells.Add(new CurtainCell
+                    var cell = new CurtainCell
                     {
                         Column = c,
                         Row = r,
-                        Left = c == 0 ? 0.0 : v[c - 1],
-                        Right = c == v.Count ? f.Length : v[c],
-                        Bottom = r == 0 ? 0.0 : u[r - 1],
-                        Top = r == u.Count ? f.Height : u[r]
-                    });
+                        Left = vBounds[c],
+                        Right = vBounds[c + 1],
+                        Bottom = uBounds[r],
+                        Top = uBounds[r + 1]
+                    };
+                    cells.Add(cell);
+                    cellLookup[(c, r)] = cell;
                 }
             }
 
+            var skipped = ReadSkippedGridSegments(f, vLines, uLines, vBounds, uBounds);
+            var components = CurtainFidelityHelper.ComputeMergedCellComponents(colCount, rowCount, skipped);
+
+            var panelGeoms = new List<(FamilyInstance Panel, double? MinAlong, double? MaxAlong, double? MinZ, double? MaxZ, double? OriginAlong, double? OriginZ)>();
             foreach (var id in f.Wall.CurtainGrid.GetPanelIds())
             {
                 if (!(f.Wall.Document.GetElement(id) is FamilyInstance panel))
                     continue;
-                bool matchedAny = false;
+                double? minAlong = null, maxAlong = null, minZ = null, maxZ = null;
                 try
                 {
                     var bb = panel.get_BoundingBox(null);
@@ -1538,39 +1594,32 @@ namespace Bimmux.RevitDaemon
                             new XYZ(bb.Min.X, bb.Max.Y, bb.Min.Z),
                             new XYZ(bb.Max.X, bb.Max.Y, bb.Min.Z)
                         };
-                        double minAlong = corners.Min(p => f.Along(p));
-                        double maxAlong = corners.Max(p => f.Along(p));
-                        double minZ = bb.Min.Z - f.BaseZ;
-                        double maxZ = bb.Max.Z - f.BaseZ;
-                        if (maxAlong - minAlong > 1e-4 && maxZ - minZ > 1e-4)
-                        {
-                            foreach (var cell in cells)
-                            {
-                                double cMid = (cell.Left + cell.Right) / 2.0;
-                                double rMid = (cell.Bottom + cell.Top) / 2.0;
-                                if (cMid >= minAlong - 1e-3 && cMid <= maxAlong + 1e-3 &&
-                                    rMid >= minZ - 1e-3 && rMid <= maxZ + 1e-3)
-                                {
-                                    if (cell.Filling == null)
-                                        cell.Filling = panel;
-                                    matchedAny = true;
-                                }
-                            }
-                        }
+                        minAlong = corners.Min(p => f.Along(p));
+                        maxAlong = corners.Max(p => f.Along(p));
+                        minZ = bb.Min.Z - f.BaseZ;
+                        maxZ = bb.Max.Z - f.BaseZ;
                     }
                 }
                 catch { }
 
-                if (!matchedAny)
+                double? originAlong = null, originZ = null;
+                try
                 {
                     var o = panel.GetTransform().Origin;
-                    int col = CurtainCellAt(v, f.Length, f.Along(o), 1e-4);
-                    // The origin is at the bottom of the cell, on or just above its grid line.
-                    int row = CurtainCellAt(u, f.Height, o.Z - f.BaseZ + 0.01, 1e-4);
-                    var cell = cells.FirstOrDefault(x => x.Column == col && x.Row == row);
-                    if (cell != null && cell.Filling == null)
-                        cell.Filling = panel;
+                    originAlong = f.Along(o);
+                    originZ = o.Z - f.BaseZ;
                 }
+                catch { }
+
+                panelGeoms.Add((panel, minAlong, maxAlong, minZ, maxZ, originAlong, originZ));
+            }
+
+            var assigned = CurtainFidelityHelper.AssignPanelsToMergedComponents(
+                colCount, rowCount, vBounds, uBounds, components, panelGeoms);
+            foreach (var kv in assigned)
+            {
+                if (cellLookup.TryGetValue(kv.Key, out var cell))
+                    cell.Filling = kv.Value;
             }
             return cells;
         }
@@ -1624,29 +1673,32 @@ namespace Bimmux.RevitDaemon
             }
 
             var typical = f.Wall.WallType.get_Parameter(BuiltInParameter.AUTO_PANEL_WALL)?.AsElementId() ?? ElementId.InvalidElementId;
-            var processedPanels = new HashSet<long>();
+            var fillingById = new Dictionary<long, FamilyInstance>();
+            var cellEntries = new List<(long PanelId, int Column, int Row, bool IsInsert)>();
             foreach (var cell in ReadCells(f))
             {
-                // Doors and windows are elements of their own: they are placed, changed and removed by their own IR element.
-                if (cell.Filling == null || IsCurtainInsert(cell.Filling))
-                {
-                    wanted.Remove((cell.Column, cell.Row));
+                if (cell.Filling == null)
                     continue;
-                }
-                if (wanted.TryGetValue((cell.Column, cell.Row), out var typeId))
-                {
-                    SetCellFilling(b.Doc, f, cell.Filling, typeId);
-                    processedPanels.Add(cell.Filling.Id.Value);
-                }
-                else if (typical != ElementId.InvalidElementId && !processedPanels.Contains(cell.Filling.Id.Value))
-                {
-                    SetCellFilling(b.Doc, f, cell.Filling, typical);
-                    processedPanels.Add(cell.Filling.Id.Value);
-                }
-                wanted.Remove((cell.Column, cell.Row));
+                long panelId = cell.Filling.Id.Value;
+                bool isInsert = IsCurtainInsert(cell.Filling);
+                if (!isInsert && !fillingById.ContainsKey(panelId))
+                    fillingById[panelId] = cell.Filling;
+                cellEntries.Add((panelId, cell.Column, cell.Row, isInsert));
             }
-            foreach (var left in wanted.Keys)
-                AddCurtainWarning(b, "CURTAIN_CELL_NOT_FOUND", syncKey, $"No cell column {left.Item1}, row {left.Item2} for the panel in 'curtain.panels'.");
+
+            var (updates, unmatched) = CurtainFidelityHelper.PlanCellPanelUpdates(
+                cellEntries,
+                wanted,
+                typical,
+                hasDefaultType: typical != ElementId.InvalidElementId);
+
+            foreach (var (panelId, targetTypeId) in updates)
+            {
+                if (fillingById.TryGetValue(panelId, out var filling) && filling.IsValidObject)
+                    SetCellFilling(b.Doc, f, filling, targetTypeId);
+            }
+            foreach (var left in unmatched)
+                AddCurtainWarning(b, "CURTAIN_CELL_NOT_FOUND", syncKey, $"No cell column {left.Column}, row {left.Row} for the panel in 'curtain.panels'.");
         }
 
         // ------------------------------------------------------------------
@@ -2314,28 +2366,7 @@ namespace Bimmux.RevitDaemon
             };
 
             // 1. Removed interior grid segments from CurtainGridLine.SkippedSegmentCurves
-            var skippedSegments = new List<(bool Horizontal, int LineIndex, int SegmentIndex)>();
-            foreach (bool horizontal in new[] { false, true })
-            {
-                var lines = horizontal ? uLines : vLines;
-                var crossBounds = horizontal ? vBounds : uBounds;
-                for (int lineIdx = 0; lineIdx < lines.Count; lineIdx++)
-                {
-                    try
-                    {
-                        foreach (Curve seg in lines[lineIdx].Line.SkippedSegmentCurves)
-                        {
-                            for (int s = 0; s < crossBounds.Count - 1; s++)
-                            {
-                                double mid = (crossBounds[s] + crossBounds[s + 1]) / 2.0;
-                                if (InSegment(f, horizontal, seg, mid))
-                                    skippedSegments.Add((horizontal, lineIdx, s));
-                            }
-                        }
-                    }
-                    catch { }
-                }
-            }
+            var skippedSegments = ReadSkippedGridSegments(f, vLines, uLines, vBounds, uBounds);
 
             // 2. Present mullions by segment (including border lines)
             var presentMullions = new List<(bool Horizontal, int LineIndex, int SegmentIndex, string MullionTypeName)>();

@@ -1025,8 +1025,18 @@ fn collect_expected_curtain_type_specs(ir: &Value) -> HashMap<String, ExpectedCu
     specs
 }
 
+fn is_empty_panel_alias(name: &str) -> bool {
+    let t = name.trim();
+    t.eq_ignore_ascii_case("empty")
+        || t.eq_ignore_ascii_case("empty system panel: empty")
+        || t.eq_ignore_ascii_case("empty panel")
+}
+
 fn curtain_type_names_match(expected: &str, actual: &str) -> bool {
     if expected.eq_ignore_ascii_case(actual) {
+        return true;
+    }
+    if is_empty_panel_alias(expected) && is_empty_panel_alias(actual) {
         return true;
     }
     if let Some((_, suffix)) = expected.split_once(':') {
@@ -1192,18 +1202,22 @@ fn check_element_curtain_type_mismatches(
         || !info.panel_counts_by_type.is_empty()
     {
         if let Some(expected_counts) = curtain_expected_part_counts(el, curtain_catalog) {
-            compare_curtain_part_count_map(
-                "mullion_count",
-                &expected_counts.mullions_by_type,
-                &info.mullion_counts_by_type,
-                &mut mismatches,
-            );
-            compare_curtain_part_count_map(
-                "panel_count",
-                &expected_counts.panels_by_type,
-                &info.panel_counts_by_type,
-                &mut mismatches,
-            );
+            if expected_counts.check_mullions {
+                compare_curtain_part_count_map(
+                    "mullion_count",
+                    &expected_counts.mullions_by_type,
+                    &info.mullion_counts_by_type,
+                    &mut mismatches,
+                );
+            }
+            if expected_counts.check_panels {
+                compare_curtain_part_count_map(
+                    "panel_count",
+                    &expected_counts.panels_by_type,
+                    &info.panel_counts_by_type,
+                    &mut mismatches,
+                );
+            }
         }
     }
 
@@ -6226,5 +6240,127 @@ mod tests {
         assert!(joined.contains("mullion_count['Mullion_Corner_L']: expected 1, got 0"), "{joined}");
         assert!(joined.contains("mullion_count['Mullion_Rect_50x150']: expected 10, got 12"), "{joined}");
         assert!(joined.contains("panel_count['Panel_Glass']: expected 3, got 4"), "{joined}");
+    }
+
+    #[test]
+    fn verify_skips_omitted_curtain_type_specs_and_normalizes_empty_panel_alias() {
+        // Case 1: system_types[].curtain omits `panel` -> must NOT fail on panel_count['Glazed'].
+        let ir_no_panel = json!({
+            "schema_version": "0.4",
+            "units": "mm",
+            "system_types": [
+                { "kind": "mullion", "name": "Mullion_Rect_50x150", "width_mm": 50.0, "depth_mm": 150.0 },
+                {
+                    "kind": "wall",
+                    "name": "CW_NoPanel",
+                    "curtain": {
+                        "mullions": {
+                            "left": "Mullion_Rect_50x150",
+                            "right": "Mullion_Rect_50x150",
+                            "bottom": "Mullion_Rect_50x150",
+                            "top": "Mullion_Rect_50x150"
+                        }
+                    }
+                }
+            ],
+            "elements": [
+                {
+                    "sync_key": "cw/no_panel",
+                    "kind": "wall",
+                    "type_name": "CW_NoPanel",
+                    "height": 3000.0,
+                    "curve": { "type": "line", "start": [0.0, 0.0, 0.0], "end": [1000.0, 0.0, 0.0] },
+                    "curtain": { "columns": [1000.0], "rows": [3000.0] }
+                }
+            ]
+        });
+        let ctx1 = IrV03Context::from_doc(&ir_no_panel, 1.0, &HashMap::new());
+        let boxes1 = curtain_parts(&ir_no_panel["elements"][0], &ctx1.curtain, 1.0).unwrap();
+        let (mut v1, mut t1) = (Vec::new(), Vec::new());
+        for part in boxes1 {
+            let (pv, pt) = part.mesh([0.0, 0.0, 0.0], [1.0, 0.0]);
+            let base = v1.len() as u32;
+            v1.extend(pv);
+            t1.extend(pt.into_iter().map(|[a, b, c]| [a + base, b + base, c + base]));
+        }
+        let mut el1 = raw_mesh_to_revit_element("cw/no_panel", 811, "wall", &(v1, t1), [0.0; 3], &[]);
+        el1.type_name = "CW_NoPanel".to_string();
+        el1.is_curtain_wall = true;
+        el1.curtain_type_info = Some(CurtainTypeInfoSnapshot {
+            type_name: "CW_NoPanel".to_string(),
+            panel_type: Some("Glazed".to_string()),
+            v_border1_mullion: Some("Mullion_Rect_50x150".to_string()),
+            v_border2_mullion: Some("Mullion_Rect_50x150".to_string()),
+            h_border1_mullion: Some("Mullion_Rect_50x150".to_string()),
+            h_border2_mullion: Some("Mullion_Rect_50x150".to_string()),
+            has_part_counts: true,
+            mullion_counts_by_type: HashMap::from([("Mullion_Rect_50x150".to_string(), 4)]),
+            panel_counts_by_type: HashMap::from([("Glazed".to_string(), 1)]),
+            ..Default::default()
+        });
+        let rep1 = verify_ir_against_revit(
+            &ir_no_panel,
+            &RevitVerifySnapshot { document: "NoPanel".to_string(), elements: vec![el1], ..Default::default() },
+            &VerifyOptions::default(),
+        );
+        assert!(rep1.passed, "omitted wall type panel must not fail verify: {:?}", rep1);
+
+        // Case 2: system_types[].curtain omits `mullions` and uses `"Empty Panel"` alias -> must PASS!
+        let ir_no_mullions = json!({
+            "schema_version": "0.4",
+            "units": "mm",
+            "system_types": [
+                { "kind": "curtain_panel", "name": "Panel_Glass", "thickness_mm": 24.0 },
+                {
+                    "kind": "wall",
+                    "name": "CW_NoMullions",
+                    "curtain": { "panel": "Panel_Glass" }
+                }
+            ],
+            "elements": [
+                {
+                    "sync_key": "cw/no_mullions",
+                    "kind": "wall",
+                    "type_name": "CW_NoMullions",
+                    "height": 3000.0,
+                    "curve": { "type": "line", "start": [0.0, 0.0, 0.0], "end": [2000.0, 0.0, 0.0] },
+                    "curtain": {
+                        "columns": [1000.0, 1000.0],
+                        "rows": [3000.0],
+                        "panels": [{ "column": 1, "row": 0, "type": "Empty Panel" }]
+                    }
+                }
+            ]
+        });
+        let ctx2 = IrV03Context::from_doc(&ir_no_mullions, 1.0, &HashMap::new());
+        let boxes2 = curtain_parts(&ir_no_mullions["elements"][0], &ctx2.curtain, 1.0).unwrap();
+        let (mut v2, mut t2) = (Vec::new(), Vec::new());
+        for part in boxes2 {
+            let (pv, pt) = part.mesh([0.0, 0.0, 0.0], [1.0, 0.0]);
+            let base = v2.len() as u32;
+            v2.extend(pv);
+            t2.extend(pt.into_iter().map(|[a, b, c]| [a + base, b + base, c + base]));
+        }
+        let mut el2 = raw_mesh_to_revit_element("cw/no_mullions", 812, "wall", &(v2, t2), [0.0; 3], &[]);
+        el2.type_name = "CW_NoMullions".to_string();
+        el2.is_curtain_wall = true;
+        el2.curtain_type_info = Some(CurtainTypeInfoSnapshot {
+            type_name: "CW_NoMullions".to_string(),
+            panel_type: Some("Panel_Glass".to_string()),
+            panel_thickness_mm: Some(24.0),
+            has_part_counts: true,
+            mullion_counts_by_type: HashMap::from([("Mullion_Rect_50x150".to_string(), 6)]),
+            panel_counts_by_type: HashMap::from([
+                ("Panel_Glass".to_string(), 1),
+                ("Empty".to_string(), 1),
+            ]),
+            ..Default::default()
+        });
+        let rep2 = verify_ir_against_revit(
+            &ir_no_mullions,
+            &RevitVerifySnapshot { document: "NoMullions".to_string(), elements: vec![el2], ..Default::default() },
+            &VerifyOptions::default(),
+        );
+        assert!(rep2.passed, "omitted wall type mullions and Empty Panel alias must pass verify: {:?}", rep2);
     }
 }

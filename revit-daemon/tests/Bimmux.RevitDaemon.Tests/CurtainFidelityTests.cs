@@ -293,5 +293,77 @@ namespace Bimmux.RevitDaemon.Tests
             Assert.Equal(3, outSysTypes.Count);
             Assert.Equal(2, outMats.Count);
         }
+
+        [Fact]
+        public void AssignPanelsToMergedComponents_LShapedPanelNeverStealsAdjacentUnmergedCell()
+        {
+            // 2x2 grid: L-shaped component {(0,0), (1,0), (1,1)} + separate 1x1 cell (0,1).
+            // Removed segments: vertical line 0 seg 0 (between (0,0) and (1,0)) + horizontal line 0 seg 1 (between (1,0) and (1,1)).
+            var skipped = new[] { (false, 0, 0), (true, 0, 1) };
+            var components = CurtainFidelityHelper.ComputeMergedCellComponents(colCount: 2, rowCount: 2, skipped);
+            Assert.Equal(2, components.Count);
+
+            var vBounds = new[] { 0.0, 3.0, 6.0 };
+            var uBounds = new[] { 0.0, 5.0, 10.0 };
+
+            // L-shaped panel's axis-aligned bbox [0.1..5.9] x [0.1..9.9] encloses cell (0,1) too!
+            var lPanel = ("L_Panel", (double?)0.1, (double?)5.9, (double?)0.1, (double?)9.9, (double?)3.0, (double?)0.1);
+            var cell01Panel = ("Door_Curtain_1", (double?)0.1, (double?)2.9, (double?)5.1, (double?)9.9, (double?)1.5, (double?)5.1);
+
+            // Order 1: L-shaped panel visited FIRST (previously stole (0,1)!).
+            var map1 = CurtainFidelityHelper.AssignPanelsToMergedComponents(
+                2, 2, vBounds, uBounds, components, new[] { lPanel, cell01Panel });
+            Assert.Equal("L_Panel", map1[(0, 0)]);
+            Assert.Equal("L_Panel", map1[(1, 0)]);
+            Assert.Equal("L_Panel", map1[(1, 1)]);
+            Assert.Equal("Door_Curtain_1", map1[(0, 1)]);
+
+            // Order 2: 1x1 panel visited FIRST.
+            var map2 = CurtainFidelityHelper.AssignPanelsToMergedComponents(
+                2, 2, vBounds, uBounds, components, new[] { cell01Panel, lPanel });
+            Assert.Equal("L_Panel", map2[(0, 0)]);
+            Assert.Equal("L_Panel", map2[(1, 0)]);
+            Assert.Equal("L_Panel", map2[(1, 1)]);
+            Assert.Equal("Door_Curtain_1", map2[(0, 1)]);
+
+            // Order 3: Empty panel (no bbox, origin only) in (0,1) + L-shaped solid panel with bbox.
+            var empty01 = ("Empty_01", (double?)null, (double?)null, (double?)null, (double?)null, (double?)1.5, (double?)5.0);
+            var map3 = CurtainFidelityHelper.AssignPanelsToMergedComponents(
+                2, 2, vBounds, uBounds, components, new[] { lPanel, empty01 });
+            Assert.Equal("L_Panel", map3[(0, 0)]);
+            Assert.Equal("L_Panel", map3[(1, 0)]);
+            Assert.Equal("L_Panel", map3[(1, 1)]);
+            Assert.Equal("Empty_01", map3[(0, 1)]);
+        }
+
+        [Fact]
+        public void PlanCellPanelUpdates_DeduplicatesMergedPanelsAndHonorsNonAnchorOverride()
+        {
+            // Merged panel 101 spans (0,0) and (1,0); panel 102 is in (0,1); door 103 is in (1,1).
+            var entries = new[]
+            {
+                (PanelId: 101L, Column: 0, Row: 0, IsInsert: false),
+                (PanelId: 101L, Column: 1, Row: 0, IsInsert: false),
+                (PanelId: 102L, Column: 0, Row: 1, IsInsert: false),
+                (PanelId: 103L, Column: 1, Row: 1, IsInsert: true)
+            };
+
+            // Override targets non-anchor cell (1,0) of merged panel 101!
+            var wanted = new Dictionary<(int, int), string>
+            {
+                [(1, 0)] = "Empty",
+                [(9, 9)] = "Panel_Solid"
+            };
+
+            var (updates, unmatched) = CurtainFidelityHelper.PlanCellPanelUpdates(
+                entries, wanted, defaultType: "Panel_Glass", hasDefaultType: true);
+
+            // Exactly ONE update per distinct non-insert panel (never mutating panel 101 twice!).
+            Assert.Equal(2, updates.Count);
+            Assert.Equal((101L, "Empty"), updates[0]);
+            Assert.Equal((102L, "Panel_Glass"), updates[1]);
+            Assert.Single(unmatched);
+            Assert.Equal((9, 9), unmatched[0]);
+        }
     }
 }

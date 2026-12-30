@@ -1409,6 +1409,261 @@ namespace Bimmux.RevitDaemon
             return true;
         }
 
+        /// <summary>
+        /// Computes connected logical cell components across removed interior grid segments
+        /// (matching <c>bimmux-geom::curtain_merged_components</c>). Each component is sorted by (Column, Row).
+        /// </summary>
+        internal static List<List<(int Column, int Row)>> ComputeMergedCellComponents(
+            int colCount,
+            int rowCount,
+            IEnumerable<(bool Horizontal, int LineIndex, int SegmentIndex)> skippedGridSegments)
+        {
+            var components = new List<List<(int Column, int Row)>>();
+            if (colCount <= 0 || rowCount <= 0)
+                return components;
+
+            var skipped = new HashSet<(bool Horizontal, int LineIndex, int SegmentIndex)>();
+            if (skippedGridSegments != null)
+            {
+                foreach (var s in skippedGridSegments)
+                    skipped.Add(s);
+            }
+
+            var visited = new bool[colCount, rowCount];
+            var queue = new Queue<(int Column, int Row)>();
+            for (int c = 0; c < colCount; c++)
+            {
+                for (int r = 0; r < rowCount; r++)
+                {
+                    if (visited[c, r])
+                        continue;
+                    var comp = new List<(int Column, int Row)>();
+                    visited[c, r] = true;
+                    queue.Enqueue((c, r));
+                    while (queue.Count > 0)
+                    {
+                        var (cc, rr) = queue.Dequeue();
+                        comp.Add((cc, rr));
+                        // Right neighbor across interior V-line cc (between col cc and cc+1)
+                        if (cc + 1 < colCount && !visited[cc + 1, rr] && skipped.Contains((false, cc, rr)))
+                        {
+                            visited[cc + 1, rr] = true;
+                            queue.Enqueue((cc + 1, rr));
+                        }
+                        // Left neighbor across interior V-line cc-1
+                        if (cc > 0 && !visited[cc - 1, rr] && skipped.Contains((false, cc - 1, rr)))
+                        {
+                            visited[cc - 1, rr] = true;
+                            queue.Enqueue((cc - 1, rr));
+                        }
+                        // Upper neighbor across interior U-line rr (between row rr and rr+1)
+                        if (rr + 1 < rowCount && !visited[cc, rr + 1] && skipped.Contains((true, rr, cc)))
+                        {
+                            visited[cc, rr + 1] = true;
+                            queue.Enqueue((cc, rr + 1));
+                        }
+                        // Lower neighbor across interior U-line rr-1
+                        if (rr > 0 && !visited[cc, rr - 1] && skipped.Contains((true, rr - 1, cc)))
+                        {
+                            visited[cc, rr - 1] = true;
+                            queue.Enqueue((cc, rr - 1));
+                        }
+                    }
+                    comp.Sort((a, b) => a.Column != b.Column ? a.Column.CompareTo(b.Column) : a.Row.CompareTo(b.Row));
+                    components.Add(comp);
+                }
+            }
+            return components;
+        }
+
+        /// <summary>
+        /// Matches each Revit curtain panel/insert 1-to-1 to its exact merged cell component so non-rectangular
+        /// (e.g. L-shaped) merged panels never steal unmerged neighbor cells inside their bounding box.
+        /// </summary>
+        internal static Dictionary<(int Column, int Row), TPanel> AssignPanelsToMergedComponents<TPanel>(
+            int colCount,
+            int rowCount,
+            IReadOnlyList<double> vBounds,
+            IReadOnlyList<double> uBounds,
+            IReadOnlyList<List<(int Column, int Row)>> components,
+            IReadOnlyList<(TPanel Panel, double? MinAlong, double? MaxAlong, double? MinZ, double? MaxZ, double? OriginAlong, double? OriginZ)> panels)
+        {
+            var result = new Dictionary<(int Column, int Row), TPanel>();
+            if (components == null || components.Count == 0 || panels == null || panels.Count == 0)
+                return result;
+
+            var compBboxes = new (double MinAlong, double MaxAlong, double MinZ, double MaxZ)[components.Count];
+            for (int k = 0; k < components.Count; k++)
+            {
+                double minA = double.MaxValue, maxA = double.MinValue, minZ = double.MaxValue, maxZ = double.MinValue;
+                foreach (var (c, r) in components[k])
+                {
+                    if (vBounds[c] < minA) minA = vBounds[c];
+                    if (vBounds[c + 1] > maxA) maxA = vBounds[c + 1];
+                    if (uBounds[r] < minZ) minZ = uBounds[r];
+                    if (uBounds[r + 1] > maxZ) maxZ = uBounds[r + 1];
+                }
+                compBboxes[k] = (minA, maxA, minZ, maxZ);
+            }
+
+            var usedPanels = new HashSet<int>();
+            var usedComps = new HashSet<int>();
+
+            // Pass 1: Global best-fit matching for panels with valid bounding boxes (order-independent).
+            var bboxCandidates = new List<(double Error, int PanelIdx, int CompIdx)>();
+            for (int pIdx = 0; pIdx < panels.Count; pIdx++)
+            {
+                var p = panels[pIdx];
+                if (!p.MinAlong.HasValue || !p.MaxAlong.HasValue || !p.MinZ.HasValue || !p.MaxZ.HasValue)
+                    continue;
+                double pMinA = p.MinAlong.Value, pMaxA = p.MaxAlong.Value;
+                double pMinZ = p.MinZ.Value, pMaxZ = p.MaxZ.Value;
+                if (pMaxA - pMinA <= 1e-4 || pMaxZ - pMinZ <= 1e-4)
+                    continue;
+
+                for (int k = 0; k < components.Count; k++)
+                {
+                    var cb = compBboxes[k];
+                    double overlapA = Math.Min(pMaxA, cb.MaxAlong) - Math.Max(pMinA, cb.MinAlong);
+                    double overlapZ = Math.Min(pMaxZ, cb.MaxZ) - Math.Max(pMinZ, cb.MinZ);
+                    if (overlapA <= 1e-4 || overlapZ <= 1e-4)
+                        continue;
+
+                    double err = Math.Abs(pMinA - cb.MinAlong)
+                               + Math.Abs(pMaxA - cb.MaxAlong)
+                               + Math.Abs(pMinZ - cb.MinZ)
+                               + Math.Abs(pMaxZ - cb.MaxZ);
+                    bboxCandidates.Add((err, pIdx, k));
+                }
+            }
+
+            foreach (var cand in bboxCandidates.OrderBy(x => x.Error).ThenBy(x => x.PanelIdx).ThenBy(x => x.CompIdx))
+            {
+                if (!usedPanels.Contains(cand.PanelIdx) && !usedComps.Contains(cand.CompIdx))
+                {
+                    usedPanels.Add(cand.PanelIdx);
+                    usedComps.Add(cand.CompIdx);
+                    foreach (var cell in components[cand.CompIdx])
+                        result[cell] = panels[cand.PanelIdx].Panel;
+                }
+            }
+
+            // Pass 2: Fallback for remaining panels without bounding boxes (e.g. Empty System Panels) using origin.
+            for (int pIdx = 0; pIdx < panels.Count; pIdx++)
+            {
+                if (usedPanels.Contains(pIdx))
+                    continue;
+                var p = panels[pIdx];
+                if (!p.OriginAlong.HasValue || !p.OriginZ.HasValue)
+                    continue;
+                double oa = p.OriginAlong.Value;
+                double oz = p.OriginZ.Value + 0.01;
+
+                int bestComp = -1;
+                double bestDist = double.MaxValue;
+                double bestCenterDist = double.MaxValue;
+                for (int k = 0; k < components.Count; k++)
+                {
+                    if (usedComps.Contains(k))
+                        continue;
+                    double minCellDist = double.MaxValue;
+                    foreach (var (c, r) in components[k])
+                    {
+                        double da = oa < vBounds[c] ? vBounds[c] - oa : (oa > vBounds[c + 1] ? oa - vBounds[c + 1] : 0.0);
+                        double dz = oz < uBounds[r] ? uBounds[r] - oz : (oz > uBounds[r + 1] ? oz - uBounds[r + 1] : 0.0);
+                        double d = Math.Sqrt(da * da + dz * dz);
+                        if (d < minCellDist) minCellDist = d;
+                    }
+                    var cb = compBboxes[k];
+                    double ca = (cb.MinAlong + cb.MaxAlong) / 2.0;
+                    double cz = (cb.MinZ + cb.MaxZ) / 2.0;
+                    double centerDist = Math.Sqrt((oa - ca) * (oa - ca) + (oz - cz) * (oz - cz));
+
+                    if (minCellDist < bestDist - 1e-6 || (Math.Abs(minCellDist - bestDist) <= 1e-6 && centerDist < bestCenterDist))
+                    {
+                        bestDist = minCellDist;
+                        bestCenterDist = centerDist;
+                        bestComp = k;
+                    }
+                }
+
+                if (bestComp >= 0 && bestDist <= 0.5)
+                {
+                    usedPanels.Add(pIdx);
+                    usedComps.Add(bestComp);
+                    foreach (var cell in components[bestComp])
+                        result[cell] = p.Panel;
+                }
+            }
+
+            return result;
+        }
+
+        /// <summary>
+        /// Pure-managed panel update planner that deduplicates merged panels BEFORE any Revit mutation:
+        /// resolves one target type per distinct panel id (preferring any cell of that panel present in
+        /// <paramref name="wantedByCell"/>, else <paramref name="defaultType"/>) and reports unmatched cells.
+        /// </summary>
+        internal static (List<(long PanelId, TType TargetType)> Updates, List<(int Column, int Row)> UnmatchedWantedCells)
+            PlanCellPanelUpdates<TType>(
+                IEnumerable<(long PanelId, int Column, int Row, bool IsInsert)> cellEntries,
+                IDictionary<(int Column, int Row), TType> wantedByCell,
+                TType defaultType,
+                bool hasDefaultType)
+        {
+            var remainingWanted = wantedByCell != null
+                ? new Dictionary<(int Column, int Row), TType>(wantedByCell)
+                : new Dictionary<(int Column, int Row), TType>();
+
+            var groups = new Dictionary<long, List<(int Column, int Row)>>();
+            var groupOrder = new List<long>();
+            if (cellEntries != null)
+            {
+                foreach (var entry in cellEntries)
+                {
+                    if (entry.IsInsert)
+                    {
+                        remainingWanted.Remove((entry.Column, entry.Row));
+                        continue;
+                    }
+                    if (!groups.TryGetValue(entry.PanelId, out var list))
+                    {
+                        list = new List<(int Column, int Row)>();
+                        groups[entry.PanelId] = list;
+                        groupOrder.Add(entry.PanelId);
+                    }
+                    list.Add((entry.Column, entry.Row));
+                }
+            }
+
+            var updates = new List<(long PanelId, TType TargetType)>();
+            foreach (long panelId in groupOrder)
+            {
+                var cells = groups[panelId];
+                cells.Sort((a, b) => a.Column != b.Column ? a.Column.CompareTo(b.Column) : a.Row.CompareTo(b.Row));
+                bool foundOverride = false;
+                TType chosen = defaultType;
+                foreach (var cell in cells)
+                {
+                    if (!foundOverride && remainingWanted.TryGetValue(cell, out var overrideType))
+                    {
+                        chosen = overrideType;
+                        foundOverride = true;
+                    }
+                    remainingWanted.Remove(cell);
+                }
+
+                if (foundOverride || hasDefaultType)
+                    updates.Add((panelId, chosen));
+            }
+
+            var unmatched = remainingWanted.Keys
+                .OrderBy(k => k.Column)
+                .ThenBy(k => k.Row)
+                .ToList();
+            return (updates, unmatched);
+        }
+
         private static bool TryReadNonNegInt(Dictionary<string, object> obj, string key, out int value)
         {
             value = -1;
