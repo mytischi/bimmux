@@ -451,5 +451,281 @@ namespace Bimmux.RevitDaemon.Tests
             Assert.Equal(0, cancelled.ProbeCount);
             Assert.Empty(cancelled.Culprits);
         }
+
+        [Fact]
+        public void RollbackBisector_BrokenHostWallWithInnocentHostedDoor_ReportsOnlyHostWallInOLogNProbes()
+        {
+            var elements = new List<Dictionary<string, object>>
+            {
+                new Dictionary<string, object>(StringComparer.Ordinal) { ["sync_key"] = "level/L1", ["kind"] = "level", ["name"] = "Level 1" }
+            };
+            for (int i = 1; i <= 12; i++)
+            {
+                elements.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["sync_key"] = $"wall/W{i:D2}",
+                    ["kind"] = "wall",
+                    ["level"] = "Level 1"
+                });
+            }
+            elements.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["sync_key"] = "door/D01",
+                ["kind"] = "family_instance",
+                ["host_sync_key"] = "wall/W01",
+                ["level"] = "Level 1"
+            });
+
+            var candidates = elements
+                .Select((el, idx) => new BisectCandidate
+                {
+                    SyncKey = JsonCodec.GetString(el, "sync_key", string.Empty),
+                    Kind = JsonCodec.GetString(el, "kind", string.Empty),
+                    Index = idx
+                })
+                .ToList();
+            var candByIdx = candidates.ToDictionary(c => c.Index);
+
+            IReadOnlyList<BisectCandidate> Expand(IReadOnlyList<BisectCandidate> subset) =>
+                RollbackBisector.ExpandWithDependencies(elements, subset.Select(c => c.Index).ToList())
+                    .Where(idx => candByIdx.ContainsKey(idx))
+                    .Select(idx => candByIdx[idx])
+                    .ToList();
+
+            // Simulate Revit dry-run probe where wall/W01 always causes rollback (and door/D01 expands to include wall/W01).
+            var report = RollbackBisector.FindCulprits(
+                candidates,
+                subset =>
+                {
+                    var expanded = Expand(subset);
+                    if (expanded.Any(c => c.SyncKey == "wall/W01"))
+                        return BisectProbeResult.Fail("Wall W01 invalid profile [wall/W01]");
+                    return BisectProbeResult.Pass();
+                },
+                knownBatchFailure: BisectProbeResult.Fail("Batch rolled back"),
+                expandDependencies: Expand);
+
+            Assert.Equal(new List<string> { "wall/W01" }, report.CulpritSyncKeys);
+            Assert.DoesNotContain("door/D01", report.CulpritSyncKeys);
+            Assert.False(report.InteractionOnly);
+            Assert.False(report.TruncatedByProbeLimit);
+            Assert.InRange(report.ProbeCount, 1, 10);
+        }
+
+        [Fact]
+        public void RollbackBisector_BrokenSharedLevelReferencedByEntireBatch_ReportsOnlyLevelInOLogNProbes()
+        {
+            var elements = new List<Dictionary<string, object>>
+            {
+                new Dictionary<string, object>(StringComparer.Ordinal) { ["sync_key"] = "level/L1", ["kind"] = "level", ["name"] = "Level 1" }
+            };
+            for (int i = 1; i <= 21; i++)
+            {
+                elements.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["sync_key"] = $"wall/W{i:D2}",
+                    ["kind"] = "wall",
+                    ["level"] = "Level 1"
+                });
+            }
+
+            var candidates = elements
+                .Select((el, idx) => new BisectCandidate
+                {
+                    SyncKey = JsonCodec.GetString(el, "sync_key", string.Empty),
+                    Kind = JsonCodec.GetString(el, "kind", string.Empty),
+                    Index = idx
+                })
+                .ToList();
+            var candByIdx = candidates.ToDictionary(c => c.Index);
+
+            IReadOnlyList<BisectCandidate> Expand(IReadOnlyList<BisectCandidate> subset) =>
+                RollbackBisector.ExpandWithDependencies(elements, subset.Select(c => c.Index).ToList())
+                    .Where(idx => candByIdx.ContainsKey(idx))
+                    .Select(idx => candByIdx[idx])
+                    .ToList();
+
+            // Simulate a Copy/Monitored level/L1 breaking every probe whose expanded closure includes level/L1.
+            var report = RollbackBisector.FindCulprits(
+                candidates,
+                subset =>
+                {
+                    var expanded = Expand(subset);
+                    if (expanded.Any(c => c.SyncKey == "level/L1"))
+                        return BisectProbeResult.Fail("Can't edit monitored level [level/L1]");
+                    return BisectProbeResult.Pass();
+                },
+                knownBatchFailure: BisectProbeResult.Fail("Batch rolled back"),
+                expandDependencies: Expand);
+
+            Assert.Equal(new List<string> { "level/L1" }, report.CulpritSyncKeys);
+            Assert.False(report.InteractionOnly);
+            Assert.False(report.TruncatedByProbeLimit);
+            // Must isolate level/L1 in O(log N) probes (~4-5), NOT burn the 64-probe budget!
+            Assert.InRange(report.ProbeCount, 1, 8);
+        }
+
+        [Fact]
+        public void RollbackBisector_UnsortedDependentBeforeBrokenHost_StillBlamesOnlyHost()
+        {
+            var elements = new List<Dictionary<string, object>>
+            {
+                new Dictionary<string, object>(StringComparer.Ordinal) { ["sync_key"] = "level/L1", ["kind"] = "level", ["name"] = "Level 1" },
+                new Dictionary<string, object>(StringComparer.Ordinal) { ["sync_key"] = "wall/W01", ["kind"] = "wall", ["level"] = "Level 1" },
+                new Dictionary<string, object>(StringComparer.Ordinal) { ["sync_key"] = "wall/W02", ["kind"] = "wall", ["level"] = "Level 1" },
+                new Dictionary<string, object>(StringComparer.Ordinal) { ["sync_key"] = "door/D01", ["kind"] = "family_instance", ["host_sync_key"] = "wall/W01", ["level"] = "Level 1" }
+            };
+
+            // Intentionally put door/D01 FIRST before wall/W01.
+            var candidates = new List<BisectCandidate>
+            {
+                new BisectCandidate { SyncKey = "door/D01", Kind = "family_instance", Index = 3 },
+                new BisectCandidate { SyncKey = "wall/W02", Kind = "wall", Index = 2 },
+                new BisectCandidate { SyncKey = "wall/W01", Kind = "wall", Index = 1 },
+                new BisectCandidate { SyncKey = "level/L1", Kind = "level", Index = 0 }
+            };
+            var candByIdx = candidates.ToDictionary(c => c.Index);
+
+            IReadOnlyList<BisectCandidate> Expand(IReadOnlyList<BisectCandidate> subset) =>
+                RollbackBisector.ExpandWithDependencies(elements, subset.Select(c => c.Index).ToList())
+                    .Where(idx => candByIdx.ContainsKey(idx))
+                    .Select(idx => candByIdx[idx])
+                    .ToList();
+
+            var report = RollbackBisector.FindCulprits(
+                candidates,
+                subset =>
+                {
+                    var expanded = Expand(subset);
+                    if (expanded.Any(c => c.SyncKey == "wall/W01"))
+                        return BisectProbeResult.Fail("Wall W01 failed");
+                    return BisectProbeResult.Pass();
+                },
+                knownBatchFailure: BisectProbeResult.Fail("Batch rolled back"),
+                expandDependencies: Expand);
+
+            Assert.Equal(new List<string> { "wall/W01" }, report.CulpritSyncKeys);
+            Assert.DoesNotContain("door/D01", report.CulpritSyncKeys);
+        }
+
+        [Fact]
+        public void RollbackBisector_SingleElementBatchWhoseProbePasses_ReportsZeroCulprits()
+        {
+            // Rollback originated outside element upsert (e.g. prune / drawings / ApplyProjectInfo).
+            var candidates = new List<BisectCandidate>
+            {
+                new BisectCandidate { SyncKey = "wall/W01", Kind = "wall", Index = 0 }
+            };
+
+            var report = RollbackBisector.FindCulprits(
+                candidates,
+                _ => BisectProbeResult.Pass(),
+                knownBatchFailure: BisectProbeResult.Fail("Rollback during prune/drawings"));
+
+            Assert.Empty(report.Culprits);
+            Assert.Empty(report.CulpritSyncKeys);
+            Assert.False(report.InteractionOnly);
+            Assert.Equal(1, report.ProbeCount);
+        }
+
+        [Fact]
+        public void RollbackBisector_MultiElementBatchWhoseElementProbePasses_DoesNotReportInteractionOnly()
+        {
+            // Rollback originated outside element upsert (e.g. drawings / ConnectMepGraph / prune) and
+            // does not reproduce on the element-only probe at all.
+            var candidates = Enumerable.Range(0, 8)
+                .Select(i => new BisectCandidate { SyncKey = $"wall/W{i + 1:D2}", Kind = "wall", Index = i })
+                .ToList();
+
+            var report = RollbackBisector.FindCulprits(
+                candidates,
+                _ => BisectProbeResult.Pass(),
+                knownBatchFailure: BisectProbeResult.Fail("Rollback during drawings/prune"));
+
+            Assert.Empty(report.Culprits);
+            Assert.Empty(report.CulpritSyncKeys);
+            Assert.False(report.InteractionOnly);
+            // Left pass + right pass + combined confirmation pass = 3 probes
+            Assert.Equal(3, report.ProbeCount);
+        }
+
+        [Fact]
+        public void ExecutionOutcome_EnrichErrorOutcomeWithAppFailures_DoesNotLeakIntoBisectedOrNonRollbackErrors_AndPreservesBisectSummary()
+        {
+            var staleAppCollector = new FailureCollector();
+            staleAppCollector.Record(
+                source: "revit_failures_processing",
+                severity: "error",
+                failureId: "EEEE1111-0000-0000-0000-000000000001",
+                message: "Stale ephemeral bisect probe failure.",
+                failingElementIds: new[] { 999991L },
+                action: "observed_in_failures_processing");
+
+            // 1. Already-bisected rollback (even with empty failures) must NOT merge stale probe records
+            //    and must preserve "; bisect culprits: [...]" in ErrorMessage.
+            var lastElem = new LastElementContext { SyncKey = "wall/W14", Kind = "wall", Index = 13, Total = 22 };
+            var bisectedEx = BatchTransactionContext.BuildRollbackException(
+                "RolledBack",
+                new List<Dictionary<string, object>>(),
+                lastElement: lastElem,
+                culpritSyncKeys: new[] { "wall/W14" },
+                bisectProbes: 8);
+
+            var bisectedOutcome = ExecutionOutcome.EnrichErrorOutcomeWithAppFailures(
+                bisectedEx,
+                staleAppCollector,
+                new List<Dictionary<string, object>>());
+
+            Assert.Contains("bisect culprits: [wall/W14]", bisectedOutcome.ErrorMessage);
+            Assert.Contains("wall/W14", bisectedOutcome.ErrorMessage);
+            var bisectedFailures = Assert.IsType<List<Dictionary<string, object>>>(bisectedOutcome.ErrorContext["failures"]);
+            Assert.Empty(bisectedFailures);
+
+            // 2. Rollback that already has populated failures must NOT be polluted with raw appCollector entries.
+            var populatedEx = BatchTransactionContext.BuildRollbackException(
+                "RolledBack",
+                new List<Dictionary<string, object>>
+                {
+                    new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["severity"] = "error",
+                        ["failure_id"] = "AAAA0000-0000-0000-0000-000000000001",
+                        ["message"] = "Real failure on wall/W02.",
+                        ["element_ids"] = new List<long> { 2002L },
+                        ["sync_keys"] = new List<string> { "wall/W02" }
+                    }
+                });
+
+            var populatedOutcome = ExecutionOutcome.EnrichErrorOutcomeWithAppFailures(
+                populatedEx,
+                staleAppCollector,
+                new List<Dictionary<string, object>>());
+
+            var popFailures = Assert.IsType<List<Dictionary<string, object>>>(populatedOutcome.ErrorContext["failures"]);
+            Assert.Single(popFailures);
+            Assert.Equal("Real failure on wall/W02.", popFailures[0]["message"]);
+
+            // 3. Non-rollback error must NEVER receive stale appFailureCollector records.
+            var nonRollbackEx = new BimmuxException("SHORT_CURVE", "Curve too short.");
+            var nonRollbackOutcome = ExecutionOutcome.EnrichErrorOutcomeWithAppFailures(
+                nonRollbackEx,
+                staleAppCollector,
+                new List<Dictionary<string, object>>());
+
+            Assert.Equal("SHORT_CURVE", nonRollbackOutcome.ErrorCode);
+            Assert.Null(nonRollbackOutcome.ErrorContext);
+
+            // 4. Thread-local FailureScopeIsolation suppresses yielding outer scopes while inner isolated scope is active.
+            Assert.False(FailureScopeIsolation.IsIsolatedInnerScopeActive);
+            Assert.False(FailureScopeIsolation.ShouldYieldToInnerScope(yieldToIsolatedInnerScopes: true));
+            using (FailureScopeIsolation.EnterIsolatedScope())
+            {
+                Assert.True(FailureScopeIsolation.IsIsolatedInnerScopeActive);
+                Assert.True(FailureScopeIsolation.ShouldYieldToInnerScope(yieldToIsolatedInnerScopes: true));
+                Assert.False(FailureScopeIsolation.ShouldYieldToInnerScope(yieldToIsolatedInnerScopes: false));
+            }
+            Assert.False(FailureScopeIsolation.IsIsolatedInnerScopeActive);
+            Assert.False(FailureScopeIsolation.ShouldYieldToInnerScope(yieldToIsolatedInnerScopes: true));
+        }
     }
 }

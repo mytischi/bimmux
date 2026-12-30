@@ -365,6 +365,44 @@ namespace Bimmux.RevitDaemon
     }
 
     /// <summary>
+    /// Pure-managed thread-local isolation counter shared by <see cref="FailuresProcessingScope"/>
+    /// so outer application-level listeners yield while an isolated inner transaction or dry-run
+    /// bisect probe scope is active.
+    /// </summary>
+    internal static class FailureScopeIsolation
+    {
+        [ThreadStatic]
+        private static int _isolatedDepth;
+
+        internal static bool IsIsolatedInnerScopeActive => _isolatedDepth > 0;
+
+        internal static bool ShouldYieldToInnerScope(bool yieldToIsolatedInnerScopes)
+        {
+            return yieldToIsolatedInnerScopes && _isolatedDepth > 0;
+        }
+
+        internal static IDisposable EnterIsolatedScope()
+        {
+            _isolatedDepth++;
+            return new Token();
+        }
+
+        private sealed class Token : IDisposable
+        {
+            private bool _disposed;
+
+            public void Dispose()
+            {
+                if (_disposed)
+                    return;
+                _disposed = true;
+                if (_isolatedDepth > 0)
+                    _isolatedDepth--;
+            }
+        }
+    }
+
+    /// <summary>
     /// Scoped subscription to <c>Application.FailuresProcessing</c> used as a belt-and-suspenders
     /// capture alongside <see cref="IFailuresPreprocessor"/> when Revit fires failures outside a
     /// single transaction preprocessor (e.g. during <c>SubTransaction</c>, <c>TransactionGroup.Assimilate</c>,
@@ -376,18 +414,26 @@ namespace Bimmux.RevitDaemon
         private readonly Document _doc;
         private readonly FailureCollector _collector;
         private readonly Func<long, string> _resolveSyncKey;
+        private readonly IDisposable _isolationToken;
+        private readonly bool _yieldToIsolatedInnerScopes;
         private bool _disposed;
 
         public FailuresProcessingScope(
             Application app,
             Document doc,
             FailureCollector collector,
-            Func<long, string> resolveSyncKey = null)
+            Func<long, string> resolveSyncKey = null,
+            bool isolateFromOuterScopes = false,
+            bool yieldToIsolatedInnerScopes = false)
         {
             _app = app;
             _doc = doc;
             _collector = collector;
             _resolveSyncKey = resolveSyncKey;
+            _yieldToIsolatedInnerScopes = yieldToIsolatedInnerScopes;
+
+            if (isolateFromOuterScopes)
+                _isolationToken = FailureScopeIsolation.EnterIsolatedScope();
 
             if (_app != null && _collector != null)
             {
@@ -400,6 +446,9 @@ namespace Bimmux.RevitDaemon
             if (_disposed || _collector == null || e == null)
                 return;
 
+            if (FailureScopeIsolation.ShouldYieldToInnerScope(_yieldToIsolatedInnerScopes))
+                return;
+
             try
             {
                 var accessor = e.GetFailuresAccessor();
@@ -408,8 +457,16 @@ namespace Bimmux.RevitDaemon
 
                 Document failureDoc = null;
                 try { failureDoc = accessor.GetDocument(); } catch { }
-                if (_doc != null && failureDoc != null && !failureDoc.Equals(_doc))
+                if (_doc != null)
+                {
+                    if (failureDoc != null && !failureDoc.Equals(_doc))
+                        return;
+                }
+                else if (failureDoc != null && failureDoc.IsFamilyDocument)
+                {
+                    // Never capture failures from temporary/background .rfa family documents in an unscoped outer listener.
                     return;
+                }
 
                 var messages = accessor.GetFailureMessages();
                 if (messages == null || messages.Count == 0)
@@ -439,6 +496,7 @@ namespace Bimmux.RevitDaemon
             if (_disposed)
                 return;
             _disposed = true;
+            try { _isolationToken?.Dispose(); } catch { }
             if (_app != null && _collector != null)
             {
                 try { _app.FailuresProcessing -= OnFailuresProcessing; } catch { }

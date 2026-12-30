@@ -22,9 +22,10 @@ namespace Bimmux.RevitDaemon
         public List<Dictionary<string, object>> Warnings { get; set; } = new List<Dictionary<string, object>>();
 
         /// <summary>
-        /// Pure-managed helper merging application-level <c>FailuresProcessing</c> records into an
-        /// error <see cref="ExecutionOutcome"/> so rollback failures captured outside a single
-        /// <see cref="IFailuresPreprocessor"/> are never dropped.
+        /// Pure-managed helper backfilling application-level <c>FailuresProcessing</c> records into a
+        /// <c>REVIT_TRANSACTION_ROLLED_BACK</c> <see cref="ExecutionOutcome"/> ONLY when its failure list
+        /// is still empty and bisection did not already run. Preserves any existing bisect culprit summary
+        /// and never leaks stale failures onto non-rollback or already-populated/bisected outcomes.
         /// </summary>
         internal static ExecutionOutcome EnrichErrorOutcomeWithAppFailures(
             BimmuxException classified,
@@ -34,41 +35,53 @@ namespace Bimmux.RevitDaemon
             var ctx = classified.Context != null
                 ? new Dictionary<string, object>(classified.Context, StringComparer.Ordinal)
                 : null;
-            string errorMessage = classified.Message;
+            string errorMessage = classified.Message ?? string.Empty;
 
-            if (appFailureCollector != null && appFailureCollector.Count > 0)
+            bool isRollback = string.Equals(classified.ErrorCode, "REVIT_TRANSACTION_ROLLED_BACK", StringComparison.Ordinal);
+            bool hasBisectContext = ctx != null && (
+                ctx.ContainsKey("bisect_probes") ||
+                ctx.ContainsKey("culprit_sync_keys") ||
+                ctx.ContainsKey("bisect_culprits"));
+
+            List<Dictionary<string, object>> existingFailures = null;
+            if (ctx != null &&
+                ctx.TryGetValue("failures", out var existingObj) &&
+                existingObj is List<Dictionary<string, object>> existingList)
             {
-                bool isRollback = string.Equals(classified.ErrorCode, "REVIT_TRANSACTION_ROLLED_BACK", StringComparison.Ordinal);
-                var fallbackFailures = isRollback
-                    ? appFailureCollector.GetRollbackFailureDicts()
-                    : appFailureCollector.GetErrorRecords().Select(r => r.ToDictionary()).ToList();
+                existingFailures = existingList;
+            }
 
+            bool hasExistingFailures = existingFailures != null && existingFailures.Count > 0;
+
+            if (isRollback &&
+                !hasBisectContext &&
+                !hasExistingFailures &&
+                appFailureCollector != null &&
+                appFailureCollector.Count > 0)
+            {
+                var fallbackFailures = appFailureCollector.GetRollbackFailureDicts();
                 if (fallbackFailures.Count > 0)
                 {
                     ctx ??= new Dictionary<string, object>(StringComparer.Ordinal);
-                    List<Dictionary<string, object>> existingFailures = null;
-                    if (ctx.TryGetValue("failures", out var existingObj) && existingObj is List<Dictionary<string, object>> existingList)
-                        existingFailures = existingList;
-
                     var merged = FailureCollector.MergeFailureDicts(existingFailures, fallbackFailures);
                     ctx["failures"] = merged;
 
-                    if (isRollback &&
-                        (existingFailures == null || existingFailures.Count == 0) &&
-                        merged.Count > 0)
+                    var msgs = new List<string>();
+                    foreach (var f in merged)
                     {
-                        var msgs = new List<string>();
-                        foreach (var f in merged)
-                        {
-                            string m = JsonCodec.GetString(f, "message", string.Empty);
-                            if (!string.IsNullOrWhiteSpace(m))
-                                msgs.Add(m.Trim());
-                        }
-                        if (msgs.Count > 0)
-                        {
-                            string statusName = JsonCodec.GetString(ctx, "transaction_status", "RolledBack");
-                            errorMessage = $"Revit transaction {statusName}: {string.Join(" | ", msgs)}";
-                        }
+                        string m = JsonCodec.GetString(f, "message", string.Empty);
+                        if (!string.IsNullOrWhiteSpace(m))
+                            msgs.Add(m.Trim());
+                    }
+                    if (msgs.Count > 0)
+                    {
+                        string bisectSuffix = string.Empty;
+                        int bisectIdx = errorMessage.IndexOf("; bisect culprits:", StringComparison.Ordinal);
+                        if (bisectIdx >= 0)
+                            bisectSuffix = errorMessage.Substring(bisectIdx);
+
+                        string statusName = JsonCodec.GetString(ctx, "transaction_status", "RolledBack");
+                        errorMessage = $"Revit transaction {statusName}: {string.Join(" | ", msgs)}{bisectSuffix}";
                     }
                 }
             }
@@ -372,7 +385,12 @@ namespace Bimmux.RevitDaemon
                         }
                     }
 
-                    using (new FailuresProcessingScope(app?.Application, null, appFailureCollector))
+                    var activeDoc = app?.ActiveUIDocument?.Document;
+                    using (new FailuresProcessingScope(
+                        app?.Application,
+                        activeDoc,
+                        appFailureCollector,
+                        yieldToIsolatedInnerScopes: true))
                     {
                         var result = item.Action(app, warnings);
                         item.Completed = true;
@@ -684,7 +702,12 @@ namespace Bimmux.RevitDaemon
             LastElementContext lastElement = null)
         {
             var collector = new FailureCollector(resolveSyncKeyByElementId);
-            using (new FailuresProcessingScope(doc?.Application, doc, collector, resolveSyncKeyByElementId))
+            using (new FailuresProcessingScope(
+                doc?.Application,
+                doc,
+                collector,
+                resolveSyncKeyByElementId,
+                isolateFromOuterScopes: true))
             using (var group = new TransactionGroup(doc, groupName))
             {
                 group.Start();

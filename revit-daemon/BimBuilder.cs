@@ -150,7 +150,12 @@ namespace Bimmux.RevitDaemon
 
         public void Start()
         {
-            _failuresScope ??= new FailuresProcessingScope(_doc?.Application, _doc, _failureCollector, ResolveSyncKey);
+            _failuresScope ??= new FailuresProcessingScope(
+                _doc?.Application,
+                _doc,
+                _failureCollector,
+                ResolveSyncKey,
+                isolateFromOuterScopes: true);
             _group = new TransactionGroup(_doc, _groupName);
             _group.Start();
             EnsureTransactionStarted();
@@ -204,7 +209,11 @@ namespace Bimmux.RevitDaemon
             CommitActiveTransaction();
             try
             {
-                return scopeAction();
+                bool res = scopeAction();
+                // Any inner transaction failures that scopeAction cleanly recovered from (e.g. sketch edit
+                // fallback to recreate) must not linger and pollute a later unrelated rollback.
+                _failureCollector.Reset();
+                return res;
             }
             finally
             {
@@ -273,6 +282,7 @@ namespace Bimmux.RevitDaemon
                         _commitTracker.CommittedElementsBeforeCurrentGroup,
                         _commitTracker.AssimilatedCount);
                 }
+                _failureCollector.Reset();
                 return committedOutside;
             }
             finally
@@ -323,6 +333,7 @@ namespace Bimmux.RevitDaemon
             if (_tx != null && _tx.HasStarted() && !_tx.HasEnded())
                 return;
 
+            _failureCollector.Reset();
             _txIndex++;
             string txName = _txIndex == 1 ? _groupName : $"{_groupName} (part {_txIndex})";
             _tx = new Transaction(_doc, txName);

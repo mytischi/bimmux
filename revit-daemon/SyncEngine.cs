@@ -1073,7 +1073,8 @@ namespace Bimmux.RevitDaemon
             Func<IReadOnlyList<BisectCandidate>, BisectProbeResult> probe,
             BisectProbeResult knownBatchFailure = null,
             int maxProbes = DefaultMaxProbes,
-            Func<bool> isCancelled = null)
+            Func<bool> isCancelled = null,
+            Func<IReadOnlyList<BisectCandidate>, IReadOnlyList<BisectCandidate>> expandDependencies = null)
         {
             var report = new BisectReport();
             if (candidates == null || candidates.Count == 0 || probe == null)
@@ -1081,10 +1082,91 @@ namespace Bimmux.RevitDaemon
 
             int budget = Math.Max(1, maxProbes);
             var recordedIndices = new HashSet<int>();
+            var candidateByIndex = new Dictionary<int, BisectCandidate>();
+            foreach (var c in candidates)
+            {
+                if (c != null && !candidateByIndex.ContainsKey(c.Index))
+                    candidateByIndex[c.Index] = c;
+            }
+
+            var probeCache = new Dictionary<string, BisectProbeResult>(StringComparer.Ordinal);
+            var searchedExtDepKeys = new HashSet<string>(StringComparer.Ordinal);
+
+            List<BisectCandidate> ExpandSubset(IReadOnlyList<BisectCandidate> subset)
+            {
+                if (subset == null || subset.Count == 0)
+                    return new List<BisectCandidate>();
+
+                var byIdx = new SortedDictionary<int, BisectCandidate>();
+                foreach (var c in subset)
+                {
+                    if (c != null && !byIdx.ContainsKey(c.Index))
+                        byIdx[c.Index] = c;
+                }
+
+                if (expandDependencies != null)
+                {
+                    var expanded = expandDependencies(subset);
+                    if (expanded != null)
+                    {
+                        foreach (var dep in expanded)
+                        {
+                            if (dep != null && !byIdx.ContainsKey(dep.Index))
+                                byIdx[dep.Index] = dep;
+                        }
+                    }
+                }
+
+                return byIdx.Values.ToList();
+            }
+
+            List<BisectCandidate> GetExternalDependencies(IReadOnlyList<BisectCandidate> subset)
+            {
+                if (expandDependencies == null || subset == null || subset.Count == 0)
+                    return new List<BisectCandidate>();
+
+                var subsetIdxSet = new HashSet<int>(subset.Where(c => c != null).Select(c => c.Index));
+                var expanded = ExpandSubset(subset);
+                return expanded.Where(c => !subsetIdxSet.Contains(c.Index)).ToList();
+            }
+
+            string BuildCanonicalKey(IReadOnlyList<BisectCandidate> list)
+            {
+                if (list == null || list.Count == 0)
+                    return string.Empty;
+                return string.Join(",", list.Select(c => c.Index).Distinct().OrderBy(i => i));
+            }
+
+            bool DependsOnRecordedCulprit(BisectCandidate candidate)
+            {
+                if (candidate == null || recordedIndices.Count == 0)
+                    return false;
+                if (recordedIndices.Contains(candidate.Index))
+                    return true;
+                if (expandDependencies == null)
+                    return false;
+                var expanded = ExpandSubset(new[] { candidate });
+                return expanded.Any(dep => recordedIndices.Contains(dep.Index));
+            }
+
+            List<BisectCandidate> FilterOutDependentsOfRecordedCulprits(IReadOnlyList<BisectCandidate> slice)
+            {
+                if (slice == null || slice.Count == 0 || recordedIndices.Count == 0)
+                    return slice != null ? new List<BisectCandidate>(slice) : new List<BisectCandidate>();
+                return slice.Where(c => !DependsOnRecordedCulprit(c)).ToList();
+            }
 
             BisectProbeResult ExecuteProbe(IReadOnlyList<BisectCandidate> subset, out bool budgetReached)
             {
                 budgetReached = false;
+                if (subset == null || subset.Count == 0)
+                    return BisectProbeResult.Pass();
+
+                var expanded = ExpandSubset(subset);
+                string cacheKey = BuildCanonicalKey(expanded);
+                if (probeCache.TryGetValue(cacheKey, out var cached))
+                    return cached;
+
                 if (isCancelled?.Invoke() == true)
                 {
                     budgetReached = true;
@@ -1096,8 +1178,11 @@ namespace Bimmux.RevitDaemon
                     budgetReached = true;
                     return BisectProbeResult.Pass();
                 }
+
                 report.ProbeCount++;
-                return probe(subset) ?? BisectProbeResult.Pass();
+                var res = probe(subset) ?? BisectProbeResult.Pass();
+                probeCache[cacheKey] = res;
+                return res;
             }
 
             void RecordCulprit(BisectCandidate candidate, BisectProbeResult failure)
@@ -1117,11 +1202,13 @@ namespace Bimmux.RevitDaemon
             }
 
             BisectProbeResult rootFailure = knownBatchFailure;
+            bool rootConfirmedByProbe = false;
             if (rootFailure == null)
             {
                 rootFailure = ExecuteProbe(candidates, out bool hitLimit);
                 if (hitLimit || !rootFailure.RolledBack)
                     return report;
+                rootConfirmedByProbe = true;
             }
             else if (!rootFailure.RolledBack)
             {
@@ -1224,14 +1311,51 @@ namespace Bimmux.RevitDaemon
                 }
             }
 
-            void Search(List<BisectCandidate> slice, BisectProbeResult sliceFailure)
+            void Search(List<BisectCandidate> slice, BisectProbeResult sliceFailure, bool sliceConfirmedByProbe)
             {
                 if (slice.Count == 0 || isCancelled?.Invoke() == true)
                     return;
 
                 if (slice.Count == 1)
                 {
-                    RecordCulprit(slice[0], sliceFailure);
+                    var single = slice[0];
+                    if (DependsOnRecordedCulprit(single))
+                        return;
+
+                    BisectProbeResult confirmedFailure = sliceFailure;
+                    if (!sliceConfirmedByProbe)
+                    {
+                        confirmedFailure = ExecuteProbe(slice, out bool singleLimit);
+                        if (singleLimit || !confirmedFailure.RolledBack)
+                            return;
+                    }
+
+                    // Before attributing a single candidate, verify its external dependency closure
+                    // does not already fail on its own (or contain an already-identified culprit).
+                    var extDeps = GetExternalDependencies(slice);
+                    if (extDeps.Count > 0)
+                    {
+                        if (extDeps.Any(d => recordedIndices.Contains(d.Index)))
+                            return;
+
+                        var extRes = ExecuteProbe(extDeps, out bool extLimit);
+                        if (extLimit)
+                            return;
+
+                        if (extRes.RolledBack)
+                        {
+                            // The failure originates in the dependency closure, not in `single`.
+                            var depCandidates = extDeps
+                                .Where(d => candidateByIndex.ContainsKey(d.Index) && !DependsOnRecordedCulprit(d))
+                                .ToList();
+                            string depKey = BuildCanonicalKey(depCandidates);
+                            if (depCandidates.Count > 0 && searchedExtDepKeys.Add(depKey))
+                                Search(depCandidates, extRes, sliceConfirmedByProbe: true);
+                            return;
+                        }
+                    }
+
+                    RecordCulprit(single, confirmedFailure);
                     return;
                 }
 
@@ -1242,34 +1366,51 @@ namespace Bimmux.RevitDaemon
                 var leftRes = ExecuteProbe(left, out bool leftLimit);
                 if (leftLimit) return;
 
-                var rightRes = ExecuteProbe(right, out bool rightLimit);
-                if (rightLimit)
+                if (leftRes.RolledBack)
                 {
-                    if (leftRes.RolledBack)
-                        Search(left, leftRes);
+                    // Search left first (topological dependencies live earlier), so any culprit found
+                    // in left filters out its innocent downstream dependents in right with zero extra probes.
+                    Search(left, leftRes, sliceConfirmedByProbe: true);
+
+                    var filteredRight = FilterOutDependentsOfRecordedCulprits(right);
+                    if (filteredRight.Count == 0)
+                        return;
+
+                    var rightResAfterLeft = ExecuteProbe(filteredRight, out bool rightAfterLimit);
+                    if (rightAfterLimit) return;
+
+                    if (rightResAfterLeft.RolledBack)
+                        Search(filteredRight, rightResAfterLeft, sliceConfirmedByProbe: true);
                     return;
                 }
 
-                if (leftRes.RolledBack && rightRes.RolledBack)
+                var filteredRightOnly = FilterOutDependentsOfRecordedCulprits(right);
+                if (filteredRightOnly.Count == 0)
+                    return;
+
+                var rightRes = ExecuteProbe(filteredRightOnly, out bool rightLimit);
+                if (rightLimit) return;
+
+                if (rightRes.RolledBack)
                 {
-                    Search(left, leftRes);
-                    Search(right, rightRes);
+                    Search(filteredRightOnly, rightRes, sliceConfirmedByProbe: true);
+                    return;
                 }
-                else if (leftRes.RolledBack)
+
+                // Neither half failed alone. Only treat as a cross-half interaction after confirming
+                // that the combined element-only slice actually reproduces the rollback.
+                BisectProbeResult combinedFailure = sliceFailure;
+                if (!sliceConfirmedByProbe)
                 {
-                    Search(left, leftRes);
+                    combinedFailure = ExecuteProbe(slice, out bool combinedLimit);
+                    if (combinedLimit || !combinedFailure.RolledBack)
+                        return;
                 }
-                else if (rightRes.RolledBack)
-                {
-                    Search(right, rightRes);
-                }
-                else
-                {
-                    NarrowCrossHalfInteraction(left, right, sliceFailure);
-                }
+
+                NarrowCrossHalfInteraction(left, filteredRightOnly, combinedFailure);
             }
 
-            Search(new List<BisectCandidate>(candidates), rootFailure);
+            Search(new List<BisectCandidate>(candidates), rootFailure, rootConfirmedByProbe);
             report.Culprits.Sort((a, b) => a.Index.CompareTo(b.Index));
             return report;
         }

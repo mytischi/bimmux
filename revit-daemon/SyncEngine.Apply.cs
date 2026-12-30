@@ -760,6 +760,10 @@ namespace Bimmux.RevitDaemon
                 originalFailures = fList;
             }
 
+            var candidateByIndex = new Dictionary<int, BisectCandidate>(candidates.Count);
+            foreach (var c in candidates)
+                candidateByIndex[c.Index] = c;
+
             var knownBatchFailure = BisectProbeResult.Fail(originalRollbackEx.Message, originalFailures);
             progress?.SetPhase("bisect_rollback");
 
@@ -781,7 +785,20 @@ namespace Bimmux.RevitDaemon
                     precompiledFamilies),
                 knownBatchFailure: knownBatchFailure,
                 maxProbes: RollbackBisector.DefaultMaxProbes,
-                isCancelled: () => progress?.IsCancelRequested == true);
+                isCancelled: () => progress?.IsCancelRequested == true,
+                expandDependencies: subset =>
+                {
+                    var expandedIndices = RollbackBisector.ExpandWithDependencies(
+                        elements,
+                        subset.Select(c => c.Index).ToList());
+                    var expandedCandidates = new List<BisectCandidate>(expandedIndices.Count);
+                    foreach (int idx in expandedIndices)
+                    {
+                        if (candidateByIndex.TryGetValue(idx, out var cand))
+                            expandedCandidates.Add(cand);
+                    }
+                    return expandedCandidates;
+                });
 
             var culpritFailures = new List<Dictionary<string, object>>();
             var bisectCulpritDicts = new List<Dictionary<string, object>>();
