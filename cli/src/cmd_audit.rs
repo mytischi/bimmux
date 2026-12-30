@@ -2,7 +2,7 @@
 
 use crate::cli_args::AuditArgs;
 use crate::errors::CliError;
-use bimmux_audit::{audit_scene, VALID_PROFILES};
+use bimmux_audit::{audit_scene_with_config, AuditConfig, VALID_PROFILES};
 use serde_json::Value;
 use std::fs;
 use std::io::{self, Read, Write};
@@ -74,13 +74,27 @@ pub fn run_audit(args: &AuditArgs) -> Result<u8, CliError> {
         ));
     }
 
+    if !args.level_tolerance_mm.is_finite() || args.level_tolerance_mm < 0.0 {
+        return Err(CliError::new(
+            2,
+            "INVALID_ARGUMENT",
+            format!(
+                "Invalid --level-tolerance-mm '{}'; expected a finite value >= 0.",
+                args.level_tolerance_mm
+            ),
+        ));
+    }
+
     let mut doc = read_json_input(args.input.as_deref())?;
     let prev_doc = match &args.prev {
         Some(p) => Some(read_json_input(Some(p.as_path()))?),
         None => None,
     };
 
-    let report = audit_scene(&mut doc, prev_doc.as_ref(), &args.profile)
+    let config = AuditConfig {
+        level_tolerance_mm: args.level_tolerance_mm,
+    };
+    let report = audit_scene_with_config(&mut doc, prev_doc.as_ref(), &args.profile, &config)
         .map_err(|msg| CliError::new(2, "AUDIT_ERROR", msg))?;
 
     if let Some(ref rep_path) = args.report {
@@ -111,14 +125,21 @@ pub fn run_audit(args: &AuditArgs) -> Result<u8, CliError> {
     );
     if let Some(defects) = report.get("defects").and_then(Value::as_array) {
         for d in defects {
-            eprintln!(
-                "  [{}] {} ({} @ {}): {}",
-                d["status"].as_str().unwrap_or("info").to_ascii_uppercase(),
-                d["code"].as_str().unwrap_or(""),
-                d["sync_key"].as_str().unwrap_or(""),
-                d["path"].as_str().unwrap_or(""),
-                d["message"].as_str().unwrap_or("")
-            );
+            let status = d["status"].as_str().unwrap_or("info").to_ascii_uppercase();
+            let code = d["code"].as_str().unwrap_or("");
+            let message = d["message"].as_str().unwrap_or("");
+            if let Some(cnt) = d.get("count").and_then(Value::as_u64).filter(|&c| c > 1) {
+                eprintln!("  [{}] {} (x{}): {}", status, code, cnt, message);
+            } else {
+                eprintln!(
+                    "  [{}] {} ({} @ {}): {}",
+                    status,
+                    code,
+                    d["sync_key"].as_str().unwrap_or(""),
+                    d["path"].as_str().unwrap_or(""),
+                    message
+                );
+            }
         }
     }
 

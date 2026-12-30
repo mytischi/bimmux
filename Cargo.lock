@@ -470,6 +470,7 @@ dependencies = [
 name = "bimmux-import-cli"
 version = "0.9.1"
 dependencies = [
+ "bimmux-audit",
  "bimmux-import",
  "bimmux-ir",
  "clap",

@@ -1503,12 +1503,39 @@ struct PendingDefect {
     annotation: Value,
 }
 
-/// Run deterministic 3D spatial & topology audit on `doc` (mutating `elements[].annotations[]`
-/// and returning the structured audit report JSON).
+/// Configurable thresholds for [`audit_scene_with_config`].
+#[derive(Debug, Clone, Copy)]
+pub struct AuditConfig {
+    /// Vertical tolerance (mm) around each level band and building top before flagging
+    /// elevation anomalies (default: `1000.0`).
+    pub level_tolerance_mm: f64,
+}
+
+impl Default for AuditConfig {
+    fn default() -> Self {
+        Self {
+            level_tolerance_mm: crate::elevation::DEFAULT_LEVEL_TOLERANCE_MM,
+        }
+    }
+}
+
+/// Run deterministic 3D spatial & topology audit on `doc` with default [`AuditConfig`]
+/// (mutating `elements[].annotations[]` and returning the structured audit report JSON).
 pub fn audit_scene(
     doc: &mut Value,
     prev_doc: Option<&Value>,
     profile: &str,
+) -> Result<Value, String> {
+    audit_scene_with_config(doc, prev_doc, profile, &AuditConfig::default())
+}
+
+/// Run deterministic 3D spatial, topology, elevation & host-insert audit on `doc`
+/// (mutating `elements[].annotations[]` and returning the structured audit report JSON).
+pub fn audit_scene_with_config(
+    doc: &mut Value,
+    prev_doc: Option<&Value>,
+    profile: &str,
+    config: &AuditConfig,
 ) -> Result<Value, String> {
     if !VALID_PROFILES.contains(&profile) {
         return Err(format!(
@@ -1516,6 +1543,14 @@ pub fn audit_scene(
             profile, VALID_PROFILES
         ));
     }
+    if !config.level_tolerance_mm.is_finite() || config.level_tolerance_mm < 0.0 {
+        return Err(format!(
+            "Invalid level_tolerance_mm '{}'; expected a finite value >= 0.",
+            config.level_tolerance_mm
+        ));
+    }
+
+    let elev_analysis = crate::elevation::analyze_elevations(doc, None, config.level_tolerance_mm);
 
     let defs = geometry_defaults();
     let max_origin_m = defs.large_coord_max_m;
@@ -2772,6 +2807,42 @@ pub fn audit_scene(
                 }
             }
         }
+        for item in &elev_analysis.items {
+            if let Some(obj) = els_mut.get_mut(item.el_idx).and_then(Value::as_object_mut) {
+                if !obj.get("annotations").is_some_and(Value::is_array) {
+                    obj.insert("annotations".into(), Value::Array(Vec::new()));
+                }
+                let loc_doc = to_doc_pt([
+                    item.location_mm[0] * 0.001,
+                    item.location_mm[1] * 0.001,
+                    item.location_mm[2] * 0.001,
+                ]);
+                let ann = json!({
+                    "filter": "bimmux-audit",
+                    "domain": "clash",
+                    "status": item.status,
+                    "code": item.code,
+                    "path": format!("$.elements[{}]", item.el_idx),
+                    "metrics": {
+                        "delta_z_mm": item.delta_z_mm,
+                        "dist_mm": item.dist_mm,
+                        "level": item.level,
+                        "host_sync_key": item.host_sync_key,
+                    },
+                    "message": format!("[{}] {}", item.code, item.message),
+                    "color_rgb": status_rgb(&item.status),
+                    "visualization": {
+                        "defect_code": item.code,
+                        "label_text": item.code,
+                        "location": loc_doc,
+                        "label_point": loc_doc,
+                    },
+                });
+                if let Some(anns) = obj.get_mut("annotations").and_then(Value::as_array_mut) {
+                    anns.push(ann);
+                }
+            }
+        }
     }
 
     // Global bounding box
@@ -2873,6 +2944,20 @@ pub fn audit_scene(
         defects.push(p.item);
     }
 
+    // Grouped elevation, building-envelope, and host-wall insert anomalies (ARC-192).
+    for group in &elev_analysis.groups {
+        let item = crate::elevation::grouped_anomaly_to_defect_json(group, &units);
+        match item.get("status").and_then(Value::as_str) {
+            Some("fail") => fails += 1,
+            Some("warn") => warns += 1,
+            _ => {}
+        }
+        if let Some(c) = item.get("code").and_then(Value::as_str) {
+            *by_code.entry(c.to_string()).or_insert(0) += 1;
+        }
+        defects.push(item);
+    }
+
     // Pure-geometry 2D drawing layout & annotation checks (IR v0.4 `drawings` only).
     if doc.get("drawings").is_some_and(Value::is_object) {
         for item in crate::drawings::audit_drawings(doc) {
@@ -2887,6 +2972,8 @@ pub fn audit_scene(
             defects.push(item);
         }
     }
+
+    let elev_anomalies_json = serde_json::to_value(&elev_analysis).unwrap_or(Value::Null);
 
     let by_code_val = Value::Object(
         by_code
@@ -2945,6 +3032,7 @@ pub fn audit_scene(
             "level_count": unique_lvl_zs.len(),
         },
         "diff": diff_summary,
+        "elevation_anomalies": elev_anomalies_json,
         "defects": defects,
     }))
 }
@@ -3856,5 +3944,100 @@ mod tests {
         assert_eq!(overlaps[0]["metrics"]["other_sync_key"], "area/gross_a");
         let ov_m2 = overlaps[0]["metrics"]["overlap_area_m2"].as_f64().unwrap();
         assert!((ov_m2 - 8.0).abs() < 0.05, "expected 8.0 m2 overlap, got {}", ov_m2);
+    }
+
+    #[test]
+    fn arc192_audit_scene_groups_shifted_windows_and_respects_level_tolerance_mm() {
+        let mut doc = json!({
+            "schema_version": "0.3",
+            "units": "mm",
+            "elements": [
+                { "sync_key": "lvl/1", "kind": "level", "name": "L1", "elevation": 0.0 },
+                { "sync_key": "lvl/2", "kind": "level", "name": "L2", "elevation": 3000.0 },
+                { "sync_key": "lvl/3", "kind": "level", "name": "Roof", "elevation": 6000.0 },
+                {
+                    "sync_key": "wall/l1", "kind": "wall", "level": "L1", "top_level": "L2",
+                    "thickness_mm": 200.0,
+                    "curve": { "type": "line", "start": [0, 0, 0], "end": [10000, 0, 0] }
+                },
+                {
+                    "sync_key": "wall/l2", "kind": "wall", "level": "L2", "top_level": "Roof",
+                    "thickness_mm": 200.0,
+                    "curve": { "type": "line", "start": [0, 0, 3000], "end": [10000, 0, 3000] }
+                },
+                {
+                    "sync_key": "win/1", "kind": "window", "level": "L1", "host_sync_key": "wall/l1",
+                    "location": [1000, 0, 12900], "width": 1000.0, "height": 1200.0
+                },
+                {
+                    "sync_key": "win/2", "kind": "window", "level": "L1", "host_sync_key": "wall/l1",
+                    "location": [2500, 0, 12900], "width": 1000.0, "height": 1200.0
+                },
+                {
+                    "sync_key": "win/3", "kind": "window", "level": "L1", "host_sync_key": "wall/l1",
+                    "location": [4000, 0, 12900], "width": 1000.0, "height": 1200.0
+                },
+                {
+                    "sync_key": "win/4", "kind": "window", "level": "L1", "host_sync_key": "wall/l1",
+                    "location": [5500, 0, 12900], "width": 1000.0, "height": 1200.0
+                },
+                {
+                    "sync_key": "win/5", "kind": "window", "level": "L1", "host_sync_key": "wall/l1",
+                    "location": [7000, 0, 12900], "width": 1000.0, "height": 1200.0
+                }
+            ]
+        });
+
+        let rep = audit_scene_with_config(
+            &mut doc,
+            None,
+            "standard",
+            &AuditConfig {
+                level_tolerance_mm: 1000.0,
+            },
+        )
+        .unwrap();
+        assert_eq!(rep["ok"], false);
+        let defs = rep["defects"].as_array().unwrap();
+
+        let outside_lvl: Vec<&Value> = defs
+            .iter()
+            .filter(|d| d["code"] == "ELEMENT_OUTSIDE_LEVEL_BAND")
+            .collect();
+        assert_eq!(outside_lvl.len(), 1, "expected 1 collapsed level finding: {:?}", defs);
+        assert_eq!(outside_lvl[0]["count"], 5);
+        assert!((outside_lvl[0]["delta_z_mm"].as_f64().unwrap() - 9900.0).abs() < 1.0);
+
+        let above_bldg: Vec<&Value> = defs
+            .iter()
+            .filter(|d| d["code"] == "ELEMENT_ABOVE_BUILDING")
+            .collect();
+        assert_eq!(above_bldg.len(), 1, "expected 1 collapsed above-building finding: {:?}", defs);
+        assert_eq!(above_bldg[0]["count"], 5);
+        assert!((above_bldg[0]["delta_z_mm"].as_f64().unwrap() - 6900.0).abs() < 1.0);
+
+        let outside_host: Vec<&Value> = defs
+            .iter()
+            .filter(|d| d["code"] == "INSERT_OUTSIDE_HOST_WALL")
+            .collect();
+        assert_eq!(outside_host.len(), 1, "expected 1 collapsed host-wall finding: {:?}", defs);
+        assert_eq!(outside_host[0]["count"], 5);
+        assert!((outside_host[0]["delta_z_mm"].as_f64().unwrap() - 9900.0).abs() < 1.0);
+
+        // Relaxing tolerance beyond shift removes level/building anomalies while keeping host-wall check.
+        let mut doc_relaxed = doc.clone();
+        let rep_relaxed = audit_scene_with_config(
+            &mut doc_relaxed,
+            None,
+            "standard",
+            &AuditConfig {
+                level_tolerance_mm: 15000.0,
+            },
+        )
+        .unwrap();
+        let defs_relaxed = rep_relaxed["defects"].as_array().unwrap();
+        assert!(defs_relaxed.iter().all(|d| d["code"] != "ELEMENT_OUTSIDE_LEVEL_BAND"));
+        assert!(defs_relaxed.iter().all(|d| d["code"] != "ELEMENT_ABOVE_BUILDING"));
+        assert!(defs_relaxed.iter().any(|d| d["code"] == "INSERT_OUTSIDE_HOST_WALL"));
     }
 }

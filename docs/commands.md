@@ -122,7 +122,7 @@ bimmux render curr.ir.json --compare prev.ir.json --clash --view iso --size 1600
 
 # Deterministic Rust 3D & 2D drawing audit + headless render + Revit screenshot
 bimmux-rhino read concept.3dm --map mapping.yaml `
-  | bimmux audit - --profile bim-ready --prev prev.ir.json --fail-on fail `
+  | bimmux audit - --profile bim-ready --level-tolerance-mm 1000 --prev prev.ir.json --fail-on fail `
   | bimmux --target 2026 apply - --fallback-types
 bimmux audit model_drawings.ir.json --report-only --fail-on fail
 bimmux --target 2026 capture --out revit_3d.png --view iso3d --width 1600
@@ -135,6 +135,9 @@ bimmux compare house.bimc model.ifc --shift-tolerance-mm 5 --volume-tolerance-pc
 bimmux compare model_a.ir.json revit:2026 --doc MyModel --only wall --only window
 ```
 `bimmux compare` auto-detects each side (`.bimc`, `.ifc`, `.glb`/`.gltf`, `.obj`, `.stl`, `.json`/`.ndjson`, `-`, or `revit[:<target>]` with `--doc`/`--source-doc`/`--target-doc`), pairs elements by GUID, `sync_key`, then spatial proximity within `--match-radius-mm` (default `15000`), detects `missing`, `extra`, `shifted`, `volume_changed`, and `class_changed`, and buckets identical shift vectors per kind into concise `shifted_groups`. Filter kinds with repeatable `--only` or `--ignore-kind`. Exits `0` when models match within tolerances and `2` when any difference is found.
+
+`bimmux audit` also detects grouped elevation and host-wall insert anomalies (`ELEMENT_OUTSIDE_LEVEL_BAND`, `ELEMENT_ABOVE_BUILDING`, `INSERT_OUTSIDE_HOST_WALL`, tunable via `--level-tolerance-mm`, default `1000 mm`) and emits structured `elevation_anomalies` in the JSON report (also run automatically on IFC files by `bimmux import inspect <file> [--level-tolerance-mm 1000]`).
+
 When an IR v0.4 file contains `drawings`, `bimmux audit` also runs deterministic pure-geometry 2D drawing layout checks (**B1**, **B2**, **B8**): viewport sheet bounds, missing scale, uncropped placed plans, and pairwise viewport overlap (**B1**); opaque paint-order viewport occlusion (**B2**); and long sheet titles, empty filled-region foreground hatch patterns, and pairwise 2D annotation overlap (**B8**).
 
 `bimmux zones derive` generates closed `kind: "area"` polygons with shaft/void openings (pass `--only-gross`, `--only-net`, or `--above-grade-only` to narrow output, and `--filter` to append zones onto the input IR).
