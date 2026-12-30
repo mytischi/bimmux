@@ -1662,6 +1662,160 @@ def test_bimmux_bimcraft_help_reports_ir_v04():
         assert "Scene/BIM IR v0.3" not in proc.stdout, f"stale 'Scene/BIM IR v0.3' in {cmd} output:\n{proc.stdout}"
 
 
+def test_arc226_bimcraft_wall_profile_schema_v04_and_roundtrip(tmp_path: Path):
+    """ARC-226 (#83): BIMCraft wall.profile exports to schema-valid IR v0.4, warns on multi-loop, and round-trips."""
+    import math
+
+    plugin = _find_bimcraft_plugin_bin()
+    if plugin is None:
+        pytest.skip("bimmux-bimcraft binary not available in this environment")
+    jsonschema = pytest.importorskip("jsonschema")
+    schema_v04 = json.loads(SCHEMA_V04_PATH.read_text(encoding="utf-8"))
+
+    lvl_guid = "11111111-1111-4111-8111-111111111111"
+    w_axis_guid = "22222221-1111-4222-8222-222222222221"
+    w_rot_guid = "22222222-2222-4222-8222-222222222222"
+    w_hole_guid = "22222223-3333-4222-8222-222222222223"
+    wt_guid = "33333333-3333-4333-8333-333333333331"
+
+    ca = math.cos(math.pi / 4.0)
+    sa = math.sin(math.pi / 4.0)
+    rot_start = [1000.0, 2000.0]
+    rot_end = [rot_start[0] + 6000.0 * ca, rot_start[1] + 6000.0 * sa]
+    origin_base = [500.0, 1000.0, 100.0]
+
+    project = {
+        "format": 22,
+        "name": "Wall Profile Adapter Test",
+        "uid": 22699,
+        "next_id": 100100,
+        "units": "mm",
+        "coordinates": {"base": origin_base},
+        "materials": {},
+        "families": {},
+        "parameters": {},
+        "types": {"wall": {"W200": {"thickness": 200.0}}},
+        "library": {"100000": {"kind": "type:wall", "name": "W200", "guid": wt_guid}},
+        "elements": {
+            "100001": {"guid": lvl_guid, "category": "level", "name": "Level 1", "elevation": 1000.0},
+            "100002": {
+                "guid": w_axis_guid,
+                "category": "wall",
+                "type": wt_guid,
+                "level": lvl_guid,
+                "start": [0.0, 0.0],
+                "end": [6000.0, 0.0],
+                "height": 3000.0,
+                "profile": [[[0.0, 0.0], [6000.0, 0.0], [6000.0, 3000.0], [3000.0, 5000.0], [0.0, 3000.0]]],
+            },
+            "100003": {
+                "guid": w_rot_guid,
+                "category": "wall",
+                "type": wt_guid,
+                "level": lvl_guid,
+                "start": rot_start,
+                "end": rot_end,
+                "height": 3000.0,
+                "base_offset": 250.0,
+                "profile": [[[0.0, 0.0], [6000.0, 0.0], [3000.0, 4500.0]]],
+            },
+            "100004": {
+                "guid": w_hole_guid,
+                "category": "wall",
+                "type": wt_guid,
+                "level": lvl_guid,
+                "start": [0.0, 8000.0],
+                "end": [8000.0, 8000.0],
+                "height": 4000.0,
+                "params": {"bimmux_sync_key": "wall/gable_with_hole"},
+                "profile": [
+                    [[0.0, 0.0], [8000.0, 0.0], [8000.0, 4000.0], [0.0, 4000.0]],
+                    [[1500.0, 1000.0], [3000.0, 1000.0], [3000.0, 2500.0], [1500.0, 2500.0]],
+                ],
+            },
+        },
+    }
+
+    bimc_in = tmp_path / "gable.bimc"
+    bimc_in.write_text(json.dumps(project), encoding="utf-8")
+    ir_out = tmp_path / "gable.ir.json"
+
+    r_read = subprocess.run(
+        [
+            str(plugin),
+            "read",
+            str(bimc_in),
+            "--no-auto-map",
+            "--origin",
+            "project_base",
+            "--drawings",
+            "--out",
+            str(ir_out),
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+    )
+    meta = json.loads(r_read.stdout.strip())
+    assert meta["ok"] is True
+
+    ir_doc = json.loads(ir_out.read_text(encoding="utf-8"))
+    errs = list(jsonschema.Draft202012Validator(schema_v04).iter_errors(ir_doc))
+    assert not errs, f"IR v0.4 schema errors: {[e.message for e in errs]}"
+
+    walls = {e["extensions"]["bimcraft_guid"]: e for e in ir_doc["elements"] if e["kind"] == "wall"}
+    # Axis-aligned gable wall peak at (3000 - 500, 0 - 1000, 1000 + 5000 - 100)
+    axis_prof = walls[w_axis_guid]["profile"]
+    assert len(axis_prof) == 5
+    assert axis_prof[3]["start"] == pytest.approx([2500.0, -1000.0, 5900.0], abs=1e-6)
+
+    # 45-degree rotated gable wall peak at (1000 + 3000*ca - 500, 2000 + 3000*sa - 1000, 1000 + 250 + 4500 - 100)
+    rot_prof = walls[w_rot_guid]["profile"]
+    assert len(rot_prof) == 3
+    assert rot_prof[2]["start"] == pytest.approx(
+        [1000.0 + 3000.0 * ca - 500.0, 2000.0 + 3000.0 * sa - 1000.0, 5650.0],
+        abs=1e-6,
+    )
+
+    # Multi-loop wall must not silently drop: emits structured warning containing sync_key
+    assert "profile" not in walls[w_hole_guid]
+    prof_warns = [
+        d for d in ir_doc.get("diagnostics", [])
+        if d.get("level") == "warn" and d.get("code") == "BIMCRAFT_WALL_PROFILE_UNSUPPORTED"
+    ]
+    assert len(prof_warns) == 1
+    assert "wall/gable_with_hole" in prof_warns[0]["message"]
+    assert prof_warns[0]["metrics"]["sync_key"] == "wall/gable_with_hole"
+
+    # Write back with --base and verify with bimcraft-cli.exe info if available
+    bimc_rt = tmp_path / "gable_roundtrip.bimc"
+    subprocess.run(
+        [str(plugin), "write", str(bimc_rt), str(ir_out), "--base", str(bimc_in), "--plain-json", "--json"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+    )
+    rt_proj = json.loads(bimc_rt.read_text(encoding="utf-8"))
+    rt_walls = {e["guid"]: e for e in rt_proj["elements"].values() if e["category"] == "wall"}
+    assert rt_walls[w_axis_guid]["profile"][0][3] == pytest.approx([3000.0, 5000.0], abs=1e-5)
+    assert rt_walls[w_rot_guid]["profile"][0][2] == pytest.approx([3000.0, 4500.0], abs=1e-5)
+    assert len(rt_walls[w_hole_guid]["profile"]) == 2
+
+    bimcraft_cli_env = os.environ.get("BIMCRAFT_CLI")
+    bimcraft_cli = Path(bimcraft_cli_env) if bimcraft_cli_env else (Path(w) if (w := shutil.which("bimcraft-cli")) else None)
+    if bimcraft_cli is not None and bimcraft_cli.is_file():
+        info_proc = subprocess.run(
+            [str(bimcraft_cli), "info", str(bimc_rt)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+        assert info_proc.returncode == 0, f"bimcraft-cli info failed:\n{info_proc.stdout}\n{info_proc.stderr}"
+
+
 
 
 

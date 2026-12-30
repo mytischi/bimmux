@@ -735,6 +735,557 @@ fn offset_wall_line(start: [f64; 2], end: [f64; 2], arc_deg: f64, shift: f64) ->
     (moved(start, t), moved(end, t))
 }
 
+/// Result of converting a BIMCraft wall's `profile` (`Vec<Vec<[along, up]>>` in mm)
+/// into a closed 3D Scene/BIM IR `wall.profile` curve loop.
+enum BimcWallProfileResult {
+    None,
+    Curves(Vec<Value>),
+    Unsupported {
+        reason: String,
+        loop_count: Option<usize>,
+    },
+}
+
+fn clean_profile_coord(v: f64) -> f64 {
+    if v.abs() < 1e-9 { 0.0 } else { v }
+}
+
+fn polygon_signed_area_2d(pts: &[[f64; 2]]) -> f64 {
+    if pts.len() < 3 {
+        return 0.0;
+    }
+    let mut sum = 0.0;
+    for i in 0..pts.len() {
+        let a = pts[i];
+        let b = pts[(i + 1) % pts.len()];
+        sum += a[0] * b[1] - b[0] * a[1];
+    }
+    sum * 0.5
+}
+
+fn cross_2d(o: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
+    (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+}
+
+fn on_segment_2d(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> bool {
+    let eps = 1e-6;
+    p[0] >= a[0].min(b[0]) - eps
+        && p[0] <= a[0].max(b[0]) + eps
+        && p[1] >= a[1].min(b[1]) - eps
+        && p[1] <= a[1].max(b[1]) + eps
+}
+
+fn segments_intersect_2d(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> bool {
+    let eps = 1e-6;
+    let d1 = cross_2d(a, b, c);
+    let d2 = cross_2d(a, b, d);
+    let d3 = cross_2d(c, d, a);
+    let d4 = cross_2d(c, d, b);
+
+    if ((d1 > eps && d2 < -eps) || (d1 < -eps && d2 > eps))
+        && ((d3 > eps && d4 < -eps) || (d3 < -eps && d4 > eps))
+    {
+        return true;
+    }
+    let ab_len = (b[0] - a[0]).hypot(b[1] - a[1]).max(1e-9);
+    let cd_len = (d[0] - c[0]).hypot(d[1] - c[1]).max(1e-9);
+    if (d1 / ab_len).abs() <= eps && on_segment_2d(c, a, b) {
+        return true;
+    }
+    if (d2 / ab_len).abs() <= eps && on_segment_2d(d, a, b) {
+        return true;
+    }
+    if (d3 / cd_len).abs() <= eps && on_segment_2d(a, c, d) {
+        return true;
+    }
+    if (d4 / cd_len).abs() <= eps && on_segment_2d(b, c, d) {
+        return true;
+    }
+    false
+}
+
+fn loop_self_intersects_2d(pts: &[[f64; 2]]) -> bool {
+    let n = pts.len();
+    if n < 4 {
+        return false;
+    }
+    for i in 0..n {
+        let a = pts[i];
+        let b = pts[(i + 1) % n];
+        for j in (i + 2)..n {
+            if i == 0 && j == n - 1 {
+                continue;
+            }
+            let c = pts[j];
+            let d = pts[(j + 1) % n];
+            if segments_intersect_2d(a, b, c, d) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Convert a BIMCraft `Wall.profile` (`[[[along, up], ...], ...]` in mm along the wall's
+/// `start -> end` direction and up from `base_z = level_elev + base_offset`) into a closed
+/// 3D IR `wall.profile` curve loop in the wall's vertical plane.
+fn convert_bimc_wall_profile(
+    el: &Value,
+    start: [f64; 2],
+    end: [f64; 2],
+    arc_deg: f64,
+    base_z: f64,
+    origin_shift: [f64; 3],
+) -> BimcWallProfileResult {
+    let Some(raw_profile) = el.get("profile").filter(|v| !v.is_null()) else {
+        return BimcWallProfileResult::None;
+    };
+    let Some(loops) = raw_profile.as_array() else {
+        return BimcWallProfileResult::Unsupported {
+            reason: "profile is not an array of loops".to_string(),
+            loop_count: None,
+        };
+    };
+    if loops.is_empty() {
+        return BimcWallProfileResult::None;
+    }
+
+    if Arc2d::from_start_end_turn(start, end, arc_deg).is_some() || arc_deg.abs() > 1e-4 {
+        return BimcWallProfileResult::Unsupported {
+            reason: "curved wall cannot carry a planar wall profile".to_string(),
+            loop_count: Some(loops.len()),
+        };
+    }
+    if el
+        .get("slant")
+        .and_then(Value::as_f64)
+        .is_some_and(|s| s.is_finite() && s.abs() > 1e-6)
+    {
+        return BimcWallProfileResult::Unsupported {
+            reason: "slanted wall cannot carry a vertical wall profile".to_string(),
+            loop_count: Some(loops.len()),
+        };
+    }
+
+    let dx = end[0] - start[0];
+    let dy = end[1] - start[1];
+    let wall_len = dx.hypot(dy);
+    if !wall_len.is_finite() || wall_len < 1e-3 {
+        return BimcWallProfileResult::Unsupported {
+            reason: "wall has zero or degenerate length".to_string(),
+            loop_count: Some(loops.len()),
+        };
+    }
+    let ux = dx / wall_len;
+    let uy = dy / wall_len;
+
+    if loops.len() > 1 {
+        return BimcWallProfileResult::Unsupported {
+            reason: format!(
+                "profile has {} loops (inner opening loops are not supported by single-loop IR wall.profile)",
+                loops.len()
+            ),
+            loop_count: Some(loops.len()),
+        };
+    }
+
+    let Some(outer_raw) = loops.first().and_then(Value::as_array) else {
+        return BimcWallProfileResult::Unsupported {
+            reason: "outer profile loop is not an array of [along, up] vertices".to_string(),
+            loop_count: Some(loops.len()),
+        };
+    };
+
+    let mut raw_pts: Vec<[f64; 2]> = Vec::with_capacity(outer_raw.len());
+    for item in outer_raw {
+        if item.is_object() {
+            return BimcWallProfileResult::Unsupported {
+                reason: "unsupported segment type in profile loop (only [along, up] polyline vertices are supported)"
+                    .to_string(),
+                loop_count: Some(1),
+            };
+        }
+        let Some(pair) = item.as_array() else {
+            return BimcWallProfileResult::Unsupported {
+                reason: "invalid vertex in profile loop (expected [along, up] array)".to_string(),
+                loop_count: Some(1),
+            };
+        };
+        if pair.len() != 2 {
+            return BimcWallProfileResult::Unsupported {
+                reason: format!(
+                    "invalid vertex with {} entries in profile loop (expected [along, up])",
+                    pair.len()
+                ),
+                loop_count: Some(1),
+            };
+        }
+        let (Some(along), Some(up)) = (
+            pair[0].as_f64().filter(|v| v.is_finite()),
+            pair[1].as_f64().filter(|v| v.is_finite()),
+        ) else {
+            return BimcWallProfileResult::Unsupported {
+                reason: "non-finite or non-numeric coordinate in profile loop".to_string(),
+                loop_count: Some(1),
+            };
+        };
+        raw_pts.push([along, up]);
+    }
+
+    let mut clean: Vec<[f64; 2]> = Vec::with_capacity(raw_pts.len());
+    for p in raw_pts {
+        if let Some(&last) = clean.last() {
+            if (p[0] - last[0]).hypot(p[1] - last[1]) < 1e-3 {
+                continue;
+            }
+        }
+        clean.push(p);
+    }
+    if let [first, .., last] = clean[..] {
+        if (first[0] - last[0]).hypot(first[1] - last[1]) < 1e-3 {
+            clean.pop();
+        }
+    }
+
+    if clean.len() < 3 {
+        return BimcWallProfileResult::Unsupported {
+            reason: format!(
+                "degenerate profile loop with {} unique vertices (need at least 3)",
+                clean.len()
+            ),
+            loop_count: Some(1),
+        };
+    }
+    if polygon_signed_area_2d(&clean).abs() <= 1.0 {
+        return BimcWallProfileResult::Unsupported {
+            reason: "degenerate profile loop encloses zero area".to_string(),
+            loop_count: Some(1),
+        };
+    }
+    if loop_self_intersects_2d(&clean) {
+        return BimcWallProfileResult::Unsupported {
+            reason: "profile loop self-intersects".to_string(),
+            loop_count: Some(1),
+        };
+    }
+
+    let to_pt3 = |p: [f64; 2]| -> [f64; 3] {
+        [
+            clean_profile_coord(start[0] + ux * p[0] - origin_shift[0]),
+            clean_profile_coord(start[1] + uy * p[0] - origin_shift[1]),
+            clean_profile_coord(base_z + p[1] - origin_shift[2]),
+        ]
+    };
+
+    let mut curves: Vec<Value> = Vec::with_capacity(clean.len());
+    for i in 0..clean.len() {
+        let p_a = clean[i];
+        let p_b = clean[(i + 1) % clean.len()];
+        let seg_len = (p_b[0] - p_a[0]).hypot(p_b[1] - p_a[1]);
+        if !seg_len.is_finite() || seg_len < 1.0 {
+            return BimcWallProfileResult::Unsupported {
+                reason: format!(
+                    "profile loop has segment shorter than 1.0 mm ({:.3} mm)",
+                    seg_len
+                ),
+                loop_count: Some(1),
+            };
+        }
+        let a = to_pt3(p_a);
+        let b = to_pt3(p_b);
+        if !a.iter().all(|v| v.is_finite()) || !b.iter().all(|v| v.is_finite()) {
+            return BimcWallProfileResult::Unsupported {
+                reason: "non-finite 3D coordinate computed for profile loop".to_string(),
+                loop_count: Some(1),
+            };
+        }
+        curves.push(json!({
+            "type": "line",
+            "start": a,
+            "end": b,
+        }));
+    }
+
+    BimcWallProfileResult::Curves(curves)
+}
+
+/// Derive horizontal start/end points and height (mm) from a profile-only IR wall
+/// when `curve` is omitted.
+fn derive_wall_span_from_profile(
+    profile_val: Option<&Value>,
+    unit_scale: f64,
+) -> Option<([f64; 3], [f64; 3], f64)> {
+    let segs = profile_val?.as_array()?;
+    if segs.len() < 3 {
+        return None;
+    }
+    let mut pts: Vec<[f64; 3]> = Vec::with_capacity(segs.len());
+    for seg in segs {
+        let p = read_point3_mm(seg.get("start"), unit_scale)?;
+        if !p.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        pts.push(p);
+    }
+    let mut best_a = pts[0];
+    let mut best_b = pts[0];
+    let mut best_d2 = 0.0f64;
+    for i in 0..pts.len() {
+        for j in (i + 1)..pts.len() {
+            let dx = pts[j][0] - pts[i][0];
+            let dy = pts[j][1] - pts[i][1];
+            let d2 = dx * dx + dy * dy;
+            if d2 > best_d2 {
+                best_d2 = d2;
+                best_a = pts[i];
+                best_b = pts[j];
+            }
+        }
+    }
+    let d = best_d2.sqrt();
+    if !d.is_finite() || d < 1.0 {
+        return None;
+    }
+    let ux = (best_b[0] - best_a[0]) / d;
+    let uy = (best_b[1] - best_a[1]) / d;
+    let mut s_min = f64::INFINITY;
+    let mut s_max = f64::NEG_INFINITY;
+    let mut z_min = f64::INFINITY;
+    let mut z_max = f64::NEG_INFINITY;
+    for p in &pts {
+        let s = (p[0] - best_a[0]) * ux + (p[1] - best_a[1]) * uy;
+        s_min = s_min.min(s);
+        s_max = s_max.max(s);
+        z_min = z_min.min(p[2]);
+        z_max = z_max.max(p[2]);
+    }
+    let start = [
+        clean_profile_coord(best_a[0] + ux * s_min),
+        clean_profile_coord(best_a[1] + uy * s_min),
+        clean_profile_coord(z_min),
+    ];
+    let end = [
+        clean_profile_coord(best_a[0] + ux * s_max),
+        clean_profile_coord(best_a[1] + uy * s_max),
+        clean_profile_coord(z_min),
+    ];
+    let height = (z_max - z_min).max(100.0);
+    Some((start, end, height))
+}
+
+struct IrWallProfileWriteCtx<'a> {
+    start: [f64; 3],
+    end: [f64; 3],
+    arc_deg: f64,
+    slant_deg: f64,
+    is_curtain: bool,
+    base_z: f64,
+    unit_scale: f64,
+    rec: &'a Map<String, Value>,
+}
+
+/// Project a closed 3D IR `wall.profile` curve loop back into BIMCraft's 2D `[along, up]` mm
+/// outer loop, validating all BIMCraft `Model::check` invariants so the written `.bimc` stays valid.
+fn convert_ir_wall_profile_to_bimc(
+    raw_profile: &Value,
+    ctx: &IrWallProfileWriteCtx<'_>,
+) -> Result<Vec<[f64; 2]>, String> {
+    if ctx.arc_deg.abs() > 1e-4 {
+        return Err("curved wall cannot carry a profile in BIMCraft".to_string());
+    }
+    let rec_slant = ctx
+        .rec
+        .get("slant")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.0);
+    if ctx.slant_deg.abs() > 1e-6 || rec_slant.abs() > 1e-6 {
+        return Err("slanted wall cannot carry a profile in BIMCraft".to_string());
+    }
+    if ctx.rec.get("panel_of").is_some_and(|v| !v.is_null()) {
+        return Err("curtain panel wall cannot carry a profile in BIMCraft".to_string());
+    }
+    if !ctx.is_curtain
+        && (ctx.rec.get("attach_top").is_some_and(|v| !v.is_null())
+            || ctx.rec.get("attach_base").is_some_and(|v| !v.is_null()))
+    {
+        return Err("attached non-curtain wall cannot carry a profile in BIMCraft".to_string());
+    }
+
+    let dx = ctx.end[0] - ctx.start[0];
+    let dy = ctx.end[1] - ctx.start[1];
+    let wall_len = dx.hypot(dy);
+    if !wall_len.is_finite() || wall_len < 1.0 {
+        return Err("wall has zero or degenerate length".to_string());
+    }
+    let ux = dx / wall_len;
+    let uy = dy / wall_len;
+    let nx = -uy;
+    let ny = ux;
+
+    let Some(segs) = raw_profile.as_array() else {
+        return Err("profile is not an array of curve segments".to_string());
+    };
+    if segs.is_empty() {
+        return Err("profile curve loop is empty".to_string());
+    }
+
+    let mut pairs: Vec<([f64; 3], [f64; 3])> = Vec::with_capacity(segs.len());
+    for (idx, seg) in segs.iter().enumerate() {
+        let Some(obj) = seg.as_object() else {
+            return Err(format!("profile segment {} is not a curve object", idx));
+        };
+        let seg_type = obj.get("type").and_then(Value::as_str).unwrap_or("");
+        if !seg_type.eq_ignore_ascii_case("line") {
+            return Err(format!(
+                "unsupported curve segment type '{}' in wall profile (BIMCraft wall profiles only support line segments)",
+                seg_type
+            ));
+        }
+        let (Some(p0), Some(p1)) = (
+            read_point3_mm(obj.get("start"), ctx.unit_scale),
+            read_point3_mm(obj.get("end"), ctx.unit_scale),
+        ) else {
+            return Err(format!(
+                "profile segment {} has invalid start or end coordinates",
+                idx
+            ));
+        };
+        if !p0.iter().all(|v| v.is_finite()) || !p1.iter().all(|v| v.is_finite()) {
+            return Err(format!("profile segment {} has non-finite coordinates", idx));
+        }
+        pairs.push((p0, p1));
+    }
+
+    for i in 0..pairs.len() {
+        let next = (i + 1) % pairs.len();
+        let a = pairs[i].1;
+        let b = pairs[next].0;
+        let gap = ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2) + (b[2] - a[2]).powi(2)).sqrt();
+        if gap > 5.0 {
+            return Err(format!(
+                "profile curve loop is not closed (gap {:.1} mm between segments {} and {})",
+                gap, i, next
+            ));
+        }
+    }
+
+    let mut pts2: Vec<[f64; 2]> = Vec::with_capacity(pairs.len());
+    for (idx, (p, _)) in pairs.iter().enumerate() {
+        let rx = p[0] - ctx.start[0];
+        let ry = p[1] - ctx.start[1];
+        let perp = (rx * nx + ry * ny).abs();
+        if perp > 5.0 {
+            return Err(format!(
+                "profile vertex {} lies {:.1} mm off the wall plane",
+                idx, perp
+            ));
+        }
+        let mut along = clean_profile_coord(rx * ux + ry * uy);
+        if (along - wall_len).abs() < 1e-6 {
+            along = wall_len;
+        }
+        let up = clean_profile_coord(p[2] - ctx.base_z);
+        if let Some(&last) = pts2.last() {
+            if (along - last[0]).hypot(up - last[1]) < 1e-3 {
+                continue;
+            }
+        }
+        pts2.push([along, up]);
+    }
+    if let [first, .., last] = pts2[..] {
+        if (first[0] - last[0]).hypot(first[1] - last[1]) < 1e-3 {
+            pts2.pop();
+        }
+    }
+
+    if pts2.len() < 3 {
+        return Err(format!(
+            "degenerate profile loop with {} unique vertices (need at least 3)",
+            pts2.len()
+        ));
+    }
+    if polygon_signed_area_2d(&pts2).abs() <= 1.0 {
+        return Err("degenerate profile loop encloses zero area".to_string());
+    }
+    if loop_self_intersects_2d(&pts2) {
+        return Err("profile loop self-intersects".to_string());
+    }
+
+    let mut s_min = f64::INFINITY;
+    let mut s_max = f64::NEG_INFINITY;
+    let mut z_min = f64::INFINITY;
+    for p in &pts2 {
+        s_min = s_min.min(p[0]);
+        s_max = s_max.max(p[0]);
+        z_min = z_min.min(p[1]);
+    }
+    // BIMCraft `Model::check` enforces TOL = 1.0 mm on both horizontal extent [0, length] and base z = 0.
+    if s_min.abs() > 1.0 || (s_max - wall_len).abs() > 1.0 {
+        return Err(format!(
+            "profile spans [{:.1}, {:.1}] mm along wall instead of [0, {:.1}] mm",
+            s_min, s_max, wall_len
+        ));
+    }
+    if z_min.abs() > 1.0 {
+        return Err(format!(
+            "profile lowest point is {:.1} mm above wall base (BIMCraft requires 0 mm)",
+            z_min
+        ));
+    }
+
+    Ok(pts2)
+}
+
+fn base_profile_fits_wall_length(raw_profile: &Value, wall_len: f64) -> bool {
+    let Some(outer) = raw_profile
+        .as_array()
+        .and_then(|loops| loops.first())
+        .and_then(Value::as_array)
+    else {
+        return false;
+    };
+    let mut s_min = f64::INFINITY;
+    let mut s_max = f64::NEG_INFINITY;
+    for pt in outer {
+        let Some(s) = pt
+            .as_array()
+            .and_then(|a| a.first())
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite())
+        else {
+            return false;
+        };
+        s_min = s_min.min(s);
+        s_max = s_max.max(s);
+    }
+    s_min.is_finite() && s_max.is_finite() && s_min.abs() <= 1.0 && (s_max - wall_len).abs() <= 1.0
+}
+
+fn base_profile_incompatibility_reason(
+    base_prof: &Value,
+    arc_deg: f64,
+    slant_deg: f64,
+    is_curtain: bool,
+    bimc_len: f64,
+    rec: &Map<String, Value>,
+) -> Option<&'static str> {
+    if arc_deg.abs() > 1e-4 || slant_deg.abs() > 1e-6 {
+        Some("curved or slanted wall cannot retain --base profile")
+    } else if rec.get("panel_of").is_some_and(|v| !v.is_null()) {
+        Some("curtain panel wall cannot retain --base profile")
+    } else if !is_curtain
+        && (rec.get("attach_top").is_some_and(|v| !v.is_null())
+            || rec.get("attach_base").is_some_and(|v| !v.is_null()))
+    {
+        Some("attached non-curtain wall cannot retain --base profile")
+    } else if !base_profile_fits_wall_length(base_prof, bimc_len) {
+        Some("wall length changed and no longer matches --base profile span")
+    } else {
+        None
+    }
+}
+
 /// Resolve an element's vertical height (mm) from `top_level` + `top_offset` or explicit `height`.
 /// Returns `(height_mm, non_positive_raw)`:
 /// - Any finite positive height passes through unchanged (no silent 100 mm floor).
@@ -4150,6 +4701,34 @@ pub fn convert_bimc_project_with_drawings(
                                 "end": [e[0] - origin_shift[0], e[1] - origin_shift[1], z],
                             }),
                         );
+                    }
+
+                    match convert_bimc_wall_profile(el, s, e, winfo.arc_deg, base_z, origin_shift) {
+                        BimcWallProfileResult::None => {}
+                        BimcWallProfileResult::Curves(profile_curves) => {
+                            obj.insert("profile".to_string(), Value::Array(profile_curves));
+                        }
+                        BimcWallProfileResult::Unsupported { reason, loop_count } => {
+                            let mut metrics = json!({
+                                "kind": "wall",
+                                "sync_key": winfo.sync_key,
+                                "bimcraft_id": id_str,
+                                "reason": reason,
+                            });
+                            if let Some(lc) = loop_count {
+                                metrics["loop_count"] = json!(lc);
+                            }
+                            diagnostics_out.push(json!({
+                                "filter": "bimmux-bimcraft",
+                                "level": "warn",
+                                "code": "BIMCRAFT_WALL_PROFILE_UNSUPPORTED",
+                                "message": format!(
+                                    "Wall {} ({}) has an unsupported profile that could not be exported: {}.",
+                                    id_str, winfo.sync_key, reason
+                                ),
+                                "metrics": metrics
+                            }));
+                        }
                     }
 
                     if let Some(plan) = curtain_plans.get(guid) {
@@ -11869,11 +12448,15 @@ pub fn convert_ir_to_bimc_project_with_options(
                 }
             }
             "wall" => {
-                let (Some(s), Some(e)) = (
+                let (s, e, profile_derived_height) = match (
                     read_point3_mm(el.get("curve").and_then(|c| c.get("start")), unit_scale),
                     read_point3_mm(el.get("curve").and_then(|c| c.get("end")), unit_scale),
-                ) else {
-                    continue;
+                ) {
+                    (Some(s), Some(e)) => (s, e, None),
+                    _ => match derive_wall_span_from_profile(el.get("profile"), unit_scale) {
+                        Some((s, e, h)) => (s, e, Some(h)),
+                        None => continue,
+                    },
                 };
                 let (lvl_guid, lvl_elev) =
                     resolve_level(&level_guid_by_name, el.get("level").and_then(Value::as_str));
@@ -11916,6 +12499,7 @@ pub fn convert_ir_to_bimc_project_with_options(
                     .get("height")
                     .and_then(Value::as_f64)
                     .map(|v| v * unit_scale)
+                    .or(profile_derived_height)
                     .unwrap_or(3000.0);
 
                 let mut rec = project
@@ -12028,14 +12612,101 @@ pub fn convert_ir_to_bimc_project_with_options(
                         rec.insert("top_level".to_string(), json!(tlg));
                     }
                 }
-                if let Some(sl) = el
+                let slant_deg = el
                     .get("extensions")
                     .and_then(|x| x.get("bimcraft_slant"))
                     .or_else(|| el.get("slant_deg"))
                     .and_then(Value::as_f64)
                     .filter(|v| v.is_finite() && v.abs() > 1e-6)
+                    .unwrap_or(0.0);
+                if slant_deg.abs() > 1e-6 {
+                    rec.insert("slant".to_string(), json!(slant_deg));
+                }
+                let effective_slant_deg = rec
+                    .get("slant")
+                    .and_then(Value::as_f64)
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(0.0);
+                if let Some(raw_profile) = el
+                    .get("profile")
+                    .filter(|v| !v.is_null() && v.as_array().is_none_or(|a| !a.is_empty()))
                 {
-                    rec.insert("slant".to_string(), json!(sl));
+                    let pctx = IrWallProfileWriteCtx {
+                        start: s,
+                        end: e,
+                        arc_deg,
+                        slant_deg: effective_slant_deg,
+                        is_curtain,
+                        base_z: lvl_elev + base_offset,
+                        unit_scale,
+                        rec: &rec,
+                    };
+                    match convert_ir_wall_profile_to_bimc(raw_profile, &pctx) {
+                        Ok(loop_pts) => {
+                            rec.insert("profile".to_string(), json!([loop_pts]));
+                        }
+                        Err(reason) => {
+                            if let Some(base_prof) = rec
+                                .get("profile")
+                                .filter(|v| v.as_array().is_some_and(|a| !a.is_empty()))
+                            {
+                                if base_profile_incompatibility_reason(
+                                    base_prof,
+                                    arc_deg,
+                                    effective_slant_deg,
+                                    is_curtain,
+                                    bimc_len,
+                                    &rec,
+                                )
+                                .is_some()
+                                {
+                                    rec.remove("profile");
+                                }
+                            }
+                            diagnostics.push(json!({
+                                "filter": "bimmux-bimcraft",
+                                "level": "warn",
+                                "code": "BIMCRAFT_WALL_PROFILE_UNSUPPORTED",
+                                "message": format!(
+                                    "Wall {} has a profile that could not be written to BIMCraft: {}.",
+                                    sk, reason
+                                ),
+                                "metrics": {
+                                    "kind": "wall",
+                                    "sync_key": sk,
+                                    "reason": reason,
+                                }
+                            }));
+                        }
+                    }
+                } else if let Some(base_prof) = rec
+                    .get("profile")
+                    .filter(|v| v.as_array().is_some_and(|a| !a.is_empty()))
+                {
+                    if let Some(reason) = base_profile_incompatibility_reason(
+                        base_prof,
+                        arc_deg,
+                        effective_slant_deg,
+                        is_curtain,
+                        bimc_len,
+                        &rec,
+                    ) {
+                        rec.remove("profile");
+                        diagnostics.push(json!({
+                            "filter": "bimmux-bimcraft",
+                            "level": "warn",
+                            "code": "BIMCRAFT_WALL_PROFILE_UNSUPPORTED",
+                            "message": format!(
+                                "Wall {} dropped inherited --base profile so BIMCraft can open the file: {}.",
+                                sk, reason
+                            ),
+                            "metrics": {
+                                "kind": "wall",
+                                "sync_key": sk,
+                                "reason": reason,
+                            }
+                        }));
+                    }
                 }
                 if el
                     .get("extensions")
