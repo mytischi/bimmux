@@ -7,11 +7,11 @@
 use crate::prebuilt::{parse_inline_mesh_parts, PrebuiltMeshMap};
 use crate::primitives::{
     axis_box, box_prism_along_segment, build_ramp_mesh, build_stair_mesh, column_prism,
-    extract_curve_loop_xy, extruded_polygon_prism_with_holes, non_neg_f64,
-    oriented_prism_along_segment_3d, parse_curve_endpoints, parse_pt3, positive_f64,
-    resolve_beam_dims_mm, resolve_column_dims_mm, resolve_constrained_height_mm,
-    resolve_element_mesh, resolve_slab_thickness_with_source, resolve_wall_thickness_with_source,
-    wall_curve_mesh, RawMesh,
+    extract_curve_loop_xy, extrude_wall_profile_mesh, extruded_polygon_prism_with_holes,
+    non_neg_f64, oriented_prism_along_segment_3d, parse_curve_endpoints, parse_pt3,
+    parse_wall_profile_2d, positive_f64, resolve_beam_dims_mm, resolve_column_dims_mm,
+    resolve_constrained_height_mm, resolve_element_mesh, resolve_slab_thickness_with_source,
+    resolve_wall_thickness_with_source, wall_curve_mesh, RawMesh,
 };
 use crate::railings::build_railing_mesh_v03;
 use crate::v03::{build_family_instance_v03_parts, IrV03Context};
@@ -691,7 +691,7 @@ pub(crate) fn build_element_meshes(
             let curtain = v03_ctx
                 .host_walls
                 .get(&sk_lower)
-                .filter(|hw| hw.arc.is_none())
+                .filter(|hw| hw.arc.is_none() && hw.profile.is_none())
                 .and_then(|hw| Some((hw, crate::curtain::curtain_parts(el, &v03_ctx.curtain, scale)?)));
             if let Some((hw, boxes)) = curtain {
                 for part in boxes {
@@ -709,6 +709,15 @@ pub(crate) fn build_element_meshes(
                 }
             } else if let Some(hw) = v03_ctx.host_walls.get(&sk_lower) {
                 for m in build_plain_wall_meshes(&sk_lower, hw, v03_ctx) {
+                    parts.push((m, ROLE_SOLID, solid_rgba));
+                }
+            } else if let Some(prof) = el
+                .get("profile")
+                .and_then(Value::as_array)
+                .filter(|a| !a.is_empty())
+                .and_then(|segs| parse_wall_profile_2d(segs, el.get("curve"), scale))
+            {
+                if let Some(m) = extrude_wall_profile_mesh(&prof, wall_thick, &[]) {
                     parts.push((m, ROLE_SOLID, solid_rgba));
                 }
             } else if let Some(curve) = el.get("curve") {
@@ -740,32 +749,6 @@ pub(crate) fn build_element_meshes(
                     if let Some(m) = wall_curve_mesh(curve, p0, p1, scale, wall_thick, 0.0, h) {
                         parts.push((m, ROLE_SOLID, solid_rgba));
                     }
-                }
-            } else if let Some(prof) = el.get("profile").and_then(Value::as_array) {
-                let mut pts = Vec::new();
-                for seg in prof {
-                    if let Some((s, e)) = parse_curve_endpoints(seg, scale) {
-                        pts.push(s);
-                        pts.push(e);
-                    }
-                }
-                if pts.len() >= 3 {
-                    let mut mn = [f64::INFINITY; 3];
-                    let mut mx = [f64::NEG_INFINITY; 3];
-                    for p in &pts {
-                        for k in 0..3 {
-                            mn[k] = mn[k].min(p[k]);
-                            mx[k] = mx[k].max(p[k]);
-                        }
-                    }
-                    let half_t = wall_thick * 0.5;
-                    for k in 0..2 {
-                        if (mx[k] - mn[k]) < 20.0 {
-                            mn[k] -= half_t;
-                            mx[k] += half_t;
-                        }
-                    }
-                    parts.push((axis_box(mn, mx), ROLE_SOLID, solid_rgba));
                 }
             }
         }

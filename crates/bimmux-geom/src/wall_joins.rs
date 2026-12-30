@@ -53,7 +53,7 @@ impl WallJoinIndex {
     pub fn build(walls: &HashMap<String, HostWallInfo>) -> Self {
         let mut entries: Vec<(String, [f64; 4])> = walls
             .iter()
-            .filter(|(_, hw)| hw.join_ends && !hw.is_curtain)
+            .filter(|(_, hw)| hw.join_ends && !hw.is_curtain && hw.profile.is_none())
             .map(|(k, hw)| (k.clone(), wall_expanded_aabb(hw)))
             .collect();
         if entries.is_empty() {
@@ -381,7 +381,7 @@ fn collect_arms<'a>(
     keep: &impl Fn(&HostWallInfo) -> bool,
 ) -> (Vec<Arm<'a>>, bool) {
     let mut arms = vec![arm_at(wall_key, hw, at_end, true)];
-    if !hw.join_ends || hw.is_curtain {
+    if !hw.join_ends || hw.is_curtain || hw.profile.is_some() {
         return (arms, false);
     }
     let node = if at_end {
@@ -395,7 +395,7 @@ fn collect_arms<'a>(
         if other_key == wall_key {
             return;
         }
-        if !o.join_ends || o.is_curtain || !keep(o) || !stacked(hw, o) {
+        if !o.join_ends || o.is_curtain || o.profile.is_some() || !keep(o) || !stacked(hw, o) {
             return;
         }
         if ends_meet(hw, at_end, o, false) {
@@ -612,7 +612,7 @@ fn cap_heights(
     walls: &HashMap<String, HostWallInfo>,
     index: Option<&WallJoinIndex>,
 ) -> Vec<f64> {
-    if !hw.join_ends || hw.is_curtain {
+    if !hw.join_ends || hw.is_curtain || hw.profile.is_some() {
         return Vec::new();
     }
     let (lo, hi) = wall_z_range(hw);
@@ -669,7 +669,7 @@ fn wall_joined_peers_impl(
     let Some(hw) = walls.get(&key_low) else {
         return Vec::new();
     };
-    if !hw.join_ends || hw.is_curtain {
+    if !hw.join_ends || hw.is_curtain || hw.profile.is_some() {
         return Vec::new();
     }
     let mut peers: HashSet<String> = HashSet::new();
@@ -683,7 +683,12 @@ fn wall_joined_peers_impl(
     }
     // Also detect stem walls ending on this wall (symmetry for clash/gap exclusions)
     let mut check_stem = |other_key: &str, o: &HostWallInfo| {
-        if other_key == key_low || !o.join_ends || o.is_curtain || !stacked(hw, o) {
+        if other_key == key_low
+            || !o.join_ends
+            || o.is_curtain
+            || o.profile.is_some()
+            || !stacked(hw, o)
+        {
             return;
         }
         if peers.contains(other_key) {
@@ -766,7 +771,7 @@ fn build_joined_wall_meshes_impl(
     index: Option<&WallJoinIndex>,
     openings: &[WallOpeningBox],
 ) -> Option<Vec<RawMesh>> {
-    if !hw.join_ends || hw.is_curtain {
+    if !hw.join_ends || hw.is_curtain || hw.profile.is_some() {
         return None;
     }
     let key_low = wall_key.trim().to_lowercase();
@@ -856,6 +861,9 @@ pub fn build_plain_wall_meshes(
         .map(Vec::as_slice)
         .unwrap_or(&[]);
 
+    if hw.profile.is_some() {
+        return build_wall_with_openings_meshes(hw, ops);
+    }
     if let Some(joined) =
         build_joined_wall_meshes_impl(&sk_lower, hw, &ctx.host_walls, Some(&ctx.wall_join_index), ops)
     {
