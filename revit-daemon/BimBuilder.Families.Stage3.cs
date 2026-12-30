@@ -642,10 +642,10 @@ namespace Bimmux.RevitDaemon
             Reference best = null;
             double bestDist = 15.0 * Tier2MmToFt; // match existing face within 15 mm
 
-            foreach (var ext in new FilteredElementCollector(famDoc).OfClass(typeof(Extrusion)).Cast<Extrusion>())
+            foreach (var gf in new FilteredElementCollector(famDoc).OfClass(typeof(GenericForm)).Cast<GenericForm>())
             {
-                if (!ext.IsSolid) continue;
-                var geom = ext.get_Geometry(opt);
+                if (!gf.IsSolid) continue;
+                var geom = gf.get_Geometry(opt);
                 if (geom == null) continue;
                 foreach (var obj in geom)
                 {
