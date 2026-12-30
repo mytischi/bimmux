@@ -5,6 +5,7 @@
 //! Reading stores that source next to the simplified spec; writing puts it back while the spec is unchanged.
 
 use serde_json::{json, Map, Value};
+use std::collections::BTreeSet;
 
 pub const TYPE_KEY: &str = "bimcraft_curtain_layout";
 pub const WALL_KEY: &str = "bimcraft_curtain_edits";
@@ -222,6 +223,224 @@ pub fn restore_type(
     Some(json!({ "thickness": source.get("thickness")?, "curtain": layout }))
 }
 
+fn is_empty_panel_type(name: &str) -> bool {
+    let trimmed = name.trim();
+    trimmed.eq_ignore_ascii_case("empty")
+        || trimmed.eq_ignore_ascii_case("empty system panel: empty")
+        || trimmed.eq_ignore_ascii_case("empty panel")
+}
+
+fn ensure_child_map<'a>(m: &'a mut Map<String, Value>, k: &str) -> Option<&'a mut Map<String, Value>> {
+    m.entry(k.to_string()).or_insert_with(|| json!({})).as_object_mut()
+}
+
+/// Synthesizes BIMCraft wall-level `curtain` edits (`parts`, `removed`, `joins`) directly from IR `wall.curtain`
+/// when no stored `bimcraft_curtain_edits` extension is present (for example IR pulled from Revit or authored directly).
+fn synthesize_edits_from_ir(
+    project: &mut Map<String, Value>,
+    next_id: &mut u64,
+    wall: &Value,
+    library_entry: fn(&mut Map<String, Value>, &mut u64, &str, &str) -> String,
+) -> Option<Value> {
+    let spec = wall.get("curtain").and_then(Value::as_object)?;
+    let mut parts: Vec<Value> = Vec::new();
+    let mut seen_parts: BTreeSet<(String, i64, i64)> = BTreeSet::new();
+
+    // 1. Per-segment mullion type overrides -> BIMCraft `parts`
+    for item in spec.get("mullion_types").and_then(Value::as_array).into_iter().flatten() {
+        let (Some(col), Some(row), Some(side), Some(mtype)) = (
+            item.get("column").and_then(Value::as_i64),
+            item.get("row").and_then(Value::as_i64),
+            item.get("side").and_then(Value::as_str),
+            item.get("type").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()),
+        ) else {
+            continue;
+        };
+        let (part, c, r) = match side {
+            "left" => ("vertical", col, row),
+            "right" => ("vertical", col + 1, row),
+            "bottom" => ("horizontal", col, row),
+            "top" => ("horizontal", col, row + 1),
+            _ => continue,
+        };
+        if !seen_parts.insert((part.to_string(), c, r)) {
+            continue;
+        }
+        let has_mullion = project
+            .get("types")
+            .and_then(|t| t.get("mullion"))
+            .and_then(Value::as_object)
+            .is_some_and(|m| m.contains_key(mtype));
+        if !has_mullion {
+            if let Some(types) = ensure_child_map(project, "types") {
+                if let Some(mullions) = ensure_child_map(types, "mullion") {
+                    mullions.insert(
+                        mtype.to_string(),
+                        json!({
+                            "profile": { "kind": "rectangular", "width": 50.0, "depth": 100.0 },
+                            "offset_x": 0.0,
+                            "offset_y": 0.0,
+                            "material": ""
+                        }),
+                    );
+                }
+            }
+        }
+        let guid = ensure_child_map(project, "library")
+            .map(|lib| library_entry(lib, next_id, "type:mullion", mtype))
+            .unwrap_or_else(|| mtype.to_string());
+        parts.push(json!({
+            "at": { "part": part, "column": c, "row": r },
+            "type": guid
+        }));
+    }
+
+    // 2. Removed mullions -> BIMCraft `parts` with `type: null`
+    for item in spec.get("remove_mullions").and_then(Value::as_array).into_iter().flatten() {
+        let (Some(col), Some(row), Some(side)) = (
+            item.get("column").and_then(Value::as_i64),
+            item.get("row").and_then(Value::as_i64),
+            item.get("side").and_then(Value::as_str),
+        ) else {
+            continue;
+        };
+        let (part, c, r) = match side {
+            "left" => ("vertical", col, row),
+            "right" => ("vertical", col + 1, row),
+            "bottom" => ("horizontal", col, row),
+            "top" => ("horizontal", col, row + 1),
+            _ => continue,
+        };
+        if !seen_parts.insert((part.to_string(), c, r)) {
+            continue;
+        }
+        parts.push(json!({
+            "at": { "part": part, "column": c, "row": r },
+            "type": Value::Null
+        }));
+    }
+
+    // 3. Per-cell panel overrides -> BIMCraft `parts`
+    for item in spec.get("panels").and_then(Value::as_array).into_iter().flatten() {
+        let (Some(col), Some(row), Some(ptype)) = (
+            item.get("column").and_then(Value::as_i64),
+            item.get("row").and_then(Value::as_i64),
+            item.get("type").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()),
+        ) else {
+            continue;
+        };
+        if !seen_parts.insert(("panel".to_string(), col, row)) {
+            continue;
+        }
+        if is_empty_panel_type(ptype) {
+            parts.push(json!({
+                "at": { "part": "panel", "column": col, "row": row },
+                "type": Value::Null
+            }));
+        } else {
+            let has_panel = project
+                .get("types")
+                .and_then(|t| t.get("curtain_panel"))
+                .and_then(Value::as_object)
+                .is_some_and(|m| m.contains_key(ptype));
+            if !has_panel {
+                if let Some(types) = ensure_child_map(project, "types") {
+                    if let Some(panels) = ensure_child_map(types, "curtain_panel") {
+                        panels.insert(
+                            ptype.to_string(),
+                            json!({ "thickness": 24.0, "offset": 0.0, "material": "" }),
+                        );
+                    }
+                }
+            }
+            let guid = ensure_child_map(project, "library")
+                .map(|lib| library_entry(lib, next_id, "type:curtainpanel", ptype))
+                .unwrap_or_else(|| ptype.to_string());
+            parts.push(json!({
+                "at": { "part": "panel", "column": col, "row": row },
+                "type": guid
+            }));
+        }
+    }
+
+    // 4. Removed interior grid segments & merged_cells -> BIMCraft `removed`
+    let mut removed_set: BTreeSet<(String, i64, i64)> = BTreeSet::new();
+    for item in spec.get("removed_grid_segments").and_then(Value::as_array).into_iter().flatten() {
+        let (Some(axis), Some(line_idx), Some(seg_idx)) = (
+            item.get("axis").and_then(Value::as_str),
+            item.get("line_index").and_then(Value::as_i64),
+            item.get("segment_index").and_then(Value::as_i64),
+        ) else {
+            continue;
+        };
+        match axis {
+            "v" => {
+                removed_set.insert(("vertical".to_string(), line_idx + 1, seg_idx));
+            }
+            "u" => {
+                removed_set.insert(("horizontal".to_string(), seg_idx, line_idx + 1));
+            }
+            _ => {}
+        }
+    }
+    for mc in spec.get("merged_cells").and_then(Value::as_array).into_iter().flatten() {
+        let (Some(col), Some(row), Some(cs), Some(rs)) = (
+            mc.get("column").and_then(Value::as_i64),
+            mc.get("row").and_then(Value::as_i64),
+            mc.get("col_span").and_then(Value::as_i64),
+            mc.get("row_span").and_then(Value::as_i64),
+        ) else {
+            continue;
+        };
+        if cs < 1 || rs < 1 {
+            continue;
+        }
+        for dc in 0..(cs - 1) {
+            for dr in 0..rs {
+                removed_set.insert(("vertical".to_string(), col + dc + 1, row + dr));
+            }
+        }
+        for dr in 0..(rs - 1) {
+            for dc in 0..cs {
+                removed_set.insert(("horizontal".to_string(), col + dc, row + dr + 1));
+            }
+        }
+    }
+    let removed: Vec<Value> = removed_set
+        .into_iter()
+        .map(|(part, c, r)| json!({ "part": part, "column": c, "row": r }))
+        .collect();
+
+    // 5. Per-node mullion join order -> BIMCraft `joins`
+    let mut joins: Vec<Value> = Vec::new();
+    for j in spec.get("mullion_joins").and_then(Value::as_array).into_iter().flatten() {
+        let (Some(u), Some(v), Some(cont)) = (
+            j.get("u_index").and_then(Value::as_i64),
+            j.get("v_index").and_then(Value::as_i64),
+            j.get("continuous").and_then(Value::as_str).filter(|s| *s == "vertical" || *s == "horizontal"),
+        ) else {
+            continue;
+        };
+        joins.push(json!({ "column": v, "row": u, "continuous": cont }));
+    }
+
+    if parts.is_empty() && removed.is_empty() && joins.is_empty() {
+        return None;
+    }
+
+    let mut out = Map::new();
+    if !parts.is_empty() {
+        out.insert("parts".to_string(), Value::Array(parts));
+    }
+    if !removed.is_empty() {
+        out.insert("removed".to_string(), Value::Array(removed));
+    }
+    if !joins.is_empty() {
+        out.insert("joins".to_string(), Value::Array(joins));
+    }
+    Some(Value::Object(out))
+}
+
 /// The edits of one wall. `Err` when it has them, but its grid was changed since and they no longer fit.
 pub fn restore_edits(
     project: &mut Map<String, Value>,
@@ -230,7 +449,9 @@ pub fn restore_edits(
     material: fn(&mut Map<String, Value>, &mut u64, &str) -> String,
     library_entry: fn(&mut Map<String, Value>, &mut u64, &str, &str) -> String,
 ) -> Result<Option<Value>, ()> {
-    let Some(source) = wall.get("extensions").and_then(|x| x.get(WALL_KEY)) else { return Ok(None) };
+    let Some(source) = wall.get("extensions").and_then(|x| x.get(WALL_KEY)) else {
+        return Ok(synthesize_edits_from_ir(project, next_id, wall, library_entry));
+    };
     match (source.get("spec"), wall.get("curtain")) {
         (Some(a), Some(b)) if same(&strip_part_params(a), &strip_part_params(b)) => {
             restore(project, next_id, source, "edits", material, library_entry).map(Some).ok_or(())

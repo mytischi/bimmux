@@ -846,6 +846,131 @@
                     }
                   }
                 },
+                "mullion_types": {
+                  "type": "array",
+                  "description": "Per-segment mullion type overrides (including border mullions) differing from the wall type's default for that side.",
+                  "items": {
+                    "type": "object",
+                    "required": [
+                      "column",
+                      "row",
+                      "side",
+                      "type"
+                    ],
+                    "properties": {
+                      "column": {
+                        "type": "integer",
+                        "minimum": 0
+                      },
+                      "row": {
+                        "type": "integer",
+                        "minimum": 0
+                      },
+                      "side": {
+                        "type": "string",
+                        "enum": [
+                          "bottom",
+                          "top",
+                          "left",
+                          "right"
+                        ]
+                      },
+                      "type": {
+                        "type": "string",
+                        "minLength": 1
+                      }
+                    }
+                  }
+                },
+                "removed_grid_segments": {
+                  "type": "array",
+                  "description": "Interior curtain grid line segments removed to merge adjacent cells (1:1 with Revit CurtainGridLine.RemoveSegment and BIMCraft removed segments). axis='u' is a horizontal interior line (line_index 0..rows-2, segment_index=column); axis='v' is a vertical interior line (line_index 0..cols-2, segment_index=row).",
+                  "items": {
+                    "type": "object",
+                    "required": [
+                      "axis",
+                      "line_index",
+                      "segment_index"
+                    ],
+                    "properties": {
+                      "axis": {
+                        "type": "string",
+                        "enum": [
+                          "u",
+                          "v"
+                        ]
+                      },
+                      "line_index": {
+                        "type": "integer",
+                        "minimum": 0
+                      },
+                      "segment_index": {
+                        "type": "integer",
+                        "minimum": 0
+                      }
+                    }
+                  }
+                },
+                "merged_cells": {
+                  "type": "array",
+                  "description": "Optional rectangular merged-cell shorthand spanning col_span columns and row_span rows from (column, row). Expanded to interior removed_grid_segments.",
+                  "items": {
+                    "type": "object",
+                    "required": [
+                      "column",
+                      "row",
+                      "col_span",
+                      "row_span"
+                    ],
+                    "properties": {
+                      "column": {
+                        "type": "integer",
+                        "minimum": 0
+                      },
+                      "row": {
+                        "type": "integer",
+                        "minimum": 0
+                      },
+                      "col_span": {
+                        "type": "integer",
+                        "minimum": 1
+                      },
+                      "row_span": {
+                        "type": "integer",
+                        "minimum": 1
+                      }
+                    }
+                  }
+                },
+                "mullion_joins": {
+                  "type": "array",
+                  "description": "Per-node mullion join order overrides at grid intersections (u_index 0..rows from bottom border to top border, v_index 0..cols from left border to right border).",
+                  "items": {
+                    "type": "object",
+                    "required": [
+                      "u_index",
+                      "v_index",
+                      "continuous"
+                    ],
+                    "properties": {
+                      "u_index": {
+                        "type": "integer",
+                        "minimum": 0
+                      },
+                      "v_index": {
+                        "type": "integer",
+                        "minimum": 0
+                      },
+                      "continuous": {
+                        "type": "string",
+                        "enum": [
+                          "vertical",
+                          "horizontal"
+                        ]
+                      }
+                    }
+                  }
+                },
                 "mullion_parameters": {
                   "type": "object",
                   "description": "Instance parameters written to every mullion of this curtain wall (same value forms as element parameters).",

@@ -368,7 +368,7 @@ namespace Bimmux.RevitDaemon
                 }
                 if (isCurtainWall && elem is Wall curtainWallElem)
                 {
-                    WriteCurtainTypeInfoJson(sw, doc, curtainWallElem);
+                    WriteCurtainTypeInfoJson(sw, doc, curtainWallElem, syncKey, trackById);
                 }
                 sw.Write(",\"solid_volume_mm3\":");
                 sw.Write(Math.Round(solidVolMm3, 2).ToString(CultureInfo.InvariantCulture));
@@ -418,7 +418,12 @@ namespace Bimmux.RevitDaemon
             }
         }
 
-        private static void WriteCurtainTypeInfoJson(StreamWriter sw, Document doc, Wall wall)
+        private static void WriteCurtainTypeInfoJson(
+            StreamWriter sw,
+            Document doc,
+            Wall wall,
+            string wallSyncKey,
+            Dictionary<long, string> trackById)
         {
             if (wall?.WallType == null)
                 return;
@@ -461,6 +466,81 @@ namespace Bimmux.RevitDaemon
                 catch { }
             }
 
+            var mullionCounts = new SortedDictionary<string, int>(StringComparer.Ordinal);
+            var panelCounts = new SortedDictionary<string, int>(StringComparer.Ordinal);
+            if (wall.CurtainGrid != null)
+            {
+                try
+                {
+                    var seenMullions = new HashSet<long>();
+                    foreach (var mid in wall.CurtainGrid.GetMullionIds())
+                    {
+                        if (mid == null || mid == ElementId.InvalidElementId || !seenMullions.Add(IdToLong(mid)))
+                            continue;
+                        if (doc.GetElement(mid) is Mullion m && m.MullionType != null && !string.IsNullOrWhiteSpace(m.MullionType.Name))
+                        {
+                            string mName = m.MullionType.Name.Trim();
+                            mullionCounts[mName] = mullionCounts.TryGetValue(mName, out int c) ? c + 1 : 1;
+                        }
+                    }
+                }
+                catch { }
+
+                try
+                {
+                    var seenPanels = new HashSet<long>();
+                    foreach (var pid in wall.CurtainGrid.GetPanelIds())
+                    {
+                        if (pid == null || pid == ElementId.InvalidElementId)
+                            continue;
+                        long sid = IdToLong(pid);
+                        if (trackById != null &&
+                            trackById.TryGetValue(sid, out var subSk) &&
+                            !string.IsNullOrEmpty(subSk) &&
+                            !string.Equals(subSk, wallSyncKey, StringComparison.OrdinalIgnoreCase))
+                        {
+                            continue;
+                        }
+                        Element sub = doc.GetElement(pid);
+                        if (sub == null || !sub.IsValidObject || BimBuilder.IsCurtainInsert(sub))
+                            continue;
+                        if (sub is Panel panel)
+                        {
+                            try
+                            {
+                                ElementId hostPanelId = panel.FindHostPanel();
+                                if (hostPanelId != null && hostPanelId != ElementId.InvalidElementId)
+                                {
+                                    long hpid = IdToLong(hostPanelId);
+                                    if (trackById != null &&
+                                        trackById.TryGetValue(hpid, out var hpSk) &&
+                                        !string.IsNullOrEmpty(hpSk) &&
+                                        !string.Equals(hpSk, wallSyncKey, StringComparison.OrdinalIgnoreCase))
+                                    {
+                                        continue;
+                                    }
+                                    Element hosted = doc.GetElement(hostPanelId);
+                                    if (hosted != null && hosted.IsValidObject)
+                                        sub = hosted;
+                                }
+                            }
+                            catch { }
+                        }
+                        if (BimBuilder.IsCurtainInsert(sub) || !seenPanels.Add(IdToLong(sub.Id)))
+                            continue;
+                        string pName = BimBuilder.GetCurtainPanelTypeName(sub);
+                        if (!string.IsNullOrWhiteSpace(pName))
+                        {
+                            string trimmed = pName.Trim();
+                            if (CurtainFidelityHelper.IsEmptyPanelTypeName(trimmed))
+                                trimmed = "Empty";
+                            panelCounts[trimmed] = panelCounts.TryGetValue(trimmed, out int c) ? c + 1 : 1;
+                        }
+                    }
+                }
+                catch { }
+            }
+
             string ReadMullion(BuiltInParameter bip)
             {
                 try
@@ -487,6 +567,23 @@ namespace Bimmux.RevitDaemon
                     WriteJsonString(sw, val.Trim());
             }
 
+            void WriteCountMap(string key, SortedDictionary<string, int> map)
+            {
+                sw.Write(",\"");
+                sw.Write(key);
+                sw.Write("\":{");
+                bool first = true;
+                foreach (var kv in map)
+                {
+                    if (!first) sw.Write(',');
+                    first = false;
+                    WriteJsonString(sw, kv.Key);
+                    sw.Write(':');
+                    sw.Write(kv.Value.ToString(CultureInfo.InvariantCulture));
+                }
+                sw.Write('}');
+            }
+
             sw.Write(",\"curtain_type_info\":{\"type_name\":");
             WriteJsonString(sw, typeName);
             WriteNullableStringField("panel_type", panelTypeName);
@@ -501,6 +598,9 @@ namespace Bimmux.RevitDaemon
             WriteNullableStringField("h_interior_mullion", ReadMullion(BuiltInParameter.AUTO_MULLION_INTERIOR_HORIZ));
             WriteNullableStringField("h_border1_mullion", ReadMullion(BuiltInParameter.AUTO_MULLION_BORDER1_HORIZ));
             WriteNullableStringField("h_border2_mullion", ReadMullion(BuiltInParameter.AUTO_MULLION_BORDER2_HORIZ));
+            sw.Write(",\"has_part_counts\":true");
+            WriteCountMap("mullion_counts_by_type", mullionCounts);
+            WriteCountMap("panel_counts_by_type", panelCounts);
             sw.Write('}');
         }
 

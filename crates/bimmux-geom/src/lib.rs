@@ -22,7 +22,10 @@ pub use bpv1::{
     BPV1_MAGIC, BPV1_MESH_DESC_BYTES, BPV1_VERSION,
 };
 pub use csg::{mesh_is_closed, mesh_signed_volume, subtract_mesh, subtract_meshes};
-pub use curtain::{curtain_parts, CurtainCatalog};
+pub use curtain::{
+    curtain_expected_part_counts, curtain_merged_components, curtain_parts,
+    curtain_removed_grid_segments, CurtainCatalog, CurtainPartCounts,
+};
 pub use prebuilt::{
     merge_parts_to_raw_mesh, parse_inline_mesh_parts, summarize_parts_mm, PrebuiltElementGeom,
     PrebuiltMeshMap, PrebuiltMeshPart, PrebuiltMeshSummary,
