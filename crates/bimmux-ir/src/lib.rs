@@ -8,6 +8,7 @@ pub mod drawing;
 pub mod errors;
 pub mod expr;
 pub mod ir;
+pub mod lossy;
 pub mod paths;
 
 pub use annotations::{element_annotations, severity_rank, winning_color, IrAnnotation};
@@ -24,5 +25,9 @@ pub use expr::{eval_arith, eval_formula_str, eval_formula_val, eval_visible_cond
 pub use ir::{
     compute_canonical_hash, compute_document_geom_etag, compute_split_hashes, load_ir,
     parse_ir_or_ndjson, serialize_ndjson, validate_and_enrich_ir, LoadedIr, SplitHashes,
+};
+pub use lossy::{
+    extract_element_lossy, format_lossy_summary_line, summarize_lossy_elements,
+    summarize_lossy_slice, LossyInfo, LossySummary,
 };
 pub use paths::clean_windows_path;

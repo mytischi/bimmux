@@ -94,6 +94,28 @@ namespace Bimmux.RevitDaemon
             return true;
         }
 
+        /// <summary>
+        /// Full ARC-241 native family overwrite guard: protects any existing loaded family without
+        /// bimmux ownership provenance under <c>existing</c> (reuse) and <c>new</c> (block), even when
+        /// the incoming definition has parametric or adaptive forms.
+        /// </summary>
+        internal static bool ShouldBlockFamilyOverwrite(
+            Dictionary<string, object> def,
+            bool existingFamilyLoaded,
+            bool existingIsBimmuxOwned,
+            string existingTrackedHash,
+            string familyPolicy,
+            out FamilyPolicyDecision decision)
+        {
+            decision = NativeFamilyPolicyHelper.EvaluateFamilyPolicy(
+                familyPolicy,
+                existingFamilyLoaded,
+                existingIsBimmuxOwned,
+                def,
+                existingTrackedHash);
+            return !decision.AllowCompileAndLoad;
+        }
+
         internal static bool DoesTrackedFamilyHashMatch(string storedHash, string defHash)
         {
             if (string.IsNullOrWhiteSpace(storedHash) || string.IsNullOrWhiteSpace(defHash))

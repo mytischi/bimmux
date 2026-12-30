@@ -631,6 +631,7 @@ namespace Bimmux.RevitDaemon
         public Document Doc { get; }
         public CoordContext Ctx { get; }
         public bool FallbackTypes { get; }
+        public string FamilyPolicy { get; }
         /// <summary>Generated families that could not be built: not tried again for every element.</summary>
         public HashSet<string> FailedOwnFamilies { get; } = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         public string BaseDir { get; }
@@ -646,6 +647,27 @@ namespace Bimmux.RevitDaemon
         public Dictionary<string, Level> LevelsBySyncKey { get; } = new Dictionary<string, Level>(StringComparer.Ordinal);
         public Dictionary<string, Element> ElementsBySyncKey { get; } = new Dictionary<string, Element>(StringComparer.Ordinal);
         public Dictionary<string, FamilySymbol> ResolvedFamilySymbols { get; } = new Dictionary<string, FamilySymbol>(StringComparer.OrdinalIgnoreCase);
+        public HashSet<string> BlockedFamilyRefs { get; } = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        public HashSet<string> BlockedFamilyNames { get; } = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        public void RecordBlockedFamily(string familyRef, IEnumerable<string> familyNames)
+        {
+            if (!string.IsNullOrWhiteSpace(familyRef))
+                BlockedFamilyRefs.Add(familyRef.Trim());
+            if (familyNames != null)
+            {
+                foreach (var name in familyNames)
+                {
+                    if (string.IsNullOrWhiteSpace(name))
+                        continue;
+                    string trimmed = name.Trim();
+                    BlockedFamilyNames.Add(trimmed);
+                    string sanitized = BimBuilder.SanitizeFamilyName(trimmed);
+                    if (!string.IsNullOrEmpty(sanitized))
+                        BlockedFamilyNames.Add(sanitized);
+                }
+            }
+        }
         /// <summary>
         /// Sync keys of 3D elements and detail_lines recreated (deleted + newly created) in this apply or
         /// earlier batches of the same batched apply, used to trigger associative annotation cascade rebuilds.
@@ -801,11 +823,13 @@ namespace Bimmux.RevitDaemon
             List<Dictionary<string, object>> warnings,
             BatchTransactionContext txContext = null,
             Dictionary<string, object> ir = null,
-            string sourceId = null)
+            string sourceId = null,
+            string familyPolicy = NativeFamilyPolicyHelper.PolicyExisting)
         {
             Doc = doc;
             Ctx = ctx;
             FallbackTypes = fallbackTypes;
+            FamilyPolicy = NativeFamilyPolicyHelper.NormalizePolicyOrThrow(familyPolicy);
             BaseDir = baseDir;
             Warnings = warnings;
             TxContext = txContext;
@@ -2386,7 +2410,12 @@ namespace Bimmux.RevitDaemon
             string syncKey,
             BuiltInCategory? altCategory = null)
         {
-            List<FamilySymbol> candidates = b.FamilySymbols.Where(s => s != null && s.IsValidObject).ToList();
+            if (NativeFamilyPolicyHelper.IsBlockedFamilyReference(null, familyName, b.BlockedFamilyRefs, b.BlockedFamilyNames, out string blockedName))
+                throw NativeFamilyPolicyHelper.BuildBlockedFamilyCollisionException(syncKey, blockedName);
+
+            List<FamilySymbol> candidates = b.FamilySymbols
+                .Where(s => s != null && s.IsValidObject && !b.BlockedFamilyNames.Contains(s.FamilyName ?? string.Empty))
+                .ToList();
             if (preferredCategory.HasValue)
             {
                 var catMatches = candidates.Where(s =>

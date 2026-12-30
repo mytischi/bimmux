@@ -729,6 +729,10 @@ namespace Bimmux.RevitDaemon
             var syncKey = JsonCodec.GetString(el, "sync_key", string.Empty);
             FamilySymbol symbol = null;
             string famRef = JsonCodec.GetString(el, "family_ref");
+            string famName = JsonCodec.GetString(el, "family_name");
+            if (NativeFamilyPolicyHelper.IsBlockedFamilyReference(famRef, famName, b.BlockedFamilyRefs, b.BlockedFamilyNames, out string blockedName))
+                throw NativeFamilyPolicyHelper.BuildBlockedFamilyCollisionException(syncKey, blockedName);
+
             string typeRef = JsonCodec.GetString(el, "type_ref") ?? JsonCodec.GetString(el, "type_name");
             if (!string.IsNullOrWhiteSpace(famRef))
             {
@@ -743,7 +747,7 @@ namespace Bimmux.RevitDaemon
             {
                 symbol = ResolveFamilySymbol(
                     b,
-                    JsonCodec.GetString(el, "family_name"),
+                    famName,
                     JsonCodec.GetString(el, "type_name"),
                     null,
                     syncKey);
@@ -1305,134 +1309,178 @@ namespace Bimmux.RevitDaemon
             string customTemplate = JsonCodec.GetString(el, "template_path", string.Empty);
             bool overwriteTypeParams = JsonCodec.GetBool(el, "overwrite_type_params", false);
 
-            string rftPath = ResolveFamilyTemplatePath(customTemplate, b.Doc);
-            if (string.IsNullOrEmpty(rftPath) || !File.Exists(rftPath))
+            // Native Family Protection (ARC-241): never compile/overwrite an unowned native Revit family
+            // matching this component_family name under --families existing (default) or --families new.
+            var compCandidates = NativeFamilyPolicyHelper.CollectCandidateFamilyNames(rawFamName, famName);
+            Family existingNativeFam = FindExistingLoadedFamily(b.Doc, compCandidates);
+            Family reusedNativeFamily = null;
+            if (existingNativeFam != null)
             {
-                b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                bool isOwned = IsBimmuxOwnedFamily(b.Doc, existingNativeFam);
+                string storedHash = ElementTracker.TryRead(existingNativeFam)?.ContentHash;
+                var policyDecision = NativeFamilyPolicyHelper.EvaluateFamilyPolicy(
+                    b.FamilyPolicy,
+                    existingFamilyLoaded: true,
+                    existingIsBimmuxOwned: isOwned,
+                    def: null,
+                    existingTrackedHash: storedHash);
+
+                if (policyDecision.Action == NativeFamilyPolicyHelper.ActionBlockedNative)
                 {
-                    ["source"] = "component_family",
-                    ["severity"] = "warning",
-                    ["sync_key"] = syncKey,
-                    ["message"] = "No metric Generic Model .rft family template found; falling back to DirectShape."
-                });
-                return UpsertDirectShape(b, el, existing);
+                    var allBlockedNames = new List<string>(compCandidates) { existingNativeFam.Name };
+                    b.RecordBlockedFamily(null, allBlockedNames);
+                    b.Warnings.Add(NativeFamilyPolicyHelper.BuildNativeCollisionWarning(syncKey, existingNativeFam.Name));
+                    throw NativeFamilyPolicyHelper.BuildBlockedFamilyCollisionException(syncKey, existingNativeFam.Name);
+                }
+
+                if (policyDecision.Action == NativeFamilyPolicyHelper.ActionReuseNative)
+                {
+                    double docUnitsToMm = b.Ctx.ToFeet(1.0) * 304.8;
+                    var existingBounds = TryReadRevitFamilyBoundsMm(b.Doc, existingNativeFam, requestedTypeName);
+                    var incomingBounds = NativeFamilyPolicyHelper.TryExtractElementBoundsMm(el, docUnitsToMm);
+                    var diff = NativeFamilyPolicyHelper.CompareFamilyBounds(existingBounds, incomingBounds);
+                    if (diff != null && diff.ExceedsTolerance)
+                        b.Warnings.Add(NativeFamilyPolicyHelper.BuildGeometryDiffWarning(syncKey, existingNativeFam.Name, diff));
+                    reusedNativeFamily = existingNativeFam;
+                }
+                else if (policyDecision.WarnOnReplace)
+                {
+                    b.Warnings.Add(NativeFamilyPolicyHelper.BuildNativeReplaceWarning(syncKey, existingNativeFam.Name, isPlan: false));
+                }
             }
 
-            string tempDir = Path.Combine(Path.GetTempPath(), "bimmux_rfa_" + Guid.NewGuid().ToString("N"));
-            Directory.CreateDirectory(tempDir);
-            string rfaPath = Path.Combine(tempDir, famName + ".rfa");
+            string tempDir = null;
             bool usedFallback = false;
 
             try
             {
-                void BuildTempComponentRfa()
+                Family loadedFamily = reusedNativeFamily;
+                if (loadedFamily == null)
                 {
-                    var famDoc = b.Doc.Application.NewFamilyDocument(rftPath);
-                    try
+                    string rftPath = ResolveFamilyTemplatePath(customTemplate, b.Doc);
+                    if (string.IsNullOrEmpty(rftPath) || !File.Exists(rftPath))
                     {
-                        using (var ftx = new Transaction(famDoc, "bimmux: build component family"))
+                        b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
                         {
-                            // Strict failure handler inside Family Editor: never auto-resolve errors by dropping constraints.
-                            var famPrep = new BimmuxFailuresPreprocessor(autoResolveErrors: false);
-                            var famOpts = ftx.GetFailureHandlingOptions();
-                            famOpts.SetFailuresPreprocessor(famPrep);
-                            famOpts.SetClearAfterRollback(true);
-                            ftx.SetFailureHandlingOptions(famOpts);
+                            ["source"] = "component_family",
+                            ["severity"] = "warning",
+                            ["sync_key"] = syncKey,
+                            ["message"] = "No metric Generic Model .rft family template found; falling back to DirectShape."
+                        });
+                        return UpsertDirectShape(b, el, existing);
+                    }
 
-                            ftx.Start();
+                    tempDir = Path.Combine(Path.GetTempPath(), "bimmux_rfa_" + Guid.NewGuid().ToString("N"));
+                    Directory.CreateDirectory(tempDir);
+                    string rfaPath = Path.Combine(tempDir, famName + ".rfa");
 
-                            if (Enum.TryParse<BuiltInCategory>(catName, true, out var bic) && bic != BuiltInCategory.OST_GenericModel)
+                    void BuildTempComponentRfa()
+                    {
+                        var famDoc = b.Doc.Application.NewFamilyDocument(rftPath);
+                        try
+                        {
+                            using (var ftx = new Transaction(famDoc, "bimmux: build component family"))
                             {
-                                try
-                                {
-                                    var targetCat = famDoc.Settings.Categories.get_Item(bic);
-                                    if (targetCat != null && famDoc.OwnerFamily != null)
-                                        famDoc.OwnerFamily.FamilyCategory = targetCat;
-                                }
-                                catch { }
-                            }
+                                // Strict failure handler inside Family Editor: never auto-resolve errors by dropping constraints.
+                                var famPrep = new BimmuxFailuresPreprocessor(autoResolveErrors: false);
+                                var famOpts = ftx.GetFailureHandlingOptions();
+                                famOpts.SetFailuresPreprocessor(famPrep);
+                                famOpts.SetClearAfterRollback(true);
+                                ftx.SetFailureHandlingOptions(famOpts);
 
-                            if (!string.IsNullOrWhiteSpace(requestedTypeName) && famDoc.FamilyManager != null)
-                            {
-                                try
+                                ftx.Start();
+
+                                if (Enum.TryParse<BuiltInCategory>(catName, true, out var bic) && bic != BuiltInCategory.OST_GenericModel)
                                 {
-                                    bool typeExists = false;
-                                    foreach (FamilyType ft in famDoc.FamilyManager.Types)
+                                    try
                                     {
-                                        if (string.Equals(ft.Name, requestedTypeName, StringComparison.OrdinalIgnoreCase))
+                                        var targetCat = famDoc.Settings.Categories.get_Item(bic);
+                                        if (targetCat != null && famDoc.OwnerFamily != null)
+                                            famDoc.OwnerFamily.FamilyCategory = targetCat;
+                                    }
+                                    catch { }
+                                }
+
+                                if (!string.IsNullOrWhiteSpace(requestedTypeName) && famDoc.FamilyManager != null)
+                                {
+                                    try
+                                    {
+                                        bool typeExists = false;
+                                        foreach (FamilyType ft in famDoc.FamilyManager.Types)
                                         {
-                                            famDoc.FamilyManager.CurrentType = ft;
-                                            typeExists = true;
-                                            break;
+                                            if (string.Equals(ft.Name, requestedTypeName, StringComparison.OrdinalIgnoreCase))
+                                            {
+                                                famDoc.FamilyManager.CurrentType = ft;
+                                                typeExists = true;
+                                                break;
+                                            }
+                                        }
+                                        if (!typeExists)
+                                            famDoc.FamilyManager.NewType(requestedTypeName);
+                                    }
+                                    catch { }
+                                }
+
+                                var localCtx = b.Ctx.CreateLocalZeroOrigin();
+                                string matName = JsonCodec.GetString(el, "material");
+                                ElementId famMatId = ResolveOrCreateFamilyMaterial(b, famDoc, matName, syncKey);
+
+                                var geomObjs = GeometryConverter.BuildDirectShapeGeometry(famDoc, el, localCtx, b.BaseDir, b.Warnings, out usedFallback, famMatId);
+
+                                var nonSolids = new List<GeometryObject>();
+                                foreach (var g in geomObjs)
+                                {
+                                    if (g is Solid solid && solid.Volume > 1e-9)
+                                    {
+                                        var ffe = FreeFormElement.Create(famDoc, solid);
+                                        if (ffe != null && famMatId != null && famMatId != ElementId.InvalidElementId)
+                                        {
+                                            var matParam = ffe.get_Parameter(BuiltInParameter.MATERIAL_ID_PARAM);
+                                            if (matParam != null && !matParam.IsReadOnly)
+                                                matParam.Set(famMatId);
                                         }
                                     }
-                                    if (!typeExists)
-                                        famDoc.FamilyManager.NewType(requestedTypeName);
-                                }
-                                catch { }
-                            }
-
-                            var localCtx = b.Ctx.CreateLocalZeroOrigin();
-                            string matName = JsonCodec.GetString(el, "material");
-                            ElementId famMatId = ResolveOrCreateFamilyMaterial(b, famDoc, matName, syncKey);
-
-                            var geomObjs = GeometryConverter.BuildDirectShapeGeometry(famDoc, el, localCtx, b.BaseDir, b.Warnings, out usedFallback, famMatId);
-
-                            var nonSolids = new List<GeometryObject>();
-                            foreach (var g in geomObjs)
-                            {
-                                if (g is Solid solid && solid.Volume > 1e-9)
-                                {
-                                    var ffe = FreeFormElement.Create(famDoc, solid);
-                                    if (ffe != null && famMatId != null && famMatId != ElementId.InvalidElementId)
+                                    else if (g != null)
                                     {
-                                        var matParam = ffe.get_Parameter(BuiltInParameter.MATERIAL_ID_PARAM);
-                                        if (matParam != null && !matParam.IsReadOnly)
-                                            matParam.Set(famMatId);
+                                        nonSolids.Add(g);
                                     }
                                 }
-                                else if (g != null)
+
+                                if (nonSolids.Count > 0)
                                 {
-                                    nonSolids.Add(g);
+                                    var ds = DirectShape.CreateElement(famDoc, new ElementId(BuiltInCategory.OST_GenericModel));
+                                    ds.SetShape(nonSolids);
                                 }
+
+                                ftx.Commit();
+                                if (famPrep.CapturedWarnings.Count > 0)
+                                    b.Warnings.AddRange(famPrep.CapturedWarnings);
                             }
 
-                            if (nonSolids.Count > 0)
-                            {
-                                var ds = DirectShape.CreateElement(famDoc, new ElementId(BuiltInCategory.OST_GenericModel));
-                                ds.SetShape(nonSolids);
-                            }
-
-                            ftx.Commit();
-                            if (famPrep.CapturedWarnings.Count > 0)
-                                b.Warnings.AddRange(famPrep.CapturedWarnings);
+                            famDoc.SaveAs(rfaPath, new SaveAsOptions { OverwriteExistingFile = true });
                         }
-
-                        famDoc.SaveAs(rfaPath, new SaveAsOptions { OverwriteExistingFile = true });
+                        finally
+                        {
+                            try { famDoc.Close(false); } catch { }
+                        }
                     }
-                    finally
-                    {
-                        try { famDoc.Close(false); } catch { }
-                    }
+
+                    if (b.TxContext != null)
+                        b.TxContext.RunOutsideTransaction(() => { BuildTempComponentRfa(); return true; });
+                    else
+                        BuildTempComponentRfa();
+
+                    b.Doc.LoadFamily(rfaPath, new BimmuxFamilyLoadOptions(overwriteTypeParams), out loadedFamily);
+                    if (loadedFamily == null)
+                        loadedFamily = FindExistingLoadedFamily(b.Doc, compCandidates);
+
+                    if (loadedFamily == null)
+                        throw new InvalidOperationException($"Failed loading generated component family '{famName}' from '{rfaPath}'.");
+
+                    // Stamp explicit bimmux ownership provenance on newly created/replaced component families.
+                    try { ElementTracker.WriteOriginOwner(loadedFamily, ElementTracker.OriginOwnerBimmuxCreated); } catch { }
+                    MarkBimmuxOwnedFamilySymbols(b.Doc, loadedFamily);
                 }
-
-                if (b.TxContext != null)
-                    b.TxContext.RunOutsideTransaction(() => { BuildTempComponentRfa(); return true; });
-                else
-                    BuildTempComponentRfa();
-
-                Family loadedFamily = null;
-                b.Doc.LoadFamily(rfaPath, new BimmuxFamilyLoadOptions(overwriteTypeParams), out loadedFamily);
-                if (loadedFamily == null)
-                {
-                    loadedFamily = new FilteredElementCollector(b.Doc)
-                        .OfClass(typeof(Family))
-                        .Cast<Family>()
-                        .FirstOrDefault(f => string.Equals(f.Name, famName, StringComparison.OrdinalIgnoreCase));
-                }
-
-                if (loadedFamily == null)
-                    throw new InvalidOperationException($"Failed loading generated component family '{famName}' from '{rfaPath}'.");
 
                 // Refresh FamilySymbols cache immediately so later family_instances in this batch resolve it cleanly.
                 b.RegisterFamilySymbols(loadedFamily);
@@ -1534,7 +1582,10 @@ namespace Bimmux.RevitDaemon
             }
             finally
             {
-                try { Directory.Delete(tempDir, recursive: true); } catch { }
+                if (!string.IsNullOrEmpty(tempDir))
+                {
+                    try { Directory.Delete(tempDir, recursive: true); } catch { }
+                }
             }
         }
 

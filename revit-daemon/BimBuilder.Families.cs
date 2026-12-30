@@ -349,10 +349,13 @@ namespace Bimmux.RevitDaemon
                 bool hasLibraryFile = !string.IsNullOrEmpty(libraryPath) && File.Exists(libraryPath);
                 bool hasCache = File.Exists(cachePath);
 
-                // Provenance Guard: never compile/overwrite a native Revit family with an .rvt/mesh-only import
-                Family existingGenerated = FindLoadedFamilyByName(b.Doc, famName);
+                // Native Family Protection (ARC-241) + Provenance Guard: never compile/overwrite an unowned
+                // native Revit family under --families existing (default) or --families new — even when parametric.
+                var precompileCandidates = NativeFamilyPolicyHelper.CollectCandidateFamilyNames(rawName, famName, targetFamily, libraryPath);
+                Family existingGenerated = FindExistingLoadedFamily(b.Doc, precompileCandidates);
                 string existingHash = existingGenerated != null ? ElementTracker.TryRead(existingGenerated)?.ContentHash : null;
-                if (ShouldBlockProvenanceOverwrite(def, existingGenerated != null, existingHash, out _))
+                bool existingIsOwned = existingGenerated != null && IsBimmuxOwnedFamily(b.Doc, existingGenerated);
+                if (ShouldBlockFamilyOverwrite(def, existingGenerated != null, existingIsOwned, existingHash, b.FamilyPolicy, out _))
                     continue;
 
                 if (hasCache)
@@ -594,7 +597,7 @@ namespace Bimmux.RevitDaemon
                     string action = JsonCodec.GetString(res, "action", string.Empty);
                     if (action == "failed")
                         batch?.FailedFamilies.Add(key);
-                    if (action != "noop" && action != "bound_library")
+                    if (action != "noop" && action != "bound_library" && action != "reuse_native" && action != "blocked_native")
                         loadedInThisCall++;
                     if (precompiled != null && precompiled.TryGetValue(key, out var info) && !string.IsNullOrEmpty(info.CachePath))
                         CompiledInEarlierCall.Remove(info.CachePath);
@@ -1049,68 +1052,99 @@ namespace Bimmux.RevitDaemon
                 Family activeFamily = null;
                 string action = "noop";
 
-                // TIER 1: Library / ADSK Catalog Bind (already loaded in project OR load .rfa from disk)
-                if (tier == "library_loaded" || tier == "library_file")
+                // TIER 1 (loaded): Library / ADSK Catalog Bind already loaded via explicit resolve.target_family
+                if (tier == "library_loaded" && existingFam != null)
                 {
                     activeFamily = existingFam;
-                    if (activeFamily == null && hasLibraryFile)
+                    action = "bound_library";
+                    b.RegisterFamilySymbols(activeFamily);
+                    EnsureLibraryFamilyTypesAndRegister(b, key, activeFamily, def, resolve, overwriteTypeParams);
+                    return new Dictionary<string, object>(StringComparer.Ordinal)
                     {
-                        b.Doc.LoadFamily(libraryPath, new BimmuxFamilyLoadOptions(overwriteTypeParams), out activeFamily);
-                        if (activeFamily == null)
-                            activeFamily = FindLoadedFamilyByName(b.Doc, Path.GetFileNameWithoutExtension(libraryPath));
-                        action = "loaded_library";
-                    }
-                    else
-                    {
-                        action = "bound_library";
-                    }
-
-                    if (activeFamily != null)
-                    {
-                        b.RegisterFamilySymbols(activeFamily);
-                        EnsureLibraryFamilyTypesAndRegister(b, key, activeFamily, def, resolve, overwriteTypeParams);
-                        return new Dictionary<string, object>(StringComparer.Ordinal)
-                        {
-                            ["key"] = key,
-                            ["family_name"] = activeFamily.Name,
-                            ["tier"] = "tier1_library",
-                            ["action"] = action,
-                            ["hash"] = defHash
-                        };
-                    }
+                        ["key"] = key,
+                        ["family_name"] = activeFamily.Name,
+                        ["tier"] = "tier1_library",
+                        ["action"] = action,
+                        ["hash"] = defHash
+                    };
                 }
 
-                // TIER 2 / TIER 3: Parameterized native .rfa (Provenance Guard -> ExtensibleStorage hash no-op -> rfa-cache -> Tier 2/Adaptive -> Tier 3 fallback)
-                Family existingGenerated = FindLoadedFamilyByName(b.Doc, famName);
+                // Native Family Protection (ARC-241): evaluate existing loaded family BEFORE any library_file load
+                // or Tier-2/Tier-3 compile/reload, checking raw name, sanitized name, target_family, and library .rfa stem.
+                // Unowned native families are never overwritten by default even when incoming family_definition is parametric.
+                var candidateNames = NativeFamilyPolicyHelper.CollectCandidateFamilyNames(rawName, famName, targetFamily, libraryPath);
+                Family existingGenerated = FindExistingLoadedFamily(b.Doc, candidateNames);
                 if (existingGenerated != null)
                 {
                     var trackedFam = ElementTracker.TryRead(existingGenerated);
                     string storedHash = trackedFam?.ContentHash;
+                    bool isOwned = IsBimmuxOwnedFamily(b.Doc, existingGenerated);
+                    var policyDecision = NativeFamilyPolicyHelper.EvaluateFamilyPolicy(
+                        b.FamilyPolicy,
+                        existingFamilyLoaded: true,
+                        existingIsBimmuxOwned: isOwned,
+                        def: def,
+                        existingTrackedHash: storedHash);
 
-                    // Provenance Guard: never allow .rvt-imported / mesh-only Form::mesh to overwrite native parametric .rfa!
-                    if (ShouldBlockProvenanceOverwrite(def, existingFamilyLoaded: true, storedHash, out string provReason))
+                    if (policyDecision.Action == NativeFamilyPolicyHelper.ActionBlockedNative)
                     {
-                        b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
-                        {
-                            ["source"] = "provenance_guard",
-                            ["severity"] = "warning",
-                            ["code"] = "PROVENANCE_GUARD_PRESERVED",
-                            ["sync_key"] = key,
-                            ["message"] = $"{provReason} Preserving loaded native Revit family '{existingGenerated.Name}'."
-                        });
-                        b.RegisterFamilySymbols(existingGenerated);
-                        RegisterFamilyTypesByDef(b, key, existingGenerated, def);
+                        var allBlockedNames = new List<string>(candidateNames) { existingGenerated.Name };
+                        b.RecordBlockedFamily(key, allBlockedNames);
+                        b.Warnings.Add(NativeFamilyPolicyHelper.BuildNativeCollisionWarning(key, existingGenerated.Name));
                         return new Dictionary<string, object>(StringComparer.Ordinal)
                         {
                             ["key"] = key,
                             ["family_name"] = existingGenerated.Name,
-                            ["tier"] = "provenance_guard_preserved",
-                            ["action"] = "preserved_native_rfa",
+                            ["tier"] = "native_blocked",
+                            ["action"] = NativeFamilyPolicyHelper.ActionBlockedNative,
                             ["hash"] = defHash
                         };
                     }
 
-                    if (trackedFam != null && DoesTrackedFamilyHashMatch(storedHash, defHash))
+                    if (policyDecision.Action == NativeFamilyPolicyHelper.ActionReuseNative)
+                    {
+                        if (string.Equals(policyDecision.WarningCode, NativeFamilyPolicyHelper.CodeProvenanceGuardPreserved, StringComparison.Ordinal))
+                        {
+                            b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                            {
+                                ["source"] = "provenance_guard",
+                                ["severity"] = "warning",
+                                ["code"] = NativeFamilyPolicyHelper.CodeProvenanceGuardPreserved,
+                                ["sync_key"] = key,
+                                ["message"] = $"{policyDecision.Reason} Preserving loaded native Revit family '{existingGenerated.Name}'."
+                            });
+                        }
+
+                        double docUnitsToMm = b.Ctx.ToFeet(1.0) * 304.8;
+                        string firstTypeName = ExtractFirstIrFamilyTypeName(def);
+                        var existingBounds = TryReadRevitFamilyBoundsMm(b.Doc, existingGenerated, firstTypeName);
+                        var incomingBounds = NativeFamilyPolicyHelper.TryExtractIncomingFamilyBoundsMm(def, docUnitsToMm);
+                        var diff = NativeFamilyPolicyHelper.CompareFamilyBounds(existingBounds, incomingBounds);
+                        if (diff != null && diff.ExceedsTolerance)
+                        {
+                            b.Warnings.Add(NativeFamilyPolicyHelper.BuildGeometryDiffWarning(key, existingGenerated.Name, diff));
+                        }
+
+                        b.RegisterFamilySymbols(existingGenerated);
+                        RegisterFamilyTypesByDef(b, key, existingGenerated, def);
+                        var reuseRes = new Dictionary<string, object>(StringComparer.Ordinal)
+                        {
+                            ["key"] = key,
+                            ["family_name"] = existingGenerated.Name,
+                            ["tier"] = "native_reused",
+                            ["action"] = NativeFamilyPolicyHelper.ActionReuseNative,
+                            ["hash"] = defHash
+                        };
+                        if (diff != null)
+                            reuseRes["bbox_diff_mm"] = diff.ToDictionary();
+                        return reuseRes;
+                    }
+
+                    if (policyDecision.WarnOnReplace)
+                    {
+                        b.Warnings.Add(NativeFamilyPolicyHelper.BuildNativeReplaceWarning(key, existingGenerated.Name, isPlan: false));
+                    }
+                    else if (trackedFam != null && DoesTrackedFamilyHashMatch(storedHash, defHash))
                     {
                         b.RegisterFamilySymbols(existingGenerated);
                         RegisterFamilyTypesByDef(b, key, existingGenerated, def);
@@ -1120,6 +1154,27 @@ namespace Bimmux.RevitDaemon
                             ["family_name"] = existingGenerated.Name,
                             ["tier"] = HasAdaptiveSpec(def) ? "tier2_adaptive_cached_doc" : (HasParametricForms(def) ? "tier2_cached_doc" : "tier3_cached_doc"),
                             ["action"] = "noop",
+                            ["hash"] = defHash
+                        };
+                    }
+                }
+
+                // TIER 1 (disk file): load studio library .rfa from disk when no unowned native family blocked it
+                if (tier == "library_file" && hasLibraryFile)
+                {
+                    b.Doc.LoadFamily(libraryPath, new BimmuxFamilyLoadOptions(overwriteTypeParams), out activeFamily);
+                    if (activeFamily == null)
+                        activeFamily = FindLoadedFamilyByName(b.Doc, Path.GetFileNameWithoutExtension(libraryPath));
+                    if (activeFamily != null)
+                    {
+                        b.RegisterFamilySymbols(activeFamily);
+                        EnsureLibraryFamilyTypesAndRegister(b, key, activeFamily, def, resolve, overwriteTypeParams);
+                        return new Dictionary<string, object>(StringComparer.Ordinal)
+                        {
+                            ["key"] = key,
+                            ["family_name"] = activeFamily.Name,
+                            ["tier"] = "tier1_library",
+                            ["action"] = "loaded_library",
                             ["hash"] = defHash
                         };
                     }
@@ -1241,11 +1296,12 @@ namespace Bimmux.RevitDaemon
                 // parameters (Type Comments, Fire Rating, Keynote, Cost); now selectively sync IR-owned type params.
                 SyncIrOwnedTypeParametersOnLoadedFamily(b, activeFamily, def, key);
 
-                // Tag hash with tier prefix so Provenance Guard distinguishes native/tier2 parametric vs tier3 baked
+                // Tag hash with tier prefix and record explicit bimmux ownership provenance (BimmuxOwnershipSchema)
                 string hashPrefix = (resolvedTier != null && resolvedTier.StartsWith("tier3", StringComparison.OrdinalIgnoreCase))
                     ? "tier3:"
                     : "tier2:";
-                ElementTracker.Write(activeFamily, FamilyTrackKeyPrefix + key, sourceId, hashPrefix + defHash);
+                ElementTracker.Write(activeFamily, FamilyTrackKeyPrefix + key, sourceId, hashPrefix + defHash, ElementTracker.OriginOwnerBimmuxCreated);
+                MarkBimmuxOwnedFamilySymbols(b.Doc, activeFamily);
                 b.RegisterFamilySymbols(activeFamily);
                 RegisterFamilyTypesByDef(b, key, activeFamily, def);
 
@@ -1279,6 +1335,199 @@ namespace Bimmux.RevitDaemon
                     ["error"] = ex.Message
                 };
             }
+        }
+
+        internal static bool IsBimmuxOwnedFamily(Document doc, Family family)
+        {
+            if (family == null || !family.IsValidObject)
+                return false;
+
+            string familyOwner = null;
+            string trackedSyncKey = null;
+            try { familyOwner = ElementTracker.TryReadOriginOwner(family); } catch { }
+            try { trackedSyncKey = ElementTracker.TryRead(family)?.SyncKey; } catch { }
+
+            var symbolOwners = new List<string>();
+            var symbolComments = new List<string>();
+            if (doc != null)
+            {
+                try
+                {
+                    foreach (var sid in family.GetFamilySymbolIds())
+                    {
+                        if (doc.GetElement(sid) is FamilySymbol sym && sym.IsValidObject)
+                        {
+                            try
+                            {
+                                string so = ElementTracker.TryReadOriginOwner(sym);
+                                if (!string.IsNullOrWhiteSpace(so))
+                                    symbolOwners.Add(so);
+                            }
+                            catch { }
+                            try
+                            {
+                                string tc = sym.get_Parameter(BuiltInParameter.ALL_MODEL_TYPE_COMMENTS)?.AsString();
+                                if (!string.IsNullOrWhiteSpace(tc))
+                                    symbolComments.Add(tc);
+                            }
+                            catch { }
+                        }
+                    }
+                }
+                catch { }
+            }
+
+            return NativeFamilyPolicyHelper.IsBimmuxOwnedFamily(familyOwner, symbolOwners, symbolComments, trackedSyncKey);
+        }
+
+        internal static void MarkBimmuxOwnedFamilySymbols(Document doc, Family family)
+        {
+            if (doc == null || family == null || !family.IsValidObject)
+                return;
+            try
+            {
+                foreach (var sid in family.GetFamilySymbolIds())
+                {
+                    if (doc.GetElement(sid) is FamilySymbol sym && sym.IsValidObject)
+                        MarkBimmuxOwnedElementType(sym);
+                }
+            }
+            catch { }
+        }
+
+        internal static Family FindExistingLoadedFamily(Document doc, IEnumerable<string> candidateNames)
+        {
+            if (doc == null || candidateNames == null)
+                return null;
+            var wanted = candidateNames
+                .Where(n => !string.IsNullOrWhiteSpace(n))
+                .Select(n => n.Trim())
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+            if (wanted.Count == 0)
+                return null;
+
+            var byName = new Dictionary<string, Family>(StringComparer.OrdinalIgnoreCase);
+            foreach (var f in new FilteredElementCollector(doc).OfClass(typeof(Family)).Cast<Family>())
+            {
+                if (!string.IsNullOrEmpty(f.Name) && !byName.ContainsKey(f.Name))
+                    byName[f.Name] = f;
+            }
+            foreach (var name in wanted)
+            {
+                if (byName.TryGetValue(name, out var found))
+                    return found;
+            }
+            return null;
+        }
+
+        internal static string ExtractFirstIrFamilyTypeName(Dictionary<string, object> def)
+        {
+            if (def != null && def.TryGetValue("types", out var tObj) && tObj is IList<object> tList)
+            {
+                foreach (var item in tList.OfType<Dictionary<string, object>>())
+                {
+                    string n = JsonCodec.GetString(item, "name")?.Trim();
+                    if (!string.IsNullOrEmpty(n))
+                        return n;
+                }
+            }
+            return null;
+        }
+
+        internal static FamilyBoundsMm TryReadRevitFamilyBoundsMm(Document doc, Family family, string preferredTypeName = null)
+        {
+            if (doc == null || family == null || !family.IsValidObject)
+                return null;
+            try
+            {
+                var symbols = family.GetFamilySymbolIds()
+                    .Select(id => doc.GetElement(id) as FamilySymbol)
+                    .Where(s => s != null && s.IsValidObject)
+                    .ToList();
+                if (symbols.Count == 0)
+                    return null;
+
+                FamilySymbol targetSym = !string.IsNullOrWhiteSpace(preferredTypeName)
+                    ? (symbols.FirstOrDefault(s => string.Equals(s.Name, preferredTypeName.Trim(), StringComparison.OrdinalIgnoreCase)) ?? symbols[0])
+                    : symbols[0];
+
+                var opt = new Options { DetailLevel = ViewDetailLevel.Fine, IncludeNonVisibleObjects = false };
+                var geom = targetSym.get_Geometry(opt);
+                var bounds = ExtractBoundsMmFromGeometry(geom, Transform.Identity);
+                if (bounds != null)
+                    return bounds;
+
+                // Fallback: inspect an existing placed instance of this symbol transformed back to family local coordinates
+                var placed = new FilteredElementCollector(doc)
+                    .OfClass(typeof(FamilyInstance))
+                    .Cast<FamilyInstance>()
+                    .FirstOrDefault(fi => fi.Symbol != null && fi.Symbol.Id == targetSym.Id);
+                if (placed != null)
+                {
+                    var inv = placed.GetTransform().Inverse;
+                    var instGeom = placed.get_Geometry(opt);
+                    return ExtractBoundsMmFromGeometry(instGeom, inv);
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        private static FamilyBoundsMm ExtractBoundsMmFromGeometry(GeometryElement geom, Transform toLocal)
+        {
+            if (geom == null)
+                return null;
+
+            double minX = double.MaxValue, minY = double.MaxValue, minZ = double.MaxValue;
+            double maxX = double.MinValue, maxY = double.MinValue, maxZ = double.MinValue;
+            bool hasAny = false;
+
+            void AddPoint(XYZ pt)
+            {
+                if (pt == null) return;
+                var lp = toLocal != null ? toLocal.OfPoint(pt) : pt;
+                double x = lp.X * 304.8;
+                double y = lp.Y * 304.8;
+                double z = lp.Z * 304.8;
+                if (x < minX) minX = x;
+                if (y < minY) minY = y;
+                if (z < minZ) minZ = z;
+                if (x > maxX) maxX = x;
+                if (y > maxY) maxY = y;
+                if (z > maxZ) maxZ = z;
+                hasAny = true;
+            }
+
+            void VisitGeometry(GeometryElement ge, Transform currentTx)
+            {
+                if (ge == null) return;
+                foreach (GeometryObject obj in ge)
+                {
+                    if (obj is Solid solid && solid.Volume > 1e-9)
+                    {
+                        foreach (Edge edge in solid.Edges)
+                        {
+                            foreach (XYZ p in edge.Tessellate())
+                                AddPoint(currentTx.OfPoint(p));
+                        }
+                    }
+                    else if (obj is Mesh mesh && mesh.Vertices != null && mesh.Vertices.Count > 0)
+                    {
+                        foreach (XYZ p in mesh.Vertices)
+                            AddPoint(currentTx.OfPoint(p));
+                    }
+                    else if (obj is GeometryInstance gi)
+                    {
+                        var subGeom = gi.GetSymbolGeometry();
+                        var nextTx = currentTx.Multiply(gi.Transform);
+                        VisitGeometry(subGeom, nextTx);
+                    }
+                }
+            }
+
+            VisitGeometry(geom, Transform.Identity);
+            return hasAny ? new FamilyBoundsMm(minX, minY, minZ, maxX, maxY, maxZ) : null;
         }
 
         private static Family FindLoadedFamilyByName(Document doc, string name)

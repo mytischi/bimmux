@@ -82,6 +82,7 @@ fn run(cli: &Cli, json_mode: bool) -> Result<u8, CliError> {
             no_auto_map,
             only,
             shared_params,
+            families,
         } => cmd_sync::run_plan(
             cli,
             input.as_deref(),
@@ -93,6 +94,7 @@ fn run(cli: &Cli, json_mode: bool) -> Result<u8, CliError> {
             *no_auto_map,
             only,
             shared_params.as_deref(),
+            *families,
             json_mode,
         ),
         Commands::Apply {
@@ -108,6 +110,8 @@ fn run(cli: &Cli, json_mode: bool) -> Result<u8, CliError> {
             batch_seconds,
             only,
             shared_params,
+            families,
+            allow_lossy,
         } => cmd_sync::run_apply(
             cli,
             input.as_deref(),
@@ -122,6 +126,8 @@ fn run(cli: &Cli, json_mode: bool) -> Result<u8, CliError> {
             *batch_seconds,
             only,
             shared_params.as_deref(),
+            *families,
+            *allow_lossy,
             json_mode,
         ),
         Commands::Verify(v) => cmd_verify::run_verify(cli, v, json_mode),

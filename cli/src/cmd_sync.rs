@@ -2,7 +2,7 @@
 //! `ping`, `info`, `doctor`, and out-of-band IR RPC payload preparation.
 
 use crate::apply_batches;
-use crate::cli_args::{CaptureArgs, Cli, PullArgs};
+use crate::cli_args::{CaptureArgs, Cli, FamilyPolicy, PullArgs};
 use crate::errors::{
     CliError, EXIT_INTERNAL, EXIT_OK, EXIT_PARTIAL, EXIT_REVIT_API, EXIT_VALIDATION_OR_DIFF,
 };
@@ -847,6 +847,7 @@ pub fn run_plan(
     no_auto_map: bool,
     only: &[String],
     shared_params: Option<&Path>,
+    families: FamilyPolicy,
     json_mode: bool,
 ) -> Result<u8, CliError> {
     let mut loaded = ir::load_ir(input)?;
@@ -872,6 +873,8 @@ pub fn run_plan(
         None
     };
 
+    let client_lossy = bimmux_ir::summarize_lossy_elements(&loaded.doc);
+
     let target = pipe::resolve_target(cli.target.as_deref())?;
     let ir_ver_warn = update::check_ir_source_version(
         &loaded.doc,
@@ -882,6 +885,10 @@ pub fn run_plan(
     base_params.insert("prune".into(), Value::Bool(prune));
     base_params.insert("fallback_types".into(), Value::Bool(fallback_types));
     base_params.insert("apply_annotations".into(), Value::Bool(!no_annotations));
+    base_params.insert(
+        "family_policy".into(),
+        Value::String(families.as_str().to_string()),
+    );
     base_params.insert(
         "expected_doc".into(),
         Value::String(cli.doc.as_deref().unwrap_or("").to_string()),
@@ -899,9 +906,12 @@ pub fn run_plan(
         }
     }
     let mut resp = call_plan(&target.meta.pipe_name, &loaded.doc, base_params, 35000)?;
-    if let Some(ref outcome) = only_outcome {
-        if let Some(res_obj) = resp.get_mut("result").and_then(Value::as_object_mut) {
+    if let Some(res_obj) = resp.get_mut("result").and_then(Value::as_object_mut) {
+        if let Some(ref outcome) = only_outcome {
             res_obj.insert("only_filter".into(), outcome.summary_json.clone());
+        }
+        if !res_obj.contains_key("lossy_summary") && !client_lossy.is_empty() {
+            res_obj.insert("lossy_summary".into(), client_lossy.to_json());
         }
     }
     if let Some(ref w) = ir_ver_warn {
@@ -909,7 +919,14 @@ pub fn run_plan(
     }
     let res = &resp["result"];
     if json_mode {
-        println!("{}", serde_json::to_string(&resp).unwrap());
+        let serialized = serde_json::to_string(&resp).map_err(|e| {
+            CliError::new(
+                EXIT_INTERNAL,
+                "SERIALIZATION_ERROR",
+                format!("Failed serializing plan response: {}", e),
+            )
+        })?;
+        println!("{}", serialized);
     } else {
         if let Some(ref w) = ir_ver_warn {
             eprintln!("Warning [{}]: {} {}", w.code, w.message, w.hint);
@@ -947,6 +964,8 @@ pub fn run_apply(
     batch_seconds: u64,
     only: &[String],
     shared_params: Option<&Path>,
+    families: FamilyPolicy,
+    allow_lossy: bool,
     json_mode: bool,
 ) -> Result<u8, CliError> {
     let effective_timeout_ms = timeout_ms.max(1000);
@@ -987,6 +1006,11 @@ pub fn run_apply(
     base_params.insert("fallback_types".into(), Value::Bool(fallback_types));
     base_params.insert("apply_annotations".into(), Value::Bool(!no_annotations));
     base_params.insert("apply_colors".into(), Value::Bool(colors));
+    base_params.insert(
+        "family_policy".into(),
+        Value::String(families.as_str().to_string()),
+    );
+    base_params.insert("allow_lossy".into(), Value::Bool(allow_lossy));
     base_params.insert("base_dir".into(), Value::String(loaded.base_dir));
     base_params.insert(
         "expected_doc".into(),
@@ -1022,7 +1046,14 @@ pub fn run_apply(
     }
     let res = &resp["result"];
     if json_mode {
-        println!("{}", serde_json::to_string(&resp).unwrap());
+        let serialized = serde_json::to_string(&resp).map_err(|e| {
+            CliError::new(
+                EXIT_INTERNAL,
+                "SERIALIZATION_ERROR",
+                format!("Failed serializing apply response: {}", e),
+            )
+        })?;
+        println!("{}", serialized);
     } else {
         print_apply_human(
             res,
@@ -1112,6 +1143,71 @@ pub fn run_capture(cli: &Cli, c: &CaptureArgs, json_mode: bool) -> Result<u8, Cl
     Ok(EXIT_OK)
 }
 
+pub(crate) fn format_plan_lossy_line(res: &Value) -> Option<String> {
+    res.get("lossy_summary")
+        .and_then(bimmux_ir::format_lossy_summary_line)
+}
+
+pub(crate) fn format_plan_family_actions_lines(res: &Value) -> Vec<String> {
+    let Some(arr) = res.get("family_actions").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    if arr.is_empty() {
+        return Vec::new();
+    }
+    let mut lines = Vec::with_capacity(arr.len() + 2);
+    lines.push(format!("  Families ({}):", arr.len()));
+    lines.push(format!(
+        "    {:<30} {:<15} {:>9}  {}",
+        "family", "action", "instances", "bbox_diff_mm"
+    ));
+    for item in arr {
+        let family = item
+            .get("family")
+            .and_then(Value::as_str)
+            .unwrap_or("?");
+        let action = item
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("?");
+        let count = item
+            .get("instance_count")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let diff_str = match item.get("bbox_diff_mm") {
+            Some(Value::Object(d)) => {
+                let dx = d.get("dx_mm").and_then(Value::as_f64).unwrap_or(0.0);
+                let dy = d.get("dy_mm").and_then(Value::as_f64).unwrap_or(0.0);
+                let dz = d.get("dz_mm").and_then(Value::as_f64).unwrap_or(0.0);
+                let orig = d
+                    .get("origin_delta_mm")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0);
+                let swapped = if d.get("orientation_swapped").and_then(Value::as_bool) == Some(true)
+                {
+                    " [rotated]"
+                } else {
+                    ""
+                };
+                format!(
+                    "dx={:.1}, dy={:.1}, dz={:.1}, origin={:.1}{}",
+                    dx, dy, dz, orig, swapped
+                )
+            }
+            Some(Value::Number(n)) => n
+                .as_f64()
+                .map(|v| format!("{:.1}", v))
+                .unwrap_or_else(|| "-".to_string()),
+            _ => "-".to_string(),
+        };
+        lines.push(format!(
+            "    {:<30} {:<15} {:>9}  {}",
+            family, action, count, diff_str
+        ));
+    }
+    lines
+}
+
 pub(crate) fn print_plan_human(res: &Value, latency_ms: f64) {
     let s = &res["summary"];
     println!(
@@ -1125,6 +1221,12 @@ pub(crate) fn print_plan_human(res: &Value, latency_ms: f64) {
         s["noop"].as_u64().unwrap_or(0),
         s["total"].as_u64().unwrap_or(0),
     );
+    if let Some(lossy_line) = format_plan_lossy_line(res) {
+        println!("  {}", lossy_line);
+    }
+    for line in format_plan_family_actions_lines(res) {
+        println!("{}", line);
+    }
     if let Some(changes) = res["changes"].as_array() {
         for c in changes {
             let act = c["action"].as_str().unwrap_or("");
@@ -2564,8 +2666,22 @@ mod tests {
         let cli = Cli::try_parse_from(["bimmux", "--target", "pid:0", "ping"]).unwrap();
         let apply = || {
             run_apply(
-                &cli, Some(&ir_path), false, false, false, false, false, &[], true, 1000, 0, &[],
-                None, true,
+                &cli,
+                Some(&ir_path),
+                false,
+                false,
+                false,
+                false,
+                false,
+                &[],
+                true,
+                1000,
+                0,
+                &[],
+                None,
+                FamilyPolicy::Existing,
+                false,
+                true,
             )
             .unwrap_err()
         };
@@ -3249,5 +3365,107 @@ mod tests {
         assert!(lines[1].contains("[OK]") && lines[1].contains("PID 102"));
         assert!(lines[2].contains("[WARN]") && lines[2].contains("PID 103"));
         assert!(lines[3].contains("[ERROR]") && lines[3].contains("PID 104"));
+    }
+
+    #[test]
+    fn arc241_arc244_cli_flags_and_plan_human_formatting() {
+        use crate::cli_args::{Commands, FamilyPolicy};
+        use clap::Parser;
+
+        // Default --families is existing on plan and apply; --allow-lossy defaults to false
+        let p_def = Cli::try_parse_from(["bimmux", "plan", "sample.ir.json"]).unwrap();
+        match p_def.command {
+            Commands::Plan { families, .. } => assert_eq!(families, FamilyPolicy::Existing),
+            _ => panic!("expected Plan"),
+        }
+        let a_def = Cli::try_parse_from(["bimmux", "apply", "sample.ir.json"]).unwrap();
+        match a_def.command {
+            Commands::Apply {
+                families,
+                allow_lossy,
+                ..
+            } => {
+                assert_eq!(families, FamilyPolicy::Existing);
+                assert!(!allow_lossy);
+            }
+            _ => panic!("expected Apply"),
+        }
+
+        // Explicit --families new / replace and --allow-lossy
+        let p_new =
+            Cli::try_parse_from(["bimmux", "plan", "sample.ir.json", "--families", "new"]).unwrap();
+        match p_new.command {
+            Commands::Plan { families, .. } => assert_eq!(families, FamilyPolicy::New),
+            _ => panic!("expected Plan"),
+        }
+        let a_rep = Cli::try_parse_from([
+            "bimmux",
+            "apply",
+            "sample.ir.json",
+            "--families",
+            "replace",
+            "--allow-lossy",
+        ])
+        .unwrap();
+        match a_rep.command {
+            Commands::Apply {
+                families,
+                allow_lossy,
+                ..
+            } => {
+                assert_eq!(families, FamilyPolicy::Replace);
+                assert!(allow_lossy);
+            }
+            _ => panic!("expected Apply"),
+        }
+
+        // Invalid --families value rejected by clap
+        assert!(
+            Cli::try_parse_from(["bimmux", "apply", "sample.ir.json", "--families", "invalid"])
+                .is_err()
+        );
+
+        // Plan human formatting for lossy_summary and family_actions
+        let plan_res = json!({
+            "lossy_summary": {
+                "count": 12,
+                "by_reason": {
+                    "curtain_mullion_override": 8,
+                    "form_curve_tessellated": 4
+                }
+            },
+            "family_actions": [
+                {
+                    "family": "Pilaster_A",
+                    "action": "reuse_native",
+                    "instance_count": 4,
+                    "bbox_diff_mm": {
+                        "dx_mm": 12.5,
+                        "dy_mm": 0.0,
+                        "dz_mm": 8.0,
+                        "origin_delta_mm": 6.2,
+                        "orientation_swapped": false
+                    }
+                },
+                {
+                    "family": "CW_Standard",
+                    "action": "create_new",
+                    "instance_count": 2
+                }
+            ]
+        });
+
+        let lossy_line = format_plan_lossy_line(&plan_res).expect("lossy line");
+        assert_eq!(
+            lossy_line,
+            "Lossy: 12 element(s) simplified (8 curtain_mullion_override, 4 form_curve_tessellated)"
+        );
+
+        let fam_lines = format_plan_family_actions_lines(&plan_res);
+        assert_eq!(fam_lines.len(), 4);
+        assert!(fam_lines[0].contains("Families (2)"));
+        assert!(fam_lines[2].contains("Pilaster_A") && fam_lines[2].contains("reuse_native"));
+        assert!(fam_lines[2].contains("dx=12.5, dy=0.0, dz=8.0, origin=6.2"));
+        assert!(fam_lines[3].contains("CW_Standard") && fam_lines[3].contains("create_new"));
     }
 }

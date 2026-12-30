@@ -345,6 +345,7 @@ pub fn validate_and_enrich_ir(doc: &mut Value) -> Result<(), CliError> {
 
         // Fast client-side pre-flight geometry validation (catches common agent errors in <1 ms before hitting Revit)
         preflight_validate_element(idx, &sync_key, &kind, el, to_mm)?;
+        crate::lossy::validate_element_lossy(idx, &sync_key, el)?;
 
         let has_valid_hash = el
             .get("content_hash")

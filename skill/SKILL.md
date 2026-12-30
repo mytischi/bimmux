@@ -118,7 +118,7 @@ python gen_patch.py | bimmux clash --base frozen.ir.json --incremental - --catal
 ```powershell
 python gen.py `
   | bimmux audit - --profile bim-ready --prev prev.ir.json --report audit.json --fail-on fail `
-  | bimmux --target 2026 --doc MyModel plan - --fallback-types --json
+  | bimmux --target 2026 --doc MyModel plan - --fallback-types --families existing --json
 bimmux render out.ir.json --compare prev.ir.json --clash --view iso --size 1600x1000 --out preview_iso.png
 bimmux clash out.ir.json --catalog catalog.json --fail-on-clash --json
 ```
@@ -162,6 +162,18 @@ Levels, grids, and Project Base Point:
 - When the document's Project Base Point has a non-zero shift or rotation, `plan` and `apply` warn with `PROJECT_BASE_POINT_SHIFTED` and name the input IR's `origin` (`internal` vs `project_base`). `plan` also warns with `LEVEL_ELEVATION_CONSTANT_SHIFT` when IR levels differ from same-named Revit levels by a constant value. Zero shift produces no extra messages.
 
 `--prune` never deletes loaded families or native Revit elements adopted into bimmux (`origin_owner = adopted_native`): adopted native elements missing from the file are kept and reported with a `PRUNE_SKIPPED_ADOPTED_NATIVE` warning (elements adopted before ownership tracking was added have no owner record and can still be deleted). Without `--only`, `--prune` deletes every other tracked element of the same `source.id` that is missing from the file: **never use `--prune` without `--only` on a partial IR** (one floor, a few changed elements).
+
+Native family protection (`--families`) and lossy simplification gate (`--allow-lossy`):
+- `plan` and `apply` accept `--families <existing|new|replace>` (default `existing`):
+  - `existing` (default): reuses any existing Revit family without bimmux ownership provenance as-is (never regenerates or reloads `.rfa`, even for parametric incoming `family_definitions`), compares existing vs incoming bounding box/origin, and warns with `NATIVE_FAMILY_GEOMETRY_DIFF` (`dx_mm`, `dy_mm`, `dz_mm`, `origin_delta_mm`) if delta > 5 mm. Bimmux-owned families update normally; missing families are created.
+  - `new`: skips/blocks any unowned native family name collision with `NATIVE_FAMILY_COLLISION` instead of overwriting or reusing it.
+  - `replace`: explicit opt-in to overwrite even unowned existing native families (logged with `NATIVE_FAMILY_REPLACED` in `plan` and `apply`).
+- `plan` emits a `family_actions` table (`reuse_native`, `create_new`, `update_owned`, `replace_native`, `blocked_native`, `instance_count`, `bbox_diff_mm`) and a `Lossy:` summary line (`lossy_summary`, grouped by reason) whenever elements carry `lossy` or `extensions.lossy`.
+- `apply` blocks **before the first Revit write/transaction** with `REVIT_LOSSY_BLOCKED` (exit `2`) when any targeted create/update element is marked `lossy`, unless `--allow-lossy` is explicitly passed:
+  ```powershell
+  bimmux --target 2026 --doc MyModel plan model.ir.json --families existing
+  bimmux --target 2026 --doc MyModel apply model.ir.json --families existing --allow-lossy
+  ```
 
 **Storefronts with doors.** Model a storefront as a curtain wall and put each door in a cell of its grid, not as one big family:
 - Python: `scene.add_storefront(sync_key, start, end, level, columns, rows, doors=[{"column": 1, "row": 0, "hinge": "start", "swing": "left"}], mullion_parameters={...}, panel_parameters={...}, panel_parameters_by_type={...})`. `columns` and `rows` are cell sizes between mullion axes.

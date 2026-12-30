@@ -19,9 +19,11 @@ namespace Bimmux.RevitDaemon
             bool applyAnnotations,
             IList<string> onlyPatterns = null,
             IList<string> unmatchedIrOnlyPatterns = null,
-            string sharedParamsPath = null)
+            string sharedParamsPath = null,
+            string familyPolicy = NativeFamilyPolicyHelper.PolicyExisting)
         {
             ValidateSchemaVersion(ir);
+            string normalizedFamilyPolicy = NativeFamilyPolicyHelper.NormalizePolicyOrThrow(familyPolicy);
             var elements = ExtractElements(ir);
             var sortedElements = SortElementsTopologically(elements);
             var sourceObj = JsonCodec.GetObject(ir, "source");
@@ -45,15 +47,6 @@ namespace Bimmux.RevitDaemon
                     if (!string.IsNullOrEmpty(lvlName)) existingLevels.Add(lvlName);
                     var sk = JsonCodec.GetString(el, "sync_key");
                     if (!string.IsNullOrEmpty(sk)) existingLevels.Add(sk);
-                }
-                else if (string.Equals(elKind, "component_family", StringComparison.OrdinalIgnoreCase))
-                {
-                    var fn = JsonCodec.GetString(el, "family_name") ?? JsonCodec.GetString(el, "name") ?? JsonCodec.GetString(el, "sync_key");
-                    if (!string.IsNullOrWhiteSpace(fn))
-                    {
-                        pendingFamilies.Add(fn.Trim());
-                        pendingFamilies.Add(BimBuilder.SanitizeFamilyName(fn));
-                    }
                 }
             }
 
@@ -91,39 +84,211 @@ namespace Bimmux.RevitDaemon
                 }
             }
 
+            var planCtx = new CoordContext(doc, ir);
+            double planUnitsToMm = planCtx.ToFeet(1.0) * 304.8;
+
+            var loadedFamiliesByName = new Dictionary<string, Family>(StringComparer.OrdinalIgnoreCase);
+            foreach (var f in new FilteredElementCollector(doc).OfClass(typeof(Family)).Cast<Family>())
+            {
+                if (!string.IsNullOrEmpty(f.Name) && !loadedFamiliesByName.ContainsKey(f.Name))
+                    loadedFamiliesByName[f.Name] = f;
+            }
+
+            Family LookupLoadedFamily(IEnumerable<string> candidateNames)
+            {
+                foreach (var cname in candidateNames)
+                {
+                    if (loadedFamiliesByName.TryGetValue(cname, out var found))
+                        return found;
+                }
+                return null;
+            }
+
             var familyPlan = new List<object>();
+            var familyActions = new List<object>();
             var pendingFamilyRefs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var blockedFamilyRefs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var blockedFamilyNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var seenFamilyActionNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            void RecordPlanBlockedFamily(string famRef, IEnumerable<string> names)
+            {
+                if (!string.IsNullOrWhiteSpace(famRef))
+                    blockedFamilyRefs.Add(famRef.Trim());
+                if (names != null)
+                {
+                    foreach (var n in names)
+                    {
+                        if (string.IsNullOrWhiteSpace(n)) continue;
+                        string trimmed = n.Trim();
+                        blockedFamilyNames.Add(trimmed);
+                        string sanitized = BimBuilder.SanitizeFamilyName(trimmed);
+                        if (!string.IsNullOrEmpty(sanitized))
+                            blockedFamilyNames.Add(sanitized);
+                    }
+                }
+            }
+
             if (ir.TryGetValue("family_definitions", out var famPlanObj) && famPlanObj is IList<object> famPlanList)
             {
-                var loadedFamNames = new HashSet<string>(
-                    new FilteredElementCollector(doc).OfClass(typeof(Family)).Cast<Family>().Select(f => f.Name),
-                    StringComparer.OrdinalIgnoreCase);
                 string revitVer = doc?.Application?.VersionNumber ?? "2024";
                 foreach (var fd in BimBuilder.SortFamilyDefinitionsTopologically(famPlanList.OfType<Dictionary<string, object>>().ToList()))
                 {
                     var fk = JsonCodec.GetString(fd, "key", string.Empty)?.Trim() ?? string.Empty;
                     var fn = JsonCodec.GetString(fd, "name")?.Trim() ?? fk;
-                    if (!string.IsNullOrEmpty(fk)) pendingFamilyRefs.Add(fk);
-                    if (!string.IsNullOrEmpty(fn))
-                    {
-                        pendingFamilies.Add(fn);
-                        pendingFamilies.Add(BimBuilder.SanitizeFamilyName(fn));
-                    }
+                    var famSanitized = BimBuilder.SanitizeFamilyName(fn);
                     var resolve = JsonCodec.GetObject(fd, "resolve");
                     var tf = JsonCodec.GetString(resolve, "target_family");
                     var lp = JsonCodec.GetString(resolve, "library_path");
+                    string resolvedLp = !string.IsNullOrWhiteSpace(lp) ? Environment.ExpandEnvironmentVariables(lp.Trim()) : null;
                     string defHash = BimBuilder.ComputeFamilyDefinitionHash(fd);
                     string cachePath = BimBuilder.ResolveRfaCachePath(revitVer, defHash);
-                    bool loaded = !string.IsNullOrWhiteSpace(tf) && loadedFamNames.Contains(tf.Trim());
-                    bool hasLib = !string.IsNullOrWhiteSpace(lp) && System.IO.File.Exists(Environment.ExpandEnvironmentVariables(lp.Trim()));
+                    bool explicitLibraryLoaded = !string.IsNullOrWhiteSpace(tf) && loadedFamiliesByName.ContainsKey(tf.Trim());
+                    bool hasLib = !string.IsNullOrWhiteSpace(resolvedLp) && System.IO.File.Exists(resolvedLp);
                     bool hasCache = System.IO.File.Exists(cachePath);
+
+                    var candidateNames = NativeFamilyPolicyHelper.CollectCandidateFamilyNames(fn, famSanitized, tf, resolvedLp);
+                    Family existingLoadedFam = LookupLoadedFamily(candidateNames);
+
+                    string storedHash = existingLoadedFam != null ? ElementTracker.TryRead(existingLoadedFam)?.ContentHash : null;
+                    bool isOwned = existingLoadedFam != null && BimBuilder.IsBimmuxOwnedFamily(doc, existingLoadedFam);
+                    var policyDecision = explicitLibraryLoaded
+                        ? new FamilyPolicyDecision
+                        {
+                            Policy = normalizedFamilyPolicy,
+                            Action = NativeFamilyPolicyHelper.ActionReuseNative,
+                            AllowCompileAndLoad = false,
+                            ReuseExisting = true
+                        }
+                        : NativeFamilyPolicyHelper.EvaluateFamilyPolicy(
+                            normalizedFamilyPolicy,
+                            existingLoadedFam != null,
+                            isOwned,
+                            fd,
+                            storedHash);
+
+                    int instanceCount = NativeFamilyPolicyHelper.CountFamilyDefinitionInstances(elements, fk, fn, tf);
+                    FamilyGeometryDiff bboxDiff = null;
+                    bool? unchangedOwned = null;
+
+                    if (policyDecision.Action == NativeFamilyPolicyHelper.ActionReuseNative && existingLoadedFam != null)
+                    {
+                        var existingBounds = BimBuilder.TryReadRevitFamilyBoundsMm(doc, existingLoadedFam, BimBuilder.ExtractFirstIrFamilyTypeName(fd));
+                        var incomingBounds = NativeFamilyPolicyHelper.TryExtractIncomingFamilyBoundsMm(fd, planUnitsToMm);
+                        bboxDiff = NativeFamilyPolicyHelper.CompareFamilyBounds(existingBounds, incomingBounds);
+                        if (bboxDiff != null && bboxDiff.ExceedsTolerance)
+                        {
+                            planWarnings.Add(NativeFamilyPolicyHelper.BuildGeometryDiffWarning(fk, existingLoadedFam.Name, bboxDiff));
+                        }
+                    }
+                    else if (policyDecision.Action == NativeFamilyPolicyHelper.ActionBlockedNative)
+                    {
+                        var allBlockedNames = new List<string>(candidateNames);
+                        if (existingLoadedFam != null) allBlockedNames.Add(existingLoadedFam.Name);
+                        RecordPlanBlockedFamily(fk, allBlockedNames);
+                        planWarnings.Add(NativeFamilyPolicyHelper.BuildNativeCollisionWarning(fk, existingLoadedFam?.Name ?? famSanitized));
+                    }
+                    else if (policyDecision.Action == NativeFamilyPolicyHelper.ActionReplaceNative)
+                    {
+                        planWarnings.Add(NativeFamilyPolicyHelper.BuildNativeReplaceWarning(fk, existingLoadedFam?.Name ?? famSanitized, isPlan: true));
+                    }
+                    else if (policyDecision.Action == NativeFamilyPolicyHelper.ActionUpdateOwned)
+                    {
+                        unchangedOwned = BimBuilder.DoesTrackedFamilyHashMatch(storedHash, defHash);
+                    }
+
+                    if (policyDecision.Action != NativeFamilyPolicyHelper.ActionBlockedNative)
+                    {
+                        if (!string.IsNullOrEmpty(fk)) pendingFamilyRefs.Add(fk);
+                        foreach (var cname in candidateNames)
+                            pendingFamilies.Add(cname);
+                    }
+
+                    string displayFamName = existingLoadedFam?.Name ?? famSanitized;
+                    seenFamilyActionNames.Add(displayFamName);
+                    familyActions.Add(NativeFamilyPolicyHelper.BuildFamilyActionEntry(
+                        displayFamName,
+                        fk,
+                        policyDecision.Action,
+                        instanceCount,
+                        bboxDiff,
+                        normalizedFamilyPolicy,
+                        unchangedOwned));
+
                     familyPlan.Add(new Dictionary<string, object>(StringComparer.Ordinal)
                     {
                         ["key"] = fk,
                         ["name"] = fn,
-                        ["tier"] = BimBuilder.PlanFamilyResolutionTier(fd, loaded, hasLib, hasCache),
+                        ["tier"] = BimBuilder.PlanFamilyResolutionTier(fd, explicitLibraryLoaded, hasLib, hasCache),
+                        ["action"] = policyDecision.Action,
                         ["hash"] = defHash
                     });
+                }
+            }
+
+            // Also evaluate inline kind="component_family" elements against the same native family protection policy
+            foreach (var compEl in elements.Where(e => string.Equals(JsonCodec.GetString(e, "kind"), "component_family", StringComparison.OrdinalIgnoreCase)))
+            {
+                string compSk = JsonCodec.GetString(compEl, "sync_key", string.Empty) ?? string.Empty;
+                string rawFn = JsonCodec.GetString(compEl, "family_name") ?? JsonCodec.GetString(compEl, "name") ?? compSk;
+                string famSanitized = BimBuilder.SanitizeFamilyName(rawFn);
+                var compCandidates = NativeFamilyPolicyHelper.CollectCandidateFamilyNames(rawFn, famSanitized);
+                Family existingLoadedFam = LookupLoadedFamily(compCandidates);
+
+                string storedHash = existingLoadedFam != null ? ElementTracker.TryRead(existingLoadedFam)?.ContentHash : null;
+                bool isOwned = existingLoadedFam != null && BimBuilder.IsBimmuxOwnedFamily(doc, existingLoadedFam);
+                var policyDecision = NativeFamilyPolicyHelper.EvaluateFamilyPolicy(
+                    normalizedFamilyPolicy,
+                    existingLoadedFam != null,
+                    isOwned,
+                    def: null,
+                    existingTrackedHash: storedHash);
+
+                FamilyGeometryDiff bboxDiff = null;
+                if (policyDecision.Action == NativeFamilyPolicyHelper.ActionReuseNative && existingLoadedFam != null)
+                {
+                    var existingBounds = BimBuilder.TryReadRevitFamilyBoundsMm(doc, existingLoadedFam, JsonCodec.GetString(compEl, "type_name")?.Trim());
+                    var incomingBounds = NativeFamilyPolicyHelper.TryExtractElementBoundsMm(compEl, planUnitsToMm);
+                    bboxDiff = NativeFamilyPolicyHelper.CompareFamilyBounds(existingBounds, incomingBounds);
+                    if (bboxDiff != null && bboxDiff.ExceedsTolerance)
+                        planWarnings.Add(NativeFamilyPolicyHelper.BuildGeometryDiffWarning(compSk, existingLoadedFam.Name, bboxDiff));
+                }
+                else if (policyDecision.Action == NativeFamilyPolicyHelper.ActionBlockedNative)
+                {
+                    var allBlockedNames = new List<string>(compCandidates);
+                    if (existingLoadedFam != null) allBlockedNames.Add(existingLoadedFam.Name);
+                    RecordPlanBlockedFamily(null, allBlockedNames);
+                    planWarnings.Add(NativeFamilyPolicyHelper.BuildNativeCollisionWarning(compSk, existingLoadedFam?.Name ?? famSanitized));
+                }
+                else if (policyDecision.Action == NativeFamilyPolicyHelper.ActionReplaceNative)
+                {
+                    planWarnings.Add(NativeFamilyPolicyHelper.BuildNativeReplaceWarning(compSk, existingLoadedFam?.Name ?? famSanitized, isPlan: true));
+                }
+
+                if (policyDecision.Action != NativeFamilyPolicyHelper.ActionBlockedNative)
+                {
+                    foreach (var cname in compCandidates)
+                        pendingFamilies.Add(cname);
+                }
+
+                string displayFamName = existingLoadedFam?.Name ?? famSanitized;
+                if (!string.IsNullOrEmpty(displayFamName) && seenFamilyActionNames.Add(displayFamName))
+                {
+                    int compCount = elements.Count(e =>
+                    {
+                        string ek = JsonCodec.GetString(e, "kind");
+                        if (!string.Equals(ek, "component_family", StringComparison.OrdinalIgnoreCase))
+                            return false;
+                        string efn = JsonCodec.GetString(e, "family_name") ?? JsonCodec.GetString(e, "name") ?? JsonCodec.GetString(e, "sync_key");
+                        return string.Equals(BimBuilder.SanitizeFamilyName(efn ?? string.Empty), famSanitized, StringComparison.OrdinalIgnoreCase);
+                    });
+                    familyActions.Add(NativeFamilyPolicyHelper.BuildFamilyActionEntry(
+                        displayFamName,
+                        compSk,
+                        policyDecision.Action,
+                        compCount,
+                        bboxDiff,
+                        normalizedFamilyPolicy));
                 }
             }
 
@@ -131,7 +296,6 @@ namespace Bimmux.RevitDaemon
             var missingTypes = new List<object>();
             var missingLevels = new List<string>();
             var conflicts = new List<object>();
-            var planCtx = new CoordContext(doc, ir);
             var basePointInfoPlan = PipeServer.ReadProjectBasePointInfo(doc);
             var bpWarnPlan = BuildBasePointShiftWarning(basePointInfoPlan, planCtx.OriginMode);
             if (bpWarnPlan != null)
@@ -202,6 +366,16 @@ namespace Bimmux.RevitDaemon
 
                 var reqType = JsonCodec.GetString(el, "type_name");
                 var reqFamily = JsonCodec.GetString(el, "family_name");
+                var reqFamRef = JsonCodec.GetString(el, "family_ref");
+                string effectiveCompFamily = kind == "component_family"
+                    ? (reqFamily ?? JsonCodec.GetString(el, "name") ?? syncKey)
+                    : reqFamily;
+                string blockedFamilyMatch = null;
+                bool isBlockedByNativePolicy =
+                    (kind == "column" || kind == "beam" || kind == "family_instance" || kind == "mep_equipment" || kind == "component_family") &&
+                    NativeFamilyPolicyHelper.IsBlockedFamilyReference(
+                        reqFamRef, effectiveCompFamily, blockedFamilyRefs, blockedFamilyNames, out blockedFamilyMatch);
+
                 if (kind == "wall" && !string.IsNullOrEmpty(reqType) && !wallTypes.Contains(reqType))
                     missingTypes.Add(new Dictionary<string, object> { ["sync_key"] = syncKey, ["kind"] = "wall_type", ["requested"] = reqType });
                 else if (kind == "floor" && !string.IsNullOrEmpty(reqType) && !floorTypes.Contains(reqType))
@@ -230,13 +404,13 @@ namespace Bimmux.RevitDaemon
                     missingTypes.Add(new Dictionary<string, object> { ["sync_key"] = syncKey, ["kind"] = "cable_tray_type", ["requested"] = reqType });
                 else if (kind == "conduit" && !string.IsNullOrEmpty(reqType) && !conduitTypes.Contains(reqType))
                     missingTypes.Add(new Dictionary<string, object> { ["sync_key"] = syncKey, ["kind"] = "conduit_type", ["requested"] = reqType });
-                else if ((kind == "column" || kind == "beam" || kind == "family_instance" || kind == "mep_equipment") && !string.IsNullOrEmpty(reqType))
+                else if ((kind == "column" || kind == "beam" || kind == "family_instance" || kind == "mep_equipment") && !string.IsNullOrEmpty(reqType) && !isBlockedByNativePolicy)
                 {
-                    var reqFamRef = JsonCodec.GetString(el, "family_ref");
                     bool found = !string.IsNullOrEmpty(reqFamRef) && pendingFamilyRefs.Contains(reqFamRef);
                     if (!found)
                     {
                         found = famSymbols.Any(s =>
+                            !blockedFamilyNames.Contains(s.FamilyName ?? string.Empty) &&
                             string.Equals(s.Name, reqType, StringComparison.OrdinalIgnoreCase) &&
                             (string.IsNullOrEmpty(reqFamily) || string.Equals(s.FamilyName, reqFamily, StringComparison.OrdinalIgnoreCase)));
                     }
@@ -249,7 +423,21 @@ namespace Bimmux.RevitDaemon
                 string action;
                 long? existingId = null;
                 double? moveMm = null;
-                if (!tracked.TryGetValue(syncKey, out var rec) || rec.Element == null)
+                if (isBlockedByNativePolicy)
+                {
+                    action = "conflict";
+                    var collisionEx = NativeFamilyPolicyHelper.BuildBlockedFamilyCollisionException(syncKey, blockedFamilyMatch);
+                    conflicts.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["sync_key"] = syncKey,
+                        ["kind"] = kind,
+                        ["code"] = collisionEx.ErrorCode,
+                        ["message"] = collisionEx.Message,
+                        ["hint"] = collisionEx.Hint,
+                        ["context"] = collisionEx.Context
+                    });
+                }
+                else if (!tracked.TryGetValue(syncKey, out var rec) || rec.Element == null)
                 {
                     var adoptedRec = TryAdoptByUniqueId(doc, el, syncKey, kind, tracked, trackedUniqueIdsPlan);
                     if (adoptedRec != null)
@@ -368,6 +556,23 @@ namespace Bimmux.RevitDaemon
             bool projInfoHasChanges = projInfoPlan != null &&
                 string.Equals(JsonCodec.GetString(projInfoPlan, "action"), "update", StringComparison.OrdinalIgnoreCase);
 
+            var lossySummary = NativeFamilyPolicyHelper.SummarizeLossyElements(sortedElements);
+            var actionBySyncKey = new Dictionary<string, string>(StringComparer.Ordinal);
+            foreach (var c in changes.OfType<Dictionary<string, object>>())
+            {
+                string sk = JsonCodec.GetString(c, "sync_key", string.Empty);
+                string act = JsonCodec.GetString(c, "action", string.Empty);
+                if (!string.IsNullOrEmpty(sk))
+                    actionBySyncKey[sk] = act;
+            }
+            lossySummary.TargetedCount = sortedElements.Count(el =>
+            {
+                string sk = JsonCodec.GetString(el, "sync_key", string.Empty);
+                return NativeFamilyPolicyHelper.TryExtractElementLossy(el) != null &&
+                       actionBySyncKey.TryGetValue(sk, out string act) &&
+                       NativeFamilyPolicyHelper.IsTargetedWriteAction(act);
+            });
+
             var planRes = new Dictionary<string, object>(StringComparer.Ordinal)
             {
                 ["document"] = doc.Title ?? string.Empty,
@@ -375,6 +580,7 @@ namespace Bimmux.RevitDaemon
                 ["origin"] = planCtx.OriginMode,
                 ["prune"] = prune,
                 ["fallback_types"] = fallbackTypes,
+                ["family_policy"] = normalizedFamilyPolicy,
                 ["has_changes"] = (createCount + updateCount + adoptCount + deleteCount + conflicts.Count + sharedParamPlan.Actions.Count) > 0 || projInfoHasChanges || drawingsHasChanges,
                 ["summary"] = new Dictionary<string, object>(StringComparer.Ordinal)
                 {
@@ -386,6 +592,7 @@ namespace Bimmux.RevitDaemon
                     ["conflict"] = conflicts.Count,
                     ["total"] = elements.Count
                 },
+                ["lossy_summary"] = lossySummary.ToDictionary(includeTargetedCount: true),
                 ["conflicts"] = conflicts,
                 ["missing_levels"] = missingLevels,
                 ["missing_types"] = missingTypes,
@@ -400,6 +607,8 @@ namespace Bimmux.RevitDaemon
                 planRes["project_info"] = projInfoPlan;
             if (basePointInfoPlan != null)
                 planRes["project_base_point"] = basePointInfoPlan;
+            if (familyActions.Count > 0)
+                planRes["family_actions"] = familyActions;
             if (familyPlan.Count > 0)
                 planRes["family_plan"] = familyPlan;
             return planRes;
