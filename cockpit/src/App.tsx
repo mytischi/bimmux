@@ -28,24 +28,30 @@ import {
 import { CockpitClient, resolveBootstrap } from "./api";
 import { readClashReport, type ClashView } from "./checks";
 import { activityText, useI18n } from "./i18n";
+import { analyzeLossyScene } from "./sceneHelpers";
 import type {
   ActivityEntry,
   BootstrapInfo,
+  CurtainSubpart,
   IssueTicket,
   LanShareInfo,
   LoadingProgress,
+  LossyReasonGroup,
+  LossySummary,
   MetricHistorySample,
   MetricsReport,
   MultiSelectKey,
   ProjectDetail,
   ProjectTabSummary,
   RevitTargetItem,
+  SceneDiagnostic,
   SceneElement,
   SceneLevel,
   UserPresetInfo,
   ViewportDisplayState,
 } from "./types";
 import { AsciiMascot, type MascotMood } from "./components/AsciiMascot";
+import { LossyBanner } from "./components/LossyBanner";
 import {
   ViewportHost,
   type ViewportHostHandle,
@@ -191,6 +197,7 @@ export function App() {
   const [userPresets, setUserPresets] = useState<UserPresetInfo[]>([]);
   const [metricsUpdatedAt, setMetricsUpdatedAt] = useState<number>(0);
   const [selectedKeys, setSelectedKeys] = useState<string[]>([]);
+  const [selectedSubpart, setSelectedSubpart] = useState<CurtainSubpart | null>(null);
   const [activeHighlightId, setActiveHighlightId] = useState<string | null>(null);
   const [isolatedCount, setIsolatedCount] = useState(0);
   const [ticketComposerOpen, setTicketComposerOpen] = useState(false);
@@ -199,6 +206,8 @@ export function App() {
     id: string;
     elements: SceneElement[];
     levels: SceneLevel[];
+    diagnostics: SceneDiagnostic[];
+    lossySummary: LossySummary | null;
   } | null>(null);
   const [progressByProject, setProgressByProject] = useState<Record<string, LoadingProgress>>({});
 
@@ -295,6 +304,16 @@ export function App() {
       }
       if (!activeIdRef.current || settingsOpen || paletteOpen || openModalMode !== null || menu !== null) return;
       if (target?.closest?.('[role="combobox"], [role="listbox"], [role="menu"]')) return;
+
+      if (e.key === "Tab") {
+        // Forward Tab for curtain-wall sub-part cycling when focus is on the shell/canvas, not a form button.
+        const onInteractive = Boolean(target?.closest?.('button, a, [role="tab"], [tabindex]'));
+        if (!onInteractive) {
+          e.preventDefault();
+          viewportRef.current?.sendShortcut("Tab", e.shiftKey);
+        }
+        return;
+      }
 
       let k = e.key === "Escape" ? "Escape" : e.key.toLowerCase();
       if (k !== "Escape" && !/^[a-z0-9]$/.test(k)) {
@@ -415,6 +434,7 @@ export function App() {
   useEffect(() => {
     hostFocusModeRef.current = null;
     setSelectedKeys([]);
+    setSelectedSubpart(null);
     setActiveHighlightId(null);
     setIsolatedCount(0);
     setHiddenSources(new Set());
@@ -833,9 +853,121 @@ export function App() {
     setIsolatedCount(0);
   }, []);
 
-  const handleSceneLoaded = useCallback((id: string, elements: SceneElement[], levels: SceneLevel[]) => {
-    setSceneIndex({ id, elements, levels });
-  }, []);
+  const handleSceneLoaded = useCallback(
+    (
+      id: string,
+      elements: SceneElement[],
+      levels: SceneLevel[],
+      diagnostics: SceneDiagnostic[],
+      lossySummary: LossySummary | null
+    ) => {
+      setSceneIndex({ id, elements, levels, diagnostics, lossySummary });
+    },
+    []
+  );
+
+  const activeLossy = useMemo(() => {
+    if (!activeProject || !sceneIndex || sceneIndex.id !== activeProject.id) {
+      return analyzeLossyScene(null, null, null);
+    }
+    return analyzeLossyScene(sceneIndex.elements, sceneIndex.diagnostics, sceneIndex.lossySummary);
+  }, [activeProject?.id, sceneIndex]);
+
+  const handleSelectionChanged = useCallback(
+    (keys: string[], subpart: CurtainSubpart | null) => {
+      setSelectedKeys(keys);
+      setSelectedSubpart(subpart);
+    },
+    []
+  );
+
+  const handleSelectSubpart = useCallback(
+    (parentSyncKey: string, subpartId: string | null, focus = false) => {
+      viewportRef.current?.selectSubpart(parentSyncKey, subpartId, focus);
+    },
+    []
+  );
+
+  const handleHighlightSubparts = useCallback(
+    (highlightId: string, subpartIds: string[]) => {
+      if (activeHighlightId === highlightId || subpartIds.length === 0) {
+        hostFocusModeRef.current = null;
+        setActiveHighlightId(null);
+        setIsolatedCount(0);
+        viewportRef.current?.highlightSubparts([]);
+        return;
+      }
+      hostFocusModeRef.current = "ghost";
+      setActiveHighlightId(highlightId);
+      setIsolatedCount(subpartIds.length);
+      viewportRef.current?.highlightSubparts(subpartIds, {
+        ghostRest: true,
+        fit: true,
+        colorRgba: [56, 189, 248, 255],
+      });
+    },
+    [activeHighlightId]
+  );
+
+  const handleToggleLossyHighlight = useCallback(() => {
+    const keys = activeLossy.elementKeys;
+    if (keys.length === 0) return;
+    if (activeHighlightId === "lossy:highlight") {
+      hostFocusModeRef.current = null;
+      setActiveHighlightId(null);
+      setIsolatedCount(0);
+      viewportRef.current?.isolateKeys(null);
+      return;
+    }
+    hostFocusModeRef.current = "ghost";
+    setActiveHighlightId("lossy:highlight");
+    setIsolatedCount(keys.length);
+    viewportRef.current?.highlightKeys(keys, {
+      ghostRest: true,
+      fit: true,
+      colorRgba: [245, 158, 11, 255],
+    });
+  }, [activeLossy.elementKeys, activeHighlightId]);
+
+  const handleToggleLossyIsolate = useCallback(() => {
+    const keys = activeLossy.elementKeys;
+    if (keys.length === 0) return;
+    if (activeHighlightId === "lossy:isolate") {
+      hostFocusModeRef.current = null;
+      setActiveHighlightId(null);
+      setIsolatedCount(0);
+      viewportRef.current?.isolateKeys(null);
+      return;
+    }
+    hostFocusModeRef.current = "isolate";
+    setActiveHighlightId("lossy:isolate");
+    setIsolatedCount(keys.length);
+    viewportRef.current?.isolateKeys(keys, { ghostRest: false, fit: true });
+  }, [activeLossy.elementKeys, activeHighlightId]);
+
+  const handleHighlightLossyReason = useCallback(
+    (reason: LossyReasonGroup) => {
+      const keys = reason.element_keys;
+      if (keys.length === 0) return;
+      const hid = `lossy:reason:${reason.code}:${reason.label}`;
+      if (activeHighlightId === hid) {
+        hostFocusModeRef.current = null;
+        setActiveHighlightId(null);
+        setIsolatedCount(0);
+        viewportRef.current?.isolateKeys(null);
+        return;
+      }
+      hostFocusModeRef.current = "ghost";
+      setActiveHighlightId(hid);
+      setIsolatedCount(keys.length);
+      viewportRef.current?.highlightKeys(keys, {
+        ghostRest: true,
+        fit: true,
+        colorRgba: [245, 158, 11, 255],
+      });
+    },
+    [activeHighlightId]
+  );
 
   const handleFocusClash = useCallback((a: string, b: string) => {
     const keys = [a, b].filter(Boolean);
@@ -1038,6 +1170,24 @@ export function App() {
           keywords: "diff compare changes",
           run: () => viewportRef.current?.setColorMode("diff"),
         });
+      }
+      if (activeLossy.count > 0 && activeLossy.elementKeys.length > 0) {
+        cmds.push(
+          {
+            id: "lossy-highlight",
+            title: t("lossy.highlight"),
+            subtitle: t("lossy.banner", { elements: tn("element", activeLossy.count) }),
+            keywords: "lossy simplified approximated warning highlight",
+            run: () => handleToggleLossyHighlight(),
+          },
+          {
+            id: "lossy-isolate",
+            title: t("lossy.isolate"),
+            subtitle: t("lossy.banner", { elements: tn("element", activeLossy.count) }),
+            keywords: "lossy simplified approximated isolate",
+            run: () => handleToggleLossyIsolate(),
+          }
+        );
       }
       cmds.push(
         {
@@ -1245,9 +1395,14 @@ export function App() {
     client,
     engine,
     theme,
+    activeLossy.count,
+    activeLossy.elementKeys.length,
+    handleToggleLossyHighlight,
+    handleToggleLossyIsolate,
     handleUnhideAll,
     openPropertiesTab,
     t,
+    tn,
     lang,
   ]);
 
@@ -1722,6 +1877,16 @@ export function App() {
         ) : null}
 
         <section className="frame stage">
+          {activeProject && activeLossy.count > 0 ? (
+            <LossyBanner
+              summary={activeLossy}
+              activeHighlightId={activeHighlightId}
+              onToggleHighlight={handleToggleLossyHighlight}
+              onToggleIsolate={handleToggleLossyIsolate}
+              onHighlightReason={handleHighlightLossyReason}
+            />
+          ) : null}
+
           <ViewportHost
             ref={viewportRef}
             client={client}
@@ -1739,7 +1904,7 @@ export function App() {
             hiddenCount={displayState?.hiddenCount ?? 0}
             allSelectedHidden={Boolean(displayState?.allSelectedHidden)}
             selectionIsolated={Boolean(displayState?.selectionIsolated)}
-            onSelectionChanged={setSelectedKeys}
+            onSelectionChanged={handleSelectionChanged}
             onDisplayStateChange={handleDisplayStateChange}
             onHideSelection={handleHideSelection}
             onIsolateSelection={handleIsolateSelection}
@@ -1957,9 +2122,14 @@ export function App() {
                       sceneIndex?.id === activeProject.id ? sceneIndex.levels.length : 0
                     }
                     selectedKeys={selectedKeys}
+                    selectedSubpart={selectedSubpart}
+                    activeHighlightId={activeHighlightId}
+                    lossyByElementKey={activeLossy.byElementKey}
                     clashReport={activeDetail?.clash || null}
                     drawings={activeDetail?.drawings || null}
                     onFocusElement={handleSearchPick}
+                    onSelectSubpart={handleSelectSubpart}
+                    onHighlightSubparts={handleHighlightSubparts}
                     onFocusClash={handleFocusClash}
                     onDeselectKey={handleDeselectKey}
                     onClearSelection={handleClearSelection}

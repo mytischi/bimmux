@@ -113,6 +113,86 @@ export interface SceneAnnotation {
   metrics?: Record<string, unknown>;
 }
 
+export interface CurtainSubpart {
+  subpart_id: string;
+  part_index: number;
+  parent_sync_key: string;
+  kind: "mullion" | "panel";
+  orientation?: "vertical" | "horizontal";
+  side?: "left" | "right" | "bottom" | "top" | "vertical" | "horizontal" | string;
+  grid_line?: number;
+  segment?: number;
+  cell?: { column: number; row: number };
+  type_name: string;
+  material?: string;
+  color_rgb?: [number, number, number];
+  opacity?: number;
+  dimensions_mm?: {
+    width_mm?: number;
+    depth_mm?: number;
+    height_mm?: number;
+    length_mm?: number;
+    thickness_mm?: number;
+  };
+  bbox_m?: { min: [number, number, number]; max: [number, number, number] };
+  center_m?: [number, number, number];
+}
+
+export interface CurtainTypeCount {
+  type_name: string;
+  material?: string;
+  color_rgb?: [number, number, number];
+  count: number;
+  subpart_ids: string[];
+}
+
+export interface CurtainBreakdown {
+  columns: number;
+  rows: number;
+  mullions_total: number;
+  panels_total: number;
+  mullions_by_type: CurtainTypeCount[];
+  panels_by_type: CurtainTypeCount[];
+}
+
+export interface DirectShapeMeshPartMeta {
+  index: number;
+  name: string;
+  material?: string;
+  color_rgb?: [number, number, number];
+  opacity?: number;
+  vertices_count?: number;
+  triangles_count?: number;
+}
+
+export interface LossyReasonItem {
+  code: string;
+  reason: string;
+  detail?: string;
+}
+
+export interface LossyReasonGroup {
+  code: string;
+  label: string;
+  detail?: string;
+  count: number;
+  element_keys: string[];
+}
+
+export interface LossySummary {
+  count: number;
+  element_keys: string[];
+  reasons: LossyReasonGroup[];
+}
+
+export interface SceneDiagnostic {
+  filter?: string;
+  level?: string;
+  code?: string;
+  message?: string;
+  metrics?: Record<string, unknown>;
+}
+
 export interface SceneElementExtensions {
   ifc?: {
     global_id?: string;
@@ -123,6 +203,8 @@ export interface SceneElementExtensions {
     psets?: Record<string, unknown>;
     quantities?: Record<string, number>;
   };
+  lossy?: unknown;
+  bimcraft_id?: string;
   [key: string]: unknown;
 }
 
@@ -167,6 +249,11 @@ export interface SceneElement {
   extensions?: SceneElementExtensions | null;
   parameters?: Record<string, unknown> | null;
   type_parameters?: Record<string, unknown> | null;
+  curtain_subparts?: CurtainSubpart[];
+  curtain_breakdown?: CurtainBreakdown;
+  mesh_parts_meta?: DirectShapeMeshPartMeta[];
+  lossy?: unknown;
+  lossy_reasons?: LossyReasonItem[];
   /** Multi-file federation source metadata (P3). */
   raw_sync_key?: string;
   source_id?: string;
