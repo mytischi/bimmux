@@ -793,6 +793,7 @@ namespace Bimmux.RevitDaemon
             Element host = (!string.IsNullOrEmpty(hostKey) && b.ElementsBySyncKey.TryGetValue(hostKey, out var h)) ? h : null;
             var hostFaceObj = JsonCodec.GetObject(el, "host_face");
             double rotDeg = GetDouble(el, "rotation_deg", 0.0);
+            bool mirrored = JsonCodec.GetBool(el, "mirrored", false);
             XYZ desiredFacing = TryReadDirectionVector(b.Ctx, el, "facing");
             XYZ desiredHand = TryReadDirectionVector(b.Ctx, el, "hand");
 
@@ -860,16 +861,42 @@ namespace Bimmux.RevitDaemon
                         AlignUnhostedFamilyInstanceLocation(b.Doc, existingInst, loc, level);
 
                         double targetRad = rotDeg * Math.PI / 180.0;
-                        if (existingInst.Location is LocationPoint lpRot &&
-                            SyncEngine.TryExtractFamilyInstanceRotationRad(existingInst, lpRot, out double currentRad, out _))
+                        bool curMirrored = existingInst.Mirrored;
+                        var curXf = existingInst.GetTransform();
+                        double currentRad;
+                        if (curXf != null &&
+                            TryExtractUnhostedInstanceRotationRad(
+                                curXf.BasisX.X, curXf.BasisX.Y,
+                                curXf.BasisY.X, curXf.BasisY.Y,
+                                curMirrored,
+                                out double xfRad))
                         {
-                            double deltaRad = NormalizeAngleRad(targetRad - currentRad);
-                            if (Math.Abs(deltaRad) > 1e-6)
-                            {
-                                var curPt = (existingInst.Location as LocationPoint)?.Point ?? loc;
-                                var axis = Line.CreateBound(curPt, curPt + XYZ.BasisZ);
-                                ElementTransformUtils.RotateElement(b.Doc, existingInst.Id, axis, deltaRad);
-                            }
+                            currentRad = xfRad;
+                        }
+                        else if (existingInst.Location is LocationPoint lpRot &&
+                            SyncEngine.TryExtractFamilyInstanceRotationRad(existingInst, lpRot, out double lpRad, out _))
+                        {
+                            currentRad = lpRad;
+                        }
+                        else
+                        {
+                            currentRad = 0.0;
+                        }
+
+                        var curPt = (existingInst.Location as LocationPoint)?.Point ?? loc;
+                        if (curMirrored != mirrored)
+                        {
+                            var mirrorNormal = ComputeUnhostedMirrorPlaneNormal(currentRad * 180.0 / Math.PI);
+                            existingInst = MirrorUnhostedFamilyInstanceInPlace(
+                                b, existingInst, curPt, mirrorNormal, syncKey);
+                        }
+
+                        double deltaRad = NormalizeAngleRad(targetRad - currentRad);
+                        if (Math.Abs(deltaRad) > 1e-6)
+                        {
+                            var rotPt = (existingInst.Location as LocationPoint)?.Point ?? loc;
+                            var axis = Line.CreateBound(rotPt, rotPt + XYZ.BasisZ);
+                            ElementTransformUtils.RotateElement(b.Doc, existingInst.Id, axis, deltaRad);
                         }
                     }
                     else
@@ -928,6 +955,12 @@ namespace Bimmux.RevitDaemon
             {
                 var axis = Line.CreateBound(loc, loc + XYZ.BasisZ);
                 ElementTransformUtils.RotateElement(b.Doc, created.Id, axis, rotDeg * Math.PI / 180.0);
+            }
+
+            if (host == null && mirrored)
+            {
+                var mirrorNormal = ComputeUnhostedMirrorPlaneNormal(rotDeg);
+                created = MirrorUnhostedFamilyInstanceInPlace(b, created, loc, mirrorNormal, syncKey);
             }
 
             if (el.TryGetValue("sill_height", out var sillNewObj) && sillNewObj != null)
@@ -1618,6 +1651,87 @@ namespace Bimmux.RevitDaemon
                 }
                 catch { }
             }
+        }
+
+        /// <summary>
+        /// Pure-managed mirror plane normal for an unhosted IR <c>family_instance</c> with
+        /// <c>mirrored: true</c> at <paramref name="rotDeg"/>.
+        /// Reflecting across the vertical plane through <c>location</c> with normal
+        /// <c>(cos(rot), sin(rot), 0)</c> flips local X (<c>x -> -x</c>) while preserving local Y,
+        /// so <c>Mirror(normal) * Rot(rot) = Rot(rot) * MirrorX</c>, matching
+        /// <c>bimmux-geom::InstanceFrame::from_pos_rot</c>.
+        /// </summary>
+        internal static (double X, double Y, double Z) ComputeUnhostedMirrorPlaneNormal(double rotDeg)
+        {
+            double rad = rotDeg * Math.PI / 180.0;
+            return (Math.Cos(rad), Math.Sin(rad), 0.0);
+        }
+
+        /// <summary>
+        /// Pure-managed rotation extraction for an unhosted <c>FamilyInstance</c> from its
+        /// transform's XY basis vectors and mirror state. Because local Y is unaffected by
+        /// local-X mirroring (<c>BasisY = (-sin(rot), cos(rot))</c>, <c>BasisX = (sx*cos(rot), sx*sin(rot))</c>),
+        /// this recovers the exact IR <c>rotation_deg</c> (in radians) for both mirrored and unmirrored instances.
+        /// </summary>
+        internal static bool TryExtractUnhostedInstanceRotationRad(
+            double basisXX,
+            double basisXY,
+            double basisYX,
+            double basisYY,
+            bool isMirrored,
+            out double rotationRad)
+        {
+            double lenY = Math.Sqrt(basisYX * basisYX + basisYY * basisYY);
+            if (lenY > 1e-6)
+            {
+                rotationRad = Math.Atan2(-basisYX / lenY, basisYY / lenY);
+                return true;
+            }
+            double lenX = Math.Sqrt(basisXX * basisXX + basisXY * basisXY);
+            if (lenX > 1e-6)
+            {
+                double sx = isMirrored ? -1.0 : 1.0;
+                rotationRad = Math.Atan2((sx * basisXY) / lenX, (sx * basisXX) / lenX);
+                return true;
+            }
+            rotationRad = 0.0;
+            return false;
+        }
+
+        private static FamilyInstance MirrorUnhostedFamilyInstanceInPlace(
+            BimBuildContext b,
+            FamilyInstance inst,
+            XYZ pivot,
+            (double X, double Y, double Z) normalTuple,
+            string syncKey)
+        {
+            if (inst == null) return null;
+            try
+            {
+                var normal = new XYZ(normalTuple.X, normalTuple.Y, normalTuple.Z).Normalize();
+                var mirrorPlane = Plane.CreateByNormalAndOrigin(normal, pivot);
+                ElementTransformUtils.MirrorElements(
+                    b.Doc,
+                    new List<ElementId> { inst.Id },
+                    mirrorPlane,
+                    mirrorCopies: false);
+                b.Doc.Regenerate();
+                var refreshed = b.Doc.GetElement(inst.Id) as FamilyInstance;
+                if (refreshed != null && refreshed.IsValidObject)
+                    return refreshed;
+            }
+            catch (Autodesk.Revit.Exceptions.ApplicationException ex)
+            {
+                b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["source"] = "placement_mirror",
+                    ["severity"] = "warning",
+                    ["code"] = "FAMILY_INSTANCE_MIRROR_FAILED",
+                    ["sync_key"] = syncKey,
+                    ["message"] = $"Unhosted family_instance '{syncKey}' could not be mirrored in place: {ex.Message}"
+                });
+            }
+            return inst;
         }
 
         private static double NormalizeAngleRad(double rad)

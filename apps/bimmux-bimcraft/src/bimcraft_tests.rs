@@ -7615,6 +7615,505 @@ fn arc227_write_base_flattens_roof_and_remaps_shaft_notched_edge_slopes() {
 }
 
 #[test]
+fn arc236_mirrored_unhosted_component_matches_bimcraft_across_all_angles_and_round_trips() {
+    // Asymmetric L-shaped component family (distinct X and Y extents and off-axis centroid)
+    // so any 180-deg error or wrong reflection axis shows up immediately in bbox & corners.
+    let local_l_pts: &[[f64; 2]] = &[
+        [0.0, 0.0],
+        [600.0, 0.0],
+        [600.0, 150.0],
+        [200.0, 150.0],
+        [200.0, 400.0],
+        [0.0, 400.0],
+    ];
+    let height_mm = 300.0;
+    let sketch_segs: Vec<Value> = (0..local_l_pts.len())
+        .map(|i| {
+            let a = local_l_pts[i];
+            let b = local_l_pts[(i + 1) % local_l_pts.len()];
+            json!({ "start": [a[0], a[1]], "end": [b[0], b[1]] })
+        })
+        .collect();
+
+    let mut elements = Map::new();
+    elements.insert(
+        "10".to_string(),
+        json!({ "guid": "lvl-1", "category": "level", "name": "Level 1", "elevation": 0.0 }),
+    );
+
+    let angles = [0.0_f64, 90.0, 180.0, 270.0];
+    let mut cases: Vec<(String, [f64; 2], f64, bool)> = Vec::new();
+    let mut elem_id = 100u32;
+    for (ai, &angle) in angles.iter().enumerate() {
+        for &mirrored in &[false, true] {
+            let guid = format!("comp-a{}-m{}", angle as i32, if mirrored { 1 } else { 0 });
+            let at = [
+                (ai as f64) * 2000.0,
+                if mirrored { 2000.0 } else { 0.0 },
+            ];
+            let mut rec = json!({
+                "guid": guid,
+                "category": "component",
+                "family": "fam-l",
+                "type": "ft-l",
+                "level": "lvl-1",
+                "at": [at[0], at[1]],
+                "angle": angle,
+            });
+            if mirrored {
+                rec["mirrored"] = json!(true);
+            }
+            elements.insert(elem_id.to_string(), rec);
+            elem_id += 1;
+            cases.push((guid, at, angle, mirrored));
+        }
+    }
+
+    let project = json!({
+        "format": 22,
+        "name": "Mirrored Component Parity",
+        "uid": 23601,
+        "next_id": 200,
+        "units": "mm",
+        "materials": {},
+        "library": {
+            "1": { "kind": "family", "name": "AsymL", "guid": "fam-l" },
+            "2": { "kind": "family-type", "name": "AsymL: TypeA", "guid": "ft-l" }
+        },
+        "families": {
+            "AsymL": {
+                "category": "generic",
+                "types": { "TypeA": {} },
+                "forms": [{
+                    "host": { "plane": "9e3c0a10-1f0b-4d8c-8a5e-0000000000a1" },
+                    "sketch": sketch_segs,
+                    "from": 0.0,
+                    "to": height_mm
+                }]
+            }
+        },
+        "elements": Value::Object(elements),
+    });
+
+    let ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+    let mut level_z = HashMap::new();
+    level_z.insert("level 1".to_string(), 0.0);
+    let ctx = bimmux_geom::IrV03Context::from_doc(&ir, 1.0, &level_z);
+    let ir_elems = ir["elements"].as_array().unwrap();
+
+    // Exact expected volume of the L-shape: (600*150 + 200*250) * 300 = 140_000 * 300 = 42_000_000 mm^3
+    let expected_vol = 42_000_000.0_f64;
+
+    for (guid, at, angle, mirrored) in &cases {
+        let ir_el = ir_elems
+            .iter()
+            .find(|e| e["extensions"]["bimcraft_guid"].as_str() == Some(guid.as_str()))
+            .unwrap_or_else(|| panic!("missing IR element for {guid}"));
+
+        let expected_ir_rot = if *mirrored {
+            (angle + 180.0).rem_euclid(360.0)
+        } else {
+            *angle
+        };
+        let actual_ir_rot = ir_el["rotation_deg"].as_f64().unwrap();
+        assert!(
+            (actual_ir_rot - expected_ir_rot).abs() < 1e-6,
+            "guid={guid} angle={angle} mirrored={mirrored}: expected IR rotation_deg={expected_ir_rot}, got {actual_ir_rot}"
+        );
+        assert_eq!(
+            ir_el.get("mirrored").and_then(Value::as_bool).unwrap_or(false),
+            *mirrored
+        );
+
+        let parts = bimmux_geom::build_family_instance_v03_parts(
+            ir_el,
+            &ctx,
+            1.0,
+            0.0,
+            [0.8, 0.8, 0.8, 1.0],
+        );
+        assert!(!parts.is_empty(), "bimmux-geom produced no parts for {guid}");
+
+        // Compute world bbox, vertex list, and total signed volume from bimmux-geom output
+        let mut actual_min = [f64::INFINITY; 3];
+        let mut actual_max = [f64::NEG_INFINITY; 3];
+        let mut all_verts: Vec<[f64; 3]> = Vec::new();
+        let mut total_signed_vol = 0.0_f64;
+        for ((vs, ts), _, _) in &parts {
+            for &v in vs {
+                for k in 0..3 {
+                    actual_min[k] = actual_min[k].min(v[k]);
+                    actual_max[k] = actual_max[k].max(v[k]);
+                }
+                all_verts.push(v);
+            }
+            for &[a, b, c] in ts {
+                let p0 = vs[a as usize];
+                let p1 = vs[b as usize];
+                let p2 = vs[c as usize];
+                let cross = [
+                    p1[1] * p2[2] - p1[2] * p2[1],
+                    p1[2] * p2[0] - p1[0] * p2[2],
+                    p1[0] * p2[1] - p1[1] * p2[0],
+                ];
+                total_signed_vol += (p0[0] * cross[0] + p0[1] * cross[1] + p0[2] * cross[2]) / 6.0;
+            }
+        }
+        assert!(
+            (total_signed_vol - expected_vol).abs() < 10.0,
+            "guid={guid} expected positive signed volume {expected_vol}, got {total_signed_vol}"
+        );
+
+        // Compute exact expected BIMCraft world points: at + Rot(angle) * (x, mirrored ? -y : y, z)
+        let (sa, ca) = angle.to_radians().sin_cos();
+        let mut exp_min = [f64::INFINITY; 3];
+        let mut exp_max = [f64::NEG_INFINITY; 3];
+        for &[lx, ly] in local_l_pts {
+            let my = if *mirrored { -ly } else { ly };
+            let wx = at[0] + lx * ca - my * sa;
+            let wy = at[1] + lx * sa + my * ca;
+            for &wz in &[0.0_f64, height_mm] {
+                let exp_pt = [wx, wy, wz];
+                for k in 0..3 {
+                    exp_min[k] = exp_min[k].min(exp_pt[k]);
+                    exp_max[k] = exp_max[k].max(exp_pt[k]);
+                }
+                let found = all_verts.iter().any(|v| {
+                    (v[0] - exp_pt[0]).abs() < 1e-3
+                        && (v[1] - exp_pt[1]).abs() < 1e-3
+                        && (v[2] - exp_pt[2]).abs() < 1e-3
+                });
+                assert!(
+                    found,
+                    "guid={guid} angle={angle} mirrored={mirrored}: expected BIMCraft corner {exp_pt:?} not found in bimmux-geom vertices {all_verts:?}"
+                );
+            }
+        }
+        for k in 0..3 {
+            assert!(
+                (actual_min[k] - exp_min[k]).abs() < 1e-3 && (actual_max[k] - exp_max[k]).abs() < 1e-3,
+                "guid={guid} axis {k}: expected bbox [{}, {}], got [{}, {}]",
+                exp_min[k],
+                exp_max[k],
+                actual_min[k],
+                actual_max[k]
+            );
+        }
+    }
+
+    // Round-trip write IR -> .bimc and confirm exact `angle` and `mirrored` survive for all 8 cases!
+    let written = convert_ir_to_bimc_project_with_diagnostics(&ir, None, None).unwrap();
+    let wb_elems = written.project["elements"].as_object().unwrap();
+    for (guid, _at, angle, mirrored) in &cases {
+        let ir_el = ir_elems
+            .iter()
+            .find(|e| e["extensions"]["bimcraft_guid"].as_str() == Some(guid.as_str()))
+            .unwrap();
+        let sk = ir_el["sync_key"].as_str().unwrap();
+        let wb_el = wb_elems
+            .values()
+            .find(|e| e["params"]["bimmux_sync_key"].as_str() == Some(sk))
+            .unwrap_or_else(|| panic!("missing written-back component for {sk}"));
+        let wb_angle = wb_el["angle"].as_f64().unwrap_or(0.0);
+        assert!(
+            (wb_angle - angle).abs() < 1e-6,
+            "round-trip guid={guid} mirrored={mirrored}: expected angle={angle}, got {wb_angle}"
+        );
+        assert_eq!(
+            wb_el.get("mirrored").and_then(Value::as_bool).unwrap_or(false),
+            *mirrored,
+            "round-trip guid={guid} mirrored mismatch"
+        );
+    }
+
+    // Also verify writing an IR unhosted mirrored instance with omitted rotation_deg (implicit 0)
+    // writes BIMCraft angle = 180.0 so BIMCraft reproduces MirrorX.
+    let ir_implicit_zero = json!({
+        "schema_version": "0.3",
+        "units": "mm",
+        "source": { "id": "test:implicit-zero" },
+        "elements": [
+            { "sync_key": "lvl/1", "kind": "level", "name": "Level 1", "elevation": 0.0 },
+            {
+                "sync_key": "comp/mirrored_zero",
+                "kind": "family_instance",
+                "family_name": "AsymL",
+                "type_name": "TypeA",
+                "level": "Level 1",
+                "location": [1000.0, 500.0, 0.0],
+                "mirrored": true
+            }
+        ]
+    });
+    let wb_zero = convert_ir_to_bimc_project_with_diagnostics(&ir_implicit_zero, None, None).unwrap();
+    let comp_zero = wb_zero.project["elements"]
+        .as_object()
+        .unwrap()
+        .values()
+        .find(|e| e["category"] == "component")
+        .expect("written component");
+    assert_eq!(comp_zero["mirrored"], json!(true));
+    assert!((comp_zero["angle"].as_f64().unwrap() - 180.0).abs() < 1e-6);
+}
+
+#[test]
+fn arc228_family_sketch_sub_1mm_edges_cleaned_and_preserve_parametric_volume() {
+    // Three wedge families (base 1000 mm x height 500 mm, extruded 400 mm -> exact vol 100_000_000 mm^3),
+    // each with a 0.3 mm short edge in a different position:
+    //   1) WedgeStart: extra vertex 0.3 mm from corner on first edge
+    //   2) WedgeWrap:  0.3 mm closing wrap-around edge at end of sketch
+    //   3) WedgeBevel: non-collinear 0.3 mm micro-bevel at a corner
+    let project = json!({
+        "format": 22,
+        "name": "Short Edge Family Sketch Cleanup",
+        "uid": 22801,
+        "next_id": 100,
+        "units": "mm",
+        "materials": {},
+        "library": {
+            "1": { "kind": "family", "name": "WedgeStart", "guid": "f-ws" },
+            "2": { "kind": "family-type", "name": "WedgeStart: A", "guid": "ft-ws" },
+            "3": { "kind": "family", "name": "WedgeWrap", "guid": "f-ww" },
+            "4": { "kind": "family-type", "name": "WedgeWrap: A", "guid": "ft-ww" },
+            "5": { "kind": "family", "name": "WedgeBevel", "guid": "f-wb" },
+            "6": { "kind": "family-type", "name": "WedgeBevel: A", "guid": "ft-wb" }
+        },
+        "families": {
+            "WedgeStart": {
+                "category": "generic",
+                "types": { "A": {} },
+                "forms": [{
+                    "host": { "plane": "9e3c0a10-1f0b-4d8c-8a5e-0000000000a1" },
+                    "sketch": [
+                        { "start": [0.0, 0.0], "end": [0.3, 0.0] },
+                        { "start": [0.3, 0.0], "end": [1000.0, 0.0] },
+                        { "start": [1000.0, 0.0], "end": [0.0, 500.0] },
+                        { "start": [0.0, 500.0], "end": [0.0, 0.0] }
+                    ],
+                    "from": 0.0,
+                    "to": 400.0
+                }]
+            },
+            "WedgeWrap": {
+                "category": "generic",
+                "types": { "A": {} },
+                "forms": [{
+                    "host": { "plane": "9e3c0a10-1f0b-4d8c-8a5e-0000000000a1" },
+                    "sketch": [
+                        { "start": [0.3, 0.0], "end": [1000.0, 0.0] },
+                        { "start": [1000.0, 0.0], "end": [0.0, 500.0] },
+                        { "start": [0.0, 500.0], "end": [0.0, 0.0] },
+                        { "start": [0.0, 0.0], "end": [0.3, 0.0] }
+                    ],
+                    "from": 0.0,
+                    "to": 400.0
+                }]
+            },
+            "WedgeBevel": {
+                "category": "generic",
+                "types": { "A": {} },
+                "forms": [{
+                    "host": { "plane": "9e3c0a10-1f0b-4d8c-8a5e-0000000000a1" },
+                    "sketch": [
+                        { "start": [0.0, 0.0], "end": [1000.0, 0.0] },
+                        { "start": [1000.0, 0.0], "end": [1000.0, 0.3] },
+                        { "start": [1000.0, 0.3], "end": [0.0, 500.0] },
+                        { "start": [0.0, 500.0], "end": [0.0, 0.0] }
+                    ],
+                    "from": 0.0,
+                    "to": 400.0
+                }]
+            }
+        },
+        "elements": {
+            "10": { "guid": "lvl-1", "category": "level", "name": "Level 1", "elevation": 0.0 },
+            "11": { "guid": "c-ws", "category": "component", "family": "f-ws", "type": "ft-ws", "level": "lvl-1", "at": [0.0, 0.0] },
+            "12": { "guid": "c-ww", "category": "component", "family": "f-ww", "type": "ft-ww", "level": "lvl-1", "at": [2000.0, 0.0] },
+            "13": { "guid": "c-wb", "category": "component", "family": "f-wb", "type": "ft-wb", "level": "lvl-1", "at": [4000.0, 0.0] }
+        }
+    });
+
+    let ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+    let diags = ir["diagnostics"].as_array().cloned().unwrap_or_default();
+    assert!(
+        !diags.iter().any(|d| d["code"] == "BIMCRAFT_FAMILY_PARAMETRIC_DROPPED"),
+        "cleaned short-edge wedges must not emit BIMCRAFT_FAMILY_PARAMETRIC_DROPPED: {:?}",
+        diags
+    );
+
+    let mut level_z = HashMap::new();
+    level_z.insert("level 1".to_string(), 0.0);
+    let ctx = bimmux_geom::IrV03Context::from_doc(&ir, 1.0, &level_z);
+    let fdefs = ir["family_definitions"].as_array().unwrap();
+    let elems = ir["elements"].as_array().unwrap();
+    let expected_vol = 0.5 * 1000.0 * 500.0 * 400.0; // 100_000_000 mm^3
+
+    for (fam_name, comp_guid) in [
+        ("WedgeStart", "c-ws"),
+        ("WedgeWrap", "c-ww"),
+        ("WedgeBevel", "c-wb"),
+    ] {
+        let fdef = fdefs
+            .iter()
+            .find(|f| f["name"] == fam_name)
+            .unwrap_or_else(|| panic!("missing family_definition {fam_name}"));
+        let forms = fdef["parametric"]["forms"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{fam_name} must preserve parametric.forms"));
+        assert_eq!(forms.len(), 1);
+        assert_eq!(forms[0]["kind"], "polygon_extrusion");
+
+        let profile = forms[0]["profile"].as_array().unwrap();
+        assert_eq!(
+            profile.len(),
+            3,
+            "{fam_name} should simplify 4-vertex wedge with 0.3 mm short edge down to 3 vertices: {:?}",
+            profile
+        );
+        let pts: Vec<[f64; 2]> = profile
+            .iter()
+            .map(|p| {
+                let x = p[0].as_str().unwrap().parse::<f64>().unwrap();
+                let y = p[1].as_str().unwrap().parse::<f64>().unwrap();
+                [x, y]
+            })
+            .collect();
+        for i in 0..pts.len() {
+            let a = pts[i];
+            let b = pts[(i + 1) % pts.len()];
+            let edge_len = (b[0] - a[0]).hypot(b[1] - a[1]);
+            assert!(
+                edge_len >= 0.85,
+                "{fam_name} edge {i} length {edge_len:.4} mm must be >= 0.85 mm"
+            );
+        }
+
+        let el = elems
+            .iter()
+            .find(|e| e["extensions"]["bimcraft_guid"] == comp_guid)
+            .unwrap();
+        let parts = bimmux_geom::build_family_instance_v03_parts(
+            el,
+            &ctx,
+            1.0,
+            0.0,
+            [0.8, 0.8, 0.8, 1.0],
+        );
+        assert!(!parts.is_empty());
+        let vol: f64 = parts
+            .iter()
+            .map(|((vs, ts), _, _)| {
+                ts.iter()
+                    .map(|&[a, b, c]| {
+                        let p0 = vs[a as usize];
+                        let p1 = vs[b as usize];
+                        let p2 = vs[c as usize];
+                        let cr = [
+                            p1[1] * p2[2] - p1[2] * p2[1],
+                            p1[2] * p2[0] - p1[0] * p2[2],
+                            p1[0] * p2[1] - p1[1] * p2[0],
+                        ];
+                        (p0[0] * cr[0] + p0[1] * cr[1] + p0[2] * cr[2]) / 6.0
+                    })
+                    .sum::<f64>()
+            })
+            .sum();
+        let rel_err = (vol - expected_vol).abs() / expected_vol;
+        assert!(
+            rel_err < 0.005,
+            "{fam_name} volume {vol:.1} mm^3 deviates from expected {expected_vol:.1} mm^3 by {:.3}%",
+            rel_err * 100.0
+        );
+    }
+}
+
+#[test]
+fn arc228_degenerate_family_sketch_emits_parametric_dropped_warning() {
+    let project = json!({
+        "format": 22,
+        "name": "Degenerate Family Sketch Warning",
+        "uid": 22802,
+        "next_id": 100,
+        "units": "mm",
+        "materials": {},
+        "library": {
+            "1": { "kind": "family", "name": "CollapsedLineFam", "guid": "f-line" },
+            "2": { "kind": "family-type", "name": "CollapsedLineFam: A", "guid": "ft-line" },
+            "3": { "kind": "family", "name": "MicroTriFam", "guid": "f-micro" },
+            "4": { "kind": "family-type", "name": "MicroTriFam: A", "guid": "ft-micro" }
+        },
+        "families": {
+            "CollapsedLineFam": {
+                "category": "generic",
+                "types": { "A": {} },
+                "forms": [{
+                    "host": { "plane": "9e3c0a10-1f0b-4d8c-8a5e-0000000000a1" },
+                    "sketch": [
+                        { "start": [0.0, 0.0], "end": [500.0, 0.0] },
+                        { "start": [500.0, 0.0], "end": [0.0, 0.0] }
+                    ],
+                    "from": 0.0,
+                    "to": 400.0
+                }]
+            },
+            "MicroTriFam": {
+                "category": "generic",
+                "types": { "A": {} },
+                "forms": [{
+                    "host": { "plane": "9e3c0a10-1f0b-4d8c-8a5e-0000000000a1" },
+                    "sketch": [
+                        { "start": [0.0, 0.0], "end": [0.4, 0.0] },
+                        { "start": [0.4, 0.0], "end": [0.0, 0.4] },
+                        { "start": [0.0, 0.4], "end": [0.0, 0.0] }
+                    ],
+                    "from": 0.0,
+                    "to": 400.0
+                }]
+            }
+        },
+        "elements": {
+            "10": { "guid": "lvl-1", "category": "level", "name": "Level 1", "elevation": 0.0 },
+            "11": { "guid": "c-line", "category": "component", "family": "f-line", "type": "ft-line", "level": "lvl-1", "at": [0.0, 0.0] },
+            "12": { "guid": "c-micro", "category": "component", "family": "f-micro", "type": "ft-micro", "level": "lvl-1", "at": [1000.0, 0.0] }
+        }
+    });
+
+    let ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+    let fdefs = ir["family_definitions"].as_array().unwrap();
+    let diags = ir["diagnostics"].as_array().unwrap();
+
+    for fam_name in ["CollapsedLineFam", "MicroTriFam"] {
+        let fdef = fdefs.iter().find(|f| f["name"] == fam_name).unwrap();
+        assert!(
+            fdef.get("parametric").is_none(),
+            "{fam_name} genuinely degenerate sketch should not emit parametric forms"
+        );
+        let dropped_warn = diags
+            .iter()
+            .find(|d| {
+                d["level"] == "warn"
+                    && d["code"] == "BIMCRAFT_FAMILY_PARAMETRIC_DROPPED"
+                    && d["metrics"]["family_name"] == fam_name
+            })
+            .unwrap_or_else(|| {
+                panic!("missing BIMCRAFT_FAMILY_PARAMETRIC_DROPPED warn for {fam_name}: {diags:?}")
+            });
+        let msg = dropped_warn["message"].as_str().unwrap_or("");
+        assert!(
+            msg.contains(fam_name),
+            "warning message must name family '{fam_name}': {msg}"
+        );
+        let reason = dropped_warn["metrics"]["reason"].as_str().unwrap_or("");
+        assert!(
+            !reason.is_empty(),
+            "warning metrics.reason must be non-empty for {fam_name}"
+        );
+        let fam_key = dropped_warn["metrics"]["family_key"].as_str().unwrap_or("");
+        assert_eq!(fam_key, fdef["key"].as_str().unwrap());
+    }
+}
+
+#[test]
 fn arc234_room_bounding_roundtrip_across_walls_slabs_columns_and_base_clear() {
     let base_project = json!({
         "format": 22,
