@@ -3159,10 +3159,124 @@ fn extract_bimc_sketch_curves(
         });
     }
 
+    clean_short_line_curves(&mut json_curves, &mut eval_curves, FAMILY_SKETCH_MIN_EDGE_MM);
+
     if json_curves.is_empty() {
         None
     } else {
         Some((json_curves, eval_curves))
+    }
+}
+
+/// Convert between BIMCraft's unhosted component `angle` (which applies `Rot(angle) * MirrorY`
+/// when `mirrored: true`) and Scene/BIM IR's `rotation_deg` (which applies `Rot(rot) * MirrorX`
+/// when `mirrored: true`). Since `Rot(a) * MirrorY == Rot(a + 180 deg) * MirrorX`, this mapping
+/// is an involution on `[0, 360)`.
+fn mirror_axis_adjusted_angle_deg(angle_deg: f64, mirrored: bool) -> f64 {
+    if !mirrored || !angle_deg.is_finite() {
+        return angle_deg;
+    }
+    let norm = (angle_deg + 180.0).rem_euclid(360.0);
+    if norm.abs() < 1e-9 || (norm - 360.0).abs() < 1e-9 {
+        0.0
+    } else {
+        norm
+    }
+}
+
+/// Minimum edge length (mm) enforced on family sketch polygon loops.
+/// Safely above Revit's `Application.ShortCurveTolerance` (1/384 ft ≈ 0.794 mm)
+/// and aligned with the 1.0 mm short-edge threshold.
+const FAMILY_SKETCH_MIN_EDGE_MM: f64 = 1.0;
+
+fn clean_short_line_curves(
+    json_curves: &mut Vec<Value>,
+    eval_curves: &mut Vec<bimmux_geom::SketchCurve2dEval>,
+    min_edge_mm: f64,
+) {
+    const ENDPOINT_TOL: f64 = 1e-3;
+    loop {
+        if eval_curves.len() <= 3 {
+            break;
+        }
+        let mut shortest: Option<(usize, f64, [f64; 2], [f64; 2])> = None;
+        for (i, c) in eval_curves.iter().enumerate() {
+            if let bimmux_geom::SketchCurve2dEval::Line { start, end } = *c {
+                let len = (end[0] - start[0]).hypot(end[1] - start[1]);
+                if len < min_edge_mm && shortest.is_none_or(|(_, bl, _, _)| len < bl) {
+                    shortest = Some((i, len, start, end));
+                }
+            }
+        }
+        let Some((idx, _, s_pt, e_pt)) = shortest else {
+            break;
+        };
+        let Some(s_expr) = json_curves
+            .get(idx)
+            .and_then(|v| v.get("start"))
+            .cloned()
+        else {
+            break;
+        };
+
+        // Reconnect any neighbor segment whose endpoint meets `e_pt` onto `s_pt`.
+        let mut stitched = false;
+        let mut neighbor_idx: Option<(usize, bool)> = None;
+        for (j, c) in eval_curves.iter().enumerate() {
+            if j == idx {
+                continue;
+            }
+            match *c {
+                bimmux_geom::SketchCurve2dEval::Line { start, end } => {
+                    if (start[0] - e_pt[0]).hypot(start[1] - e_pt[1]) <= ENDPOINT_TOL {
+                        neighbor_idx = Some((j, true));
+                        break;
+                    }
+                    if (end[0] - e_pt[0]).hypot(end[1] - e_pt[1]) <= ENDPOINT_TOL {
+                        neighbor_idx = Some((j, false));
+                        break;
+                    }
+                }
+                bimmux_geom::SketchCurve2dEval::Arc { start, end, .. } => {
+                    if (start[0] - e_pt[0]).hypot(start[1] - e_pt[1]) <= ENDPOINT_TOL
+                        && (end[0] - s_pt[0]).hypot(end[1] - s_pt[1]) >= min_edge_mm
+                    {
+                        neighbor_idx = Some((j, true));
+                        break;
+                    }
+                    if (end[0] - e_pt[0]).hypot(end[1] - e_pt[1]) <= ENDPOINT_TOL
+                        && (start[0] - s_pt[0]).hypot(start[1] - s_pt[1]) >= min_edge_mm
+                    {
+                        neighbor_idx = Some((j, false));
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some((j, replace_start)) = neighbor_idx {
+            let key = if replace_start { "start" } else { "end" };
+            match &mut eval_curves[j] {
+                bimmux_geom::SketchCurve2dEval::Line { start, end }
+                | bimmux_geom::SketchCurve2dEval::Arc { start, end, .. } => {
+                    if replace_start {
+                        *start = s_pt;
+                    } else {
+                        *end = s_pt;
+                    }
+                }
+                _ => {}
+            }
+            if let Some(obj) = json_curves.get_mut(j).and_then(Value::as_object_mut) {
+                obj.insert(key.to_string(), s_expr);
+            }
+            eval_curves.remove(idx);
+            json_curves.remove(idx);
+            stitched = true;
+        }
+        if !stitched {
+            break;
+        }
     }
 }
 
@@ -3189,6 +3303,110 @@ struct ExtractedSketchLoops {
     solids: Vec<PolygonSolid2d>,
     used_arc_or_circle: bool,
     open_or_invalid: bool,
+    invalid_reasons: Vec<String>,
+}
+
+fn expr_pair_has_formula(pair: &[String; 2]) -> bool {
+    pair[0].trim().parse::<f64>().is_err() || pair[1].trim().parse::<f64>().is_err()
+}
+
+fn drop_vertex_copy(pts: &[[f64; 2]], drop_idx: usize) -> Vec<[f64; 2]> {
+    let mut out = Vec::with_capacity(pts.len().saturating_sub(1));
+    for (k, &p) in pts.iter().enumerate() {
+        if k != drop_idx {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// Clean consecutive vertices closer than `min_edge_mm` (including the wrap-around closing edge)
+/// while minimizing shape/area distortion and avoiding self-intersections, then re-validate
+/// vertex count, edge lengths, positive area, and non-self-intersection.
+fn simplify_and_validate_family_loop(
+    mut lp: PolygonLoop2d,
+    min_edge_mm: f64,
+) -> Result<PolygonLoop2d, String> {
+    if lp.pts.len() != lp.exprs.len() {
+        return Err("mismatched vertex and expression counts in sketch loop".to_string());
+    }
+    if lp
+        .pts
+        .iter()
+        .any(|p| !p[0].is_finite() || !p[1].is_finite())
+    {
+        return Err("non-finite coordinate in sketch loop".to_string());
+    }
+
+    loop {
+        let n = lp.pts.len();
+        if n < 3 {
+            return Err("sketch loop collapsed below 3 vertices after short-edge cleanup".to_string());
+        }
+        let mut shortest: Option<(usize, f64)> = None;
+        for i in 0..n {
+            let a = lp.pts[i];
+            let b = lp.pts[(i + 1) % n];
+            let len = (b[0] - a[0]).hypot(b[1] - a[1]);
+            if len < min_edge_mm && shortest.is_none_or(|(_, bl)| len < bl) {
+                shortest = Some((i, len));
+            }
+        }
+        let Some((i, min_len)) = shortest else {
+            break;
+        };
+        if n == 3 {
+            return Err(format!(
+                "sketch loop has edge shorter than {:.2} mm ({:.3} mm) and collapses below 3 vertices",
+                min_edge_mm, min_len
+            ));
+        }
+
+        let j = (i + 1) % n;
+        let prev_i = (i + n - 1) % n;
+        let next_j = (j + 1) % n;
+
+        let cand_i = drop_vertex_copy(&lp.pts, i);
+        let cand_j = drop_vertex_copy(&lp.pts, j);
+        let i_valid = !loop_self_intersects_2d(&cand_i) && polygon_area_xy_mm2(&cand_i) > 1e-3;
+        let j_valid = !loop_self_intersects_2d(&cand_j) && polygon_area_xy_mm2(&cand_j) > 1e-3;
+
+        // Area deviation caused by removing vertex `i` vs vertex `j` (0 for collinear extra vertices).
+        let dev_i = cross_2d(lp.pts[prev_i], lp.pts[i], lp.pts[j]).abs();
+        let dev_j = cross_2d(lp.pts[i], lp.pts[j], lp.pts[next_j]).abs();
+
+        let drop_idx = if i_valid && !j_valid {
+            i
+        } else if j_valid && !i_valid {
+            j
+        } else if (dev_i - dev_j).abs() > 1e-6 {
+            if dev_i < dev_j { i } else { j }
+        } else {
+            let i_formula = expr_pair_has_formula(&lp.exprs[i]);
+            let j_formula = expr_pair_has_formula(&lp.exprs[j]);
+            if i_formula && !j_formula {
+                j
+            } else if j_formula && !i_formula {
+                i
+            } else {
+                j
+            }
+        };
+
+        lp.pts.remove(drop_idx);
+        lp.exprs.remove(drop_idx);
+    }
+
+    if lp.pts.len() < 3 {
+        return Err("sketch loop has fewer than 3 vertices".to_string());
+    }
+    if polygon_area_xy_mm2(&lp.pts) <= 1e-2 {
+        return Err("sketch loop encloses degenerate zero area".to_string());
+    }
+    if loop_self_intersects_2d(&lp.pts) {
+        return Err("sketch loop self-intersects".to_string());
+    }
+    Ok(lp)
 }
 
 fn extract_sketch_polygon_loops(
@@ -3200,6 +3418,7 @@ fn extract_sketch_polygon_loops(
     let mut open_segs: Vec<OpenSketchSeg> = Vec::new();
     let mut used_arc_or_circle = false;
     let mut open_or_invalid = false;
+    let mut invalid_reasons: Vec<String> = Vec::new();
 
     for seg in sketch {
         // Whole circle: { centre: [cx, cy], radius: r }
@@ -3214,36 +3433,53 @@ fn extract_sketch_polygon_loops(
                     eval_simple_expr(r_val, vars),
                 ) {
                     if r > 0.1 && cx.is_finite() && cy.is_finite() && r.is_finite() {
-                        const CIRCLE_SEGS: usize = 32;
-                        let mut pts = Vec::with_capacity(CIRCLE_SEGS);
-                        let mut exprs = Vec::with_capacity(CIRCLE_SEGS);
-                        for i in 0..CIRCLE_SEGS {
-                            let ang = (i as f64) * std::f64::consts::TAU / (CIRCLE_SEGS as f64);
+                        let circle_segs = ((std::f64::consts::TAU * r
+                            / (FAMILY_SKETCH_MIN_EDGE_MM * 1.1))
+                            .floor() as usize)
+                            .clamp(3, 32);
+                        let mut pts = Vec::with_capacity(circle_segs);
+                        let mut exprs = Vec::with_capacity(circle_segs);
+                        for i in 0..circle_segs {
+                            let ang =
+                                (i as f64) * std::f64::consts::TAU / (circle_segs as f64);
                             let px = cx + r * ang.cos();
                             let py = cy + r * ang.sin();
                             pts.push([px, py]);
                             exprs.push([fmt_num_expr(px), fmt_num_expr(py)]);
                         }
-                        closed_loops.push(PolygonLoop2d { pts, exprs });
+                        match simplify_and_validate_family_loop(
+                            PolygonLoop2d { pts, exprs },
+                            FAMILY_SKETCH_MIN_EDGE_MM,
+                        ) {
+                            Ok(clean_lp) => closed_loops.push(clean_lp),
+                            Err(reason) => {
+                                open_or_invalid = true;
+                                invalid_reasons.push(reason);
+                            }
+                        }
                         used_arc_or_circle = true;
                         continue;
                     }
                 }
             }
             open_or_invalid = true;
+            invalid_reasons.push("invalid circle segment in sketch".to_string());
             continue;
         }
 
         let Some(s_arr) = seg.get("start").and_then(Value::as_array) else {
             open_or_invalid = true;
+            invalid_reasons.push("sketch segment missing 'start' point".to_string());
             continue;
         };
         let Some(e_arr) = seg.get("end").and_then(Value::as_array) else {
             open_or_invalid = true;
+            invalid_reasons.push("sketch segment missing 'end' point".to_string());
             continue;
         };
         if s_arr.len() < 2 || e_arr.len() < 2 {
             open_or_invalid = true;
+            invalid_reasons.push("sketch segment endpoint has fewer than 2 coordinates".to_string());
             continue;
         }
         let (Some(su), Some(sv), Some(eu), Some(ev)) = (
@@ -3253,10 +3489,12 @@ fn extract_sketch_polygon_loops(
             eval_simple_expr(&e_arr[1], vars),
         ) else {
             open_or_invalid = true;
+            invalid_reasons.push("sketch segment expression could not be evaluated".to_string());
             continue;
         };
         if !su.is_finite() || !sv.is_finite() || !eu.is_finite() || !ev.is_finite() {
             open_or_invalid = true;
+            invalid_reasons.push("sketch segment has non-finite coordinates".to_string());
             continue;
         }
 
@@ -3293,7 +3531,12 @@ fn extract_sketch_polygon_loops(
                 let cy = (sv + ev) * 0.5 + left[1] * d_left;
                 let r = (su - cx).hypot(sv - cy);
                 let a0 = (sv - cy).atan2(su - cx);
-                let n_steps = ((turn_deg.abs() / 15.0).ceil() as usize).clamp(4, 48);
+                let max_by_len = ((r * theta.abs() / (FAMILY_SKETCH_MIN_EDGE_MM * 1.1)).floor()
+                    as usize)
+                    .max(1);
+                let n_steps = ((turn_deg.abs() / 15.0).ceil() as usize)
+                    .clamp(4, 48)
+                    .min(max_by_len);
                 let mut prev_pt = s_pt;
                 let mut prev_ex = s_expr.clone();
                 for k in 1..=n_steps {
@@ -3318,8 +3561,12 @@ fn extract_sketch_polygon_loops(
         }
     }
 
-    // Chain open segments into closed loops (segments may appear in any order)
+    // Chain open segments into closed loops (segments may appear in any order).
+    // Prefer exact endpoint matches (<= 1e-3 mm) before fuzzy closing (<= 0.5 mm)
+    // so short (< 0.5 mm) segments are still consumed cleanly into the loop before
+    // vertex simplification removes edges shorter than Revit's tolerance.
     let mut used = vec![false; open_segs.len()];
+    const EXACT_SNAP_TOL: f64 = 1e-3;
     const SNAP_TOL: f64 = 0.5;
     for start_idx in 0..open_segs.len() {
         if used[start_idx] {
@@ -3334,29 +3581,56 @@ fn extract_sketch_polygon_loops(
         loop {
             let tail = pts[pts.len() - 1];
             let head = pts[0];
-            if pts.len() >= 3 && (tail[0] - head[0]).hypot(tail[1] - head[1]) <= SNAP_TOL {
+            let close_dist = (tail[0] - head[0]).hypot(tail[1] - head[1]);
+            if pts.len() >= 3 && close_dist <= EXACT_SNAP_TOL {
                 pts.pop();
                 exprs.pop();
                 closed = true;
                 break;
             }
 
-            let mut next_match: Option<(usize, bool, f64)> = None;
+            let mut exact_match: Option<(usize, bool, f64)> = None;
+            let mut fuzzy_match: Option<(usize, bool, f64)> = None;
             for (j, seg) in open_segs.iter().enumerate() {
                 if used[j] {
                     continue;
                 }
                 let d_fwd = (seg.0[0] - tail[0]).hypot(seg.0[1] - tail[1]);
-                if d_fwd <= SNAP_TOL && next_match.is_none_or(|(_, _, bd)| d_fwd < bd) {
-                    next_match = Some((j, false, d_fwd));
+                if d_fwd <= EXACT_SNAP_TOL && exact_match.is_none_or(|(_, _, bd)| d_fwd < bd) {
+                    exact_match = Some((j, false, d_fwd));
+                }
+                if d_fwd <= SNAP_TOL && fuzzy_match.is_none_or(|(_, _, bd)| d_fwd < bd) {
+                    fuzzy_match = Some((j, false, d_fwd));
                 }
                 let d_rev = (seg.1[0] - tail[0]).hypot(seg.1[1] - tail[1]);
-                if d_rev <= SNAP_TOL && next_match.is_none_or(|(_, _, bd)| d_rev < bd) {
-                    next_match = Some((j, true, d_rev));
+                if d_rev <= EXACT_SNAP_TOL && exact_match.is_none_or(|(_, _, bd)| d_rev < bd) {
+                    exact_match = Some((j, true, d_rev));
+                }
+                if d_rev <= SNAP_TOL && fuzzy_match.is_none_or(|(_, _, bd)| d_rev < bd) {
+                    fuzzy_match = Some((j, true, d_rev));
                 }
             }
 
-            if let Some((j, rev, _)) = next_match {
+            if let Some((j, rev, _)) = exact_match {
+                used[j] = true;
+                if rev {
+                    pts.push(open_segs[j].0);
+                    exprs.push(open_segs[j].2.clone());
+                } else {
+                    pts.push(open_segs[j].1);
+                    exprs.push(open_segs[j].3.clone());
+                }
+                continue;
+            }
+
+            if pts.len() >= 3 && close_dist <= SNAP_TOL {
+                pts.pop();
+                exprs.pop();
+                closed = true;
+                break;
+            }
+
+            if let Some((j, rev, _)) = fuzzy_match {
                 used[j] = true;
                 if rev {
                     pts.push(open_segs[j].0);
@@ -3370,10 +3644,20 @@ fn extract_sketch_polygon_loops(
             }
         }
 
-        if closed && pts.len() >= 3 && polygon_area_xy_mm2(&pts) > 1e-3 {
-            closed_loops.push(PolygonLoop2d { pts, exprs });
+        if closed {
+            match simplify_and_validate_family_loop(
+                PolygonLoop2d { pts, exprs },
+                FAMILY_SKETCH_MIN_EDGE_MM,
+            ) {
+                Ok(clean_lp) => closed_loops.push(clean_lp),
+                Err(reason) => {
+                    open_or_invalid = true;
+                    invalid_reasons.push(reason);
+                }
+            }
         } else {
             open_or_invalid = true;
+            invalid_reasons.push("sketch segments do not form a closed loop".to_string());
         }
     }
 
@@ -3382,6 +3666,7 @@ fn extract_sketch_polygon_loops(
             solids: Vec::new(),
             used_arc_or_circle,
             open_or_invalid: true,
+            invalid_reasons,
         };
     }
 
@@ -3448,6 +3733,7 @@ fn extract_sketch_polygon_loops(
         solids,
         used_arc_or_circle,
         open_or_invalid,
+        invalid_reasons,
     }
 }
 
@@ -3765,8 +4051,10 @@ fn infer_form_subcategory(
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 fn extract_parametric_family_spec(
     fam_name: &str,
+    fam_key: &str,
     fam_val: &Value,
     bc_cat: &str,
     default_vars: &HashMap<String, f64>,
@@ -3784,6 +4072,8 @@ fn extract_parametric_family_spec(
     let mut used_custom_planes: BTreeMap<String, Value> = BTreeMap::new();
     let mut forms_out: Vec<Value> = Vec::with_capacity(forms_arr.len());
     let mut prior_solids: Vec<(String, [f64; 6])> = Vec::new();
+    let mut had_non_mesh_forms = false;
+    let mut dropped_reasons: Vec<String> = Vec::new();
 
     for (idx, form) in forms_arr.iter().enumerate() {
         let form_id = format!("form_{}", idx);
@@ -3797,6 +4087,8 @@ fn extract_parametric_family_spec(
         };
 
         if let Some(reason) = detect_unsupported_form_reason(form) {
+            had_non_mesh_forms = true;
+            dropped_reasons.push(format!("{}: unsupported '{}' geometry", form_id, reason));
             diagnostics_out.push(json!({
                 "filter": "bimmux-bimcraft",
                 "level": "warn",
@@ -3820,8 +4112,10 @@ fn extract_parametric_family_spec(
         if has_mesh_only {
             continue;
         }
+        had_non_mesh_forms = true;
 
         let Some((frame, custom_plane_guid)) = resolve_form_plane_frame(form, &plane_frames) else {
+            dropped_reasons.push(format!("{}: unsupported host plane/line", form_id));
             diagnostics_out.push(json!({
                 "filter": "bimmux-bimcraft",
                 "level": "warn",
@@ -3953,6 +4247,10 @@ fn extract_parametric_family_spec(
                     }
                 }
             }
+            dropped_reasons.push(format!(
+                "{}: blend contours or from/to bounds could not be extracted",
+                form_id
+            ));
             diagnostics_out.push(json!({
                 "filter": "bimmux-bimcraft",
                 "level": "warn",
@@ -4078,15 +4376,23 @@ fn extract_parametric_family_spec(
                 }));
             }
             if extracted.solids.is_empty() || (to_v - from_v).abs() < 0.1 {
+                let detail = if (to_v - from_v).abs() < 0.1 {
+                    "extrusion depth is less than 0.1 mm".to_string()
+                } else if !extracted.invalid_reasons.is_empty() {
+                    extracted.invalid_reasons.join(", ")
+                } else {
+                    "sketch could not be extracted into a closed extrusion polygon".to_string()
+                };
+                dropped_reasons.push(format!("{}: {}", form_id, detail));
                 diagnostics_out.push(json!({
                     "filter": "bimmux-bimcraft",
                     "level": "warn",
                     "code": "BIMCRAFT_UNSUPPORTED_FAMILY_FORM",
                     "message": format!(
-                        "Family '{}' form '{}' sketch could not be extracted into a closed extrusion polygon; skipped instead of substituting a bounding box.",
-                        fam_name, form_id
+                        "Family '{}' form '{}' sketch could not be extracted into a closed extrusion polygon ({}); skipped instead of substituting a bounding box.",
+                        fam_name, form_id, detail
                     ),
-                    "metrics": { "family": fam_name, "form_id": form_id, "unsupported_kind": "invalid_sketch" }
+                    "metrics": { "family": fam_name, "form_id": form_id, "unsupported_kind": "invalid_sketch", "reason": detail }
                 }));
                 continue;
             }
@@ -4108,6 +4414,20 @@ fn extract_parametric_family_spec(
                 let Some(raw_mesh) =
                     build_polygon_extrusion_raw_mesh_in_frame(solid, &frame, from_v, to_v)
                 else {
+                    dropped_reasons.push(format!(
+                        "{}: polygon extrusion mesh triangulation failed",
+                        form_id
+                    ));
+                    diagnostics_out.push(json!({
+                        "filter": "bimmux-bimcraft",
+                        "level": "warn",
+                        "code": "BIMCRAFT_UNSUPPORTED_FAMILY_FORM",
+                        "message": format!(
+                            "Family '{}' form '{}' polygon extrusion could not be triangulated into a valid solid mesh.",
+                            fam_name, form_id
+                        ),
+                        "metrics": { "family": fam_name, "form_id": form_id, "unsupported_kind": "triangulation_failed" }
+                    }));
                     continue;
                 };
                 let sub_id = if multi {
@@ -4192,6 +4512,7 @@ fn extract_parametric_family_spec(
                 forms_out.push(Value::Object(fo));
             }
         } else {
+            dropped_reasons.push(format!("{}: missing valid sketch or from/to bounds", form_id));
             diagnostics_out.push(json!({
                 "filter": "bimmux-bimcraft",
                 "level": "warn",
@@ -4203,6 +4524,33 @@ fn extract_parametric_family_spec(
                 "metrics": { "family": fam_name, "form_id": form_id, "unsupported_kind": "missing_sketch_or_bounds" }
             }));
         }
+    }
+
+    if had_non_mesh_forms && !dropped_reasons.is_empty() {
+        let reason = dropped_reasons.join("; ");
+        let dropped_entire = forms_out.is_empty();
+        diagnostics_out.push(json!({
+            "filter": "bimmux-bimcraft",
+            "level": "warn",
+            "code": "BIMCRAFT_FAMILY_PARAMETRIC_DROPPED",
+            "message": if dropped_entire {
+                format!(
+                    "Family '{}' ({}) parametric geometry could not be converted ({}); dropped parametric block.",
+                    fam_name, fam_key, reason
+                )
+            } else {
+                format!(
+                    "Family '{}' ({}) had parametric form(s) that could not be converted ({}).",
+                    fam_name, fam_key, reason
+                )
+            },
+            "metrics": {
+                "family_name": fam_name,
+                "family_key": fam_key,
+                "reason": reason,
+                "dropped_entire_parametric": dropped_entire
+            }
+        }));
     }
 
     if forms_out.is_empty() {
@@ -5833,6 +6181,17 @@ pub fn convert_bimc_project_with_drawings(
                     obj.insert("type_name".to_string(), json!(type_name));
                     obj.insert("level".to_string(), json!(lvl_name));
 
+                    // HostRef::Face support (`host: { host: { face: { element, face } }, uv, offset }` or direct `{ face: ... }`)
+                    let resolved_face_host = extract_component_face_host(el).and_then(
+                        |(host_guid, face_role, uv, host_offset)| {
+                            host_sync_keys_by_guid
+                                .get(&host_guid)
+                                .cloned()
+                                .map(|host_sk| (host_sk, face_role, uv, host_offset))
+                        },
+                    );
+                    let is_mirrored = el.get("mirrored").and_then(Value::as_bool).unwrap_or(false);
+
                     if !adaptive_pts.is_empty() {
                         obj.insert("adaptive_points".to_string(), json!(adaptive_pts));
                     } else if let Some(at) = at_opt {
@@ -5844,27 +6203,33 @@ pub fn convert_bimc_project_with_drawings(
                                 lvl_elev + offset - origin_shift[2]
                             ]),
                         );
-                        obj.insert("rotation_deg".to_string(), json!(angle));
+                        // Unhosted BIMCraft components with `mirrored: true` reflect across local Y
+                        // (`Rot(angle) * MirrorY`), whereas IR / bimmux-geom / Revit mirror across
+                        // local X (`Rot(rotation_deg) * MirrorX`). Shift by 180 deg so both match:
+                        // `Rot(angle) * MirrorY == Rot(angle + 180 deg) * MirrorX`.
+                        let ir_rot = if resolved_face_host.is_none() {
+                            mirror_axis_adjusted_angle_deg(angle, is_mirrored)
+                        } else {
+                            angle
+                        };
+                        obj.insert("rotation_deg".to_string(), json!(ir_rot));
                     }
 
-                    // HostRef::Face support (`host: { host: { face: { element, face } }, uv, offset }` or direct `{ face: ... }`)
-                    if let Some((host_guid, face_role, uv, host_offset)) = extract_component_face_host(el) {
-                        if let Some(host_sk) = host_sync_keys_by_guid.get(&host_guid) {
-                            face_hosted_families.insert(fam_name.clone());
-                            obj.insert("host_sync_key".to_string(), json!(host_sk));
-                            let mut hf = Map::new();
-                            hf.insert("face".to_string(), json!(face_role));
-                            if let Some(uv_arr) = uv {
-                                hf.insert("uv".to_string(), json!(uv_arr));
-                            }
-                            if host_offset.abs() > 1e-6 {
-                                hf.insert("offset".to_string(), json!(host_offset));
-                            }
-                            obj.insert("host_face".to_string(), Value::Object(hf));
+                    if let Some((host_sk, face_role, uv, host_offset)) = resolved_face_host {
+                        face_hosted_families.insert(fam_name.clone());
+                        obj.insert("host_sync_key".to_string(), json!(host_sk));
+                        let mut hf = Map::new();
+                        hf.insert("face".to_string(), json!(face_role));
+                        if let Some(uv_arr) = uv {
+                            hf.insert("uv".to_string(), json!(uv_arr));
                         }
+                        if host_offset.abs() > 1e-6 {
+                            hf.insert("offset".to_string(), json!(host_offset));
+                        }
+                        obj.insert("host_face".to_string(), Value::Object(hf));
                     }
 
-                    if el.get("mirrored").and_then(Value::as_bool).unwrap_or(false) {
+                    if is_mirrored {
                         obj.insert("mirrored".to_string(), json!(true));
                     }
                     attach_bimcraft_params(&mut obj, el, &guid_to_name);
@@ -8285,6 +8650,7 @@ fn emit_family_definition_recursive(
     // 5. Extract Tier-2 parametric geometry spec (forms + flexing 2D symbols)
     let parametric_val = extract_parametric_family_spec(
         fam_name,
+        def_key,
         fam_val,
         bc_cat,
         &param_eval_vars,
@@ -14154,11 +14520,11 @@ pub fn convert_ir_to_bimc_project_with_options(
                 } else if !rec.contains_key("at") {
                     rec.insert("at".to_string(), json!([0.0, 0.0]));
                 }
-                if let Some(rot) = el.get("rotation_deg").and_then(Value::as_f64) {
-                    rec.insert("angle".to_string(), json!(rot));
-                }
+                let is_mirrored = el.get("mirrored").and_then(Value::as_bool).unwrap_or(false);
+                let mut has_face_host = false;
                 if let (Some(hsk), Some(hf)) = (host_sk, host_face) {
                     if let Some(h_guid) = host_guid_by_sync_key.get(hsk) {
+                        has_face_host = true;
                         let face_role = hf.get("face").and_then(Value::as_str).unwrap_or("exterior");
                         let uv = hf.get("uv").cloned().unwrap_or_else(|| json!([0.0, 0.0]));
                         let off = hf.get("offset").and_then(Value::as_f64).unwrap_or(0.0);
@@ -14172,8 +14538,20 @@ pub fn convert_ir_to_bimc_project_with_options(
                         );
                     }
                 }
-                if el.get("mirrored").and_then(Value::as_bool).unwrap_or(false) {
+                if let Some(rot) = el.get("rotation_deg").and_then(Value::as_f64) {
+                    let bimc_angle = if !has_face_host {
+                        mirror_axis_adjusted_angle_deg(rot, is_mirrored)
+                    } else {
+                        rot
+                    };
+                    rec.insert("angle".to_string(), json!(bimc_angle));
+                } else if is_mirrored && !has_face_host {
+                    rec.insert("angle".to_string(), json!(180.0));
+                }
+                if is_mirrored {
                     rec.insert("mirrored".to_string(), json!(true));
+                } else {
+                    rec.remove("mirrored");
                 }
                 stamp_bimc_roundtrip_params(&mut rec, sk, revit_uid, el.get("parameters"));
                 written_elem_id_by_ir_idx.insert(ir_idx, id_str.clone());

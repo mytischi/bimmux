@@ -159,5 +159,67 @@ namespace Bimmux.RevitDaemon.Tests
             Assert.Equal((true, true), BimBuilder.ResolveLibraryTypePolicy("sync_params", typeExists: false, overwriteTypeParams: false));
             Assert.Equal((false, true), BimBuilder.ResolveLibraryTypePolicy("sync_params", typeExists: true, overwriteTypeParams: false));
         }
+
+        [Theory]
+        [InlineData(0.0, false)]
+        [InlineData(90.0, false)]
+        [InlineData(180.0, false)]
+        [InlineData(270.0, false)]
+        [InlineData(0.0, true)]
+        [InlineData(90.0, true)]
+        [InlineData(180.0, true)]
+        [InlineData(270.0, true)]
+        public void BimBuilder_UnhostedMirroredFamilyInstance_MatchesBimcraftAcrossAllAngles(
+            double bimcraftAngleDeg,
+            bool mirrored)
+        {
+            // Asymmetric local point (300, 100) in family coordinates.
+            const double lx = 300.0;
+            const double ly = 100.0;
+
+            // BIMCraft unhosted placement: Rot(angle) * MirrorY(lx, ly)
+            double bcRad = bimcraftAngleDeg * Math.PI / 180.0;
+            double bcY = mirrored ? -ly : ly;
+            double expX = lx * Math.Cos(bcRad) - bcY * Math.Sin(bcRad);
+            double expY = lx * Math.Sin(bcRad) + bcY * Math.Cos(bcRad);
+
+            // IR rotation_deg from bimmux-bimcraft: shifted by 180 deg when mirrored
+            double irRotDeg = mirrored ? ((bimcraftAngleDeg + 180.0) % 360.0) : bimcraftAngleDeg;
+            double irRad = irRotDeg * Math.PI / 180.0;
+
+            // Revit placement pipeline in BimBuilder.UpsertFamilyInstance:
+            // 1) Rotate local point and basis vectors by irRotDeg around +Z
+            double rx = lx * Math.Cos(irRad) - ly * Math.Sin(irRad);
+            double ry = lx * Math.Sin(irRad) + ly * Math.Cos(irRad);
+            double bxX = Math.Cos(irRad);
+            double bxY = Math.Sin(irRad);
+            double byX = -Math.Sin(irRad);
+            double byY = Math.Cos(irRad);
+
+            // 2) If mirrored, reflect across vertical plane normal to ComputeUnhostedMirrorPlaneNormal(irRotDeg)
+            if (mirrored)
+            {
+                var n = BimBuilder.ComputeUnhostedMirrorPlaneNormal(irRotDeg);
+                Assert.Equal(0.0, n.Z, 9);
+                static (double X, double Y) Reflect2D(double px, double py, double nx, double ny)
+                {
+                    double dot = px * nx + py * ny;
+                    return (px - 2.0 * dot * nx, py - 2.0 * dot * ny);
+                }
+
+                (rx, ry) = Reflect2D(rx, ry, n.X, n.Y);
+                (bxX, bxY) = Reflect2D(bxX, bxY, n.X, n.Y);
+                (byX, byY) = Reflect2D(byX, byY, n.X, n.Y);
+            }
+
+            Assert.Equal(expX, rx, 6);
+            Assert.Equal(expY, ry, 6);
+
+            // Verify TryExtractUnhostedInstanceRotationRad recovers exact irRotDeg for in-place updates
+            Assert.True(BimBuilder.TryExtractUnhostedInstanceRotationRad(
+                bxX, bxY, byX, byY, mirrored, out double extractedRad));
+            double diffRad = Math.Atan2(Math.Sin(extractedRad - irRad), Math.Cos(extractedRad - irRad));
+            Assert.True(Math.Abs(diffRad) < 1e-6, $"Expected {irRad} rad, extracted {extractedRad} rad");
+        }
     }
 }
