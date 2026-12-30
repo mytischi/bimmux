@@ -360,6 +360,10 @@ namespace Bimmux.RevitDaemon
                 sw.Write(hasGeom ? "true" : "false");
                 sw.Write(",\"is_curtain_wall\":");
                 sw.Write(isCurtainWall ? "true" : "false");
+                if (isCurtainWall && elem is Wall curtainWallElem)
+                {
+                    WriteCurtainTypeInfoJson(sw, doc, curtainWallElem);
+                }
                 sw.Write(",\"solid_volume_mm3\":");
                 sw.Write(Math.Round(solidVolMm3, 2).ToString(CultureInfo.InvariantCulture));
                 if (computedVolMm3.HasValue)
@@ -406,6 +410,92 @@ namespace Bimmux.RevitDaemon
                 exportedCount++;
                 trianglesTotal += indices.Count / 3;
             }
+        }
+
+        private static void WriteCurtainTypeInfoJson(StreamWriter sw, Document doc, Wall wall)
+        {
+            if (wall?.WallType == null)
+                return;
+
+            WallType wt = wall.WallType;
+            string typeName = wt.Name ?? string.Empty;
+            string panelTypeName = null;
+            double? panelThicknessMm = null;
+
+            try
+            {
+                var panelId = wt.get_Parameter(BuiltInParameter.AUTO_PANEL_WALL)?.AsElementId();
+                if (panelId != null && panelId != ElementId.InvalidElementId && doc.GetElement(panelId) is ElementType pt)
+                {
+                    panelTypeName = pt.Name;
+                    panelThicknessMm = BimBuilder.ReadCurtainPanelTypeThicknessMm(pt);
+                }
+            }
+            catch { }
+
+            if (!panelThicknessMm.HasValue && wall.CurtainGrid != null)
+            {
+                try
+                {
+                    foreach (var pid in wall.CurtainGrid.GetPanelIds())
+                    {
+                        if (pid == null || pid == ElementId.InvalidElementId)
+                            continue;
+                        if (doc.GetElement(pid) is Panel p && p.PanelType != null)
+                        {
+                            double? th = BimBuilder.ReadCurtainPanelTypeThicknessMm(p.PanelType);
+                            if (th.HasValue)
+                            {
+                                panelThicknessMm = th;
+                                break;
+                            }
+                        }
+                    }
+                }
+                catch { }
+            }
+
+            string ReadMullion(BuiltInParameter bip)
+            {
+                try
+                {
+                    var id = wt.get_Parameter(bip)?.AsElementId();
+                    if (id == null || id == ElementId.InvalidElementId)
+                        return null;
+                    return (doc.GetElement(id) as ElementType)?.Name;
+                }
+                catch
+                {
+                    return null;
+                }
+            }
+
+            void WriteNullableStringField(string key, string val)
+            {
+                sw.Write(",\"");
+                sw.Write(key);
+                sw.Write("\":");
+                if (string.IsNullOrWhiteSpace(val))
+                    sw.Write("null");
+                else
+                    WriteJsonString(sw, val.Trim());
+            }
+
+            sw.Write(",\"curtain_type_info\":{\"type_name\":");
+            WriteJsonString(sw, typeName);
+            WriteNullableStringField("panel_type", panelTypeName);
+            sw.Write(",\"panel_thickness_mm\":");
+            if (panelThicknessMm.HasValue && !double.IsNaN(panelThicknessMm.Value) && !double.IsInfinity(panelThicknessMm.Value))
+                sw.Write(Math.Round(panelThicknessMm.Value, 2).ToString(CultureInfo.InvariantCulture));
+            else
+                sw.Write("null");
+            WriteNullableStringField("v_interior_mullion", ReadMullion(BuiltInParameter.AUTO_MULLION_INTERIOR_VERT));
+            WriteNullableStringField("v_border1_mullion", ReadMullion(BuiltInParameter.AUTO_MULLION_BORDER1_VERT));
+            WriteNullableStringField("v_border2_mullion", ReadMullion(BuiltInParameter.AUTO_MULLION_BORDER2_VERT));
+            WriteNullableStringField("h_interior_mullion", ReadMullion(BuiltInParameter.AUTO_MULLION_INTERIOR_HORIZ));
+            WriteNullableStringField("h_border1_mullion", ReadMullion(BuiltInParameter.AUTO_MULLION_BORDER1_HORIZ));
+            WriteNullableStringField("h_border2_mullion", ReadMullion(BuiltInParameter.AUTO_MULLION_BORDER2_HORIZ));
+            sw.Write('}');
         }
 
         private static void CollectCurtainWallGeometryForVerify(

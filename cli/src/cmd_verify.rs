@@ -75,6 +75,28 @@ pub struct RevitVerifySnapshot {
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct CurtainTypeInfoSnapshot {
+    #[serde(default)]
+    pub type_name: String,
+    #[serde(default)]
+    pub panel_type: Option<String>,
+    #[serde(default)]
+    pub panel_thickness_mm: Option<f64>,
+    #[serde(default)]
+    pub v_interior_mullion: Option<String>,
+    #[serde(default)]
+    pub v_border1_mullion: Option<String>,
+    #[serde(default)]
+    pub v_border2_mullion: Option<String>,
+    #[serde(default)]
+    pub h_interior_mullion: Option<String>,
+    #[serde(default)]
+    pub h_border1_mullion: Option<String>,
+    #[serde(default)]
+    pub h_border2_mullion: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct RevitElementSnapshot {
     #[serde(default)]
     pub sync_key: String,
@@ -90,6 +112,8 @@ pub struct RevitElementSnapshot {
     pub has_geometry: bool,
     #[serde(default)]
     pub is_curtain_wall: bool,
+    #[serde(default)]
+    pub curtain_type_info: Option<CurtainTypeInfoSnapshot>,
     #[serde(default)]
     pub solid_volume_mm3: Option<f64>,
     #[serde(default)]
@@ -150,6 +174,8 @@ pub struct DifferingElement {
     pub revit_materials: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub missing_materials: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub curtain_type_mismatches: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -726,6 +752,9 @@ pub fn print_verify_human(report: &VerifyReport) {
             if !d.missing_materials.is_empty() {
                 details.push(format!("missing_mats={:?}", d.missing_materials));
             }
+            if !d.curtain_type_mismatches.is_empty() {
+                details.push(format!("curtain_type={:?}", d.curtain_type_mismatches));
+            }
             let detail_str = if details.is_empty() {
                 String::new()
             } else {
@@ -856,6 +885,254 @@ impl CoordFrame {
     }
 }
 
+const CURTAIN_PANEL_THICKNESS_TOL_MM: f64 = 1.0;
+
+#[derive(Debug, Clone, Default)]
+struct ExpectedCurtainTypeSpec {
+    has_mullions_spec: bool,
+    v_interior_mullion: Option<String>,
+    v_border1_mullion: Option<String>,
+    v_border2_mullion: Option<String>,
+    h_interior_mullion: Option<String>,
+    h_border1_mullion: Option<String>,
+    h_border2_mullion: Option<String>,
+    panel_type: Option<String>,
+    panel_thickness_mm: Option<f64>,
+}
+
+fn clean_opt_name(raw: Option<&str>) -> Option<String> {
+    let s = raw?.trim();
+    if s.is_empty() || s.eq_ignore_ascii_case("<none>") || s.eq_ignore_ascii_case("none") {
+        None
+    } else {
+        Some(s.to_string())
+    }
+}
+
+fn collect_expected_curtain_type_specs(ir: &Value) -> HashMap<String, ExpectedCurtainTypeSpec> {
+    let mut specs = HashMap::new();
+    let Some(sys_types) = ir.get("system_types").and_then(Value::as_array) else {
+        return specs;
+    };
+
+    let mut panel_thickness_by_name: HashMap<String, f64> = HashMap::new();
+    for st in sys_types {
+        if st
+            .get("kind")
+            .and_then(Value::as_str)
+            .is_some_and(|k| k.trim().eq_ignore_ascii_case("curtain_panel"))
+        {
+            if let (Some(name), Some(thick)) = (
+                st.get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
+                st.get("thickness_mm")
+                    .and_then(Value::as_f64)
+                    .filter(|v| v.is_finite()),
+            ) {
+                panel_thickness_by_name.insert(name.to_lowercase(), thick);
+            }
+        }
+    }
+
+    for st in sys_types {
+        let kind = st
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_lowercase();
+        if kind != "wall" && kind != "curtain_wall" {
+            continue;
+        }
+        let Some(name) = st
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let Some(curtain) = st.get("curtain").and_then(Value::as_object) else {
+            continue;
+        };
+
+        let mullions = curtain.get("mullions").and_then(Value::as_object);
+        let read_mullion = |key: &str| -> Option<String> {
+            mullions
+                .and_then(|m| m.get(key))
+                .and_then(Value::as_str)
+                .and_then(|s| clean_opt_name(Some(s)))
+        };
+        let panel_type = curtain
+            .get("panel")
+            .and_then(Value::as_str)
+            .and_then(|s| clean_opt_name(Some(s)));
+        let panel_thickness_mm = curtain
+            .get("panel_thickness_mm")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite())
+            .or_else(|| {
+                panel_type
+                    .as_deref()
+                    .and_then(|p| panel_thickness_by_name.get(&p.to_lowercase()).copied())
+            });
+
+        let has_mullions_spec = mullions.is_some();
+        if !has_mullions_spec && panel_type.is_none() && panel_thickness_mm.is_none() {
+            continue;
+        }
+
+        specs.insert(
+            name.to_lowercase(),
+            ExpectedCurtainTypeSpec {
+                has_mullions_spec,
+                v_interior_mullion: read_mullion("vertical"),
+                v_border1_mullion: read_mullion("left"),
+                v_border2_mullion: read_mullion("right"),
+                h_interior_mullion: read_mullion("horizontal"),
+                h_border1_mullion: read_mullion("bottom"),
+                h_border2_mullion: read_mullion("top"),
+                panel_type,
+                panel_thickness_mm,
+            },
+        );
+    }
+
+    specs
+}
+
+fn curtain_type_names_match(expected: &str, actual: &str) -> bool {
+    if expected.eq_ignore_ascii_case(actual) {
+        return true;
+    }
+    if let Some((_, suffix)) = expected.split_once(':') {
+        if suffix.trim().eq_ignore_ascii_case(actual) {
+            return true;
+        }
+    }
+    if let Some((_, suffix)) = actual.split_once(':') {
+        if expected.eq_ignore_ascii_case(suffix.trim()) {
+            return true;
+        }
+    }
+    false
+}
+
+fn compare_curtain_type_composition(
+    expected: &ExpectedCurtainTypeSpec,
+    actual: &CurtainTypeInfoSnapshot,
+) -> Vec<String> {
+    let mut mismatches = Vec::new();
+
+    if expected.has_mullions_spec {
+        let slots = [
+            (
+                "v_interior_mullion",
+                expected.v_interior_mullion.as_deref(),
+                actual.v_interior_mullion.as_deref(),
+            ),
+            (
+                "v_border1_mullion",
+                expected.v_border1_mullion.as_deref(),
+                actual.v_border1_mullion.as_deref(),
+            ),
+            (
+                "v_border2_mullion",
+                expected.v_border2_mullion.as_deref(),
+                actual.v_border2_mullion.as_deref(),
+            ),
+            (
+                "h_interior_mullion",
+                expected.h_interior_mullion.as_deref(),
+                actual.h_interior_mullion.as_deref(),
+            ),
+            (
+                "h_border1_mullion",
+                expected.h_border1_mullion.as_deref(),
+                actual.h_border1_mullion.as_deref(),
+            ),
+            (
+                "h_border2_mullion",
+                expected.h_border2_mullion.as_deref(),
+                actual.h_border2_mullion.as_deref(),
+            ),
+        ];
+
+        for (slot, exp_raw, act_raw) in slots {
+            let exp = clean_opt_name(exp_raw);
+            let act = clean_opt_name(act_raw);
+            match (exp.as_deref(), act.as_deref()) {
+                (Some(e), Some(a)) => {
+                    if !curtain_type_names_match(e, a) {
+                        mismatches.push(format!("{slot}: expected '{e}', got '{a}'"));
+                    }
+                }
+                (Some(e), None) => {
+                    mismatches.push(format!("{slot}: expected '{e}', got <none>"));
+                }
+                (None, Some(a)) => {
+                    mismatches.push(format!("{slot}: expected <none>, got '{a}'"));
+                }
+                (None, None) => {}
+            }
+        }
+    }
+
+    if let Some(exp_panel) = expected.panel_type.as_deref() {
+        let act_panel = clean_opt_name(actual.panel_type.as_deref());
+        match act_panel.as_deref() {
+            Some(a) if curtain_type_names_match(exp_panel, a) => {}
+            Some(a) => {
+                mismatches.push(format!("panel_type: expected '{exp_panel}', got '{a}'"));
+            }
+            None => {
+                mismatches.push(format!("panel_type: expected '{exp_panel}', got <none>"));
+            }
+        }
+    }
+
+    if let (Some(exp_th), Some(act_th)) = (expected.panel_thickness_mm, actual.panel_thickness_mm) {
+        if exp_th.is_finite()
+            && act_th.is_finite()
+            && (act_th - exp_th).abs() > CURTAIN_PANEL_THICKNESS_TOL_MM
+        {
+            mismatches.push(format!(
+                "panel_thickness_mm: expected {exp_th:.1} mm, got {act_th:.1} mm"
+            ));
+        }
+    }
+
+    mismatches
+}
+
+fn check_element_curtain_type_mismatches(
+    el: &Value,
+    kind: &str,
+    rel: &RevitElementSnapshot,
+    curtain_specs: &HashMap<String, ExpectedCurtainTypeSpec>,
+) -> Vec<String> {
+    if kind != "wall" && kind != "curtain_wall" {
+        return Vec::new();
+    }
+    let Some(ref info) = rel.curtain_type_info else {
+        return Vec::new();
+    };
+    let Some(type_name) = el
+        .get("type_name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Vec::new();
+    };
+    let Some(expected) = curtain_specs.get(&type_name.to_lowercase()) else {
+        return Vec::new();
+    };
+    compare_curtain_type_composition(expected, info)
+}
+
 enum ExpectedGeom {
     NonSolid,
     OpeningOnlyFamily,
@@ -902,6 +1179,7 @@ pub fn verify_ir_against_revit(
     let norm_ir = normalize_ir_for_geom(ir, scale, &level_z);
     let v03_ctx = IrV03Context::from_doc(&norm_ir, scale, &level_z);
     let slab_top_z_by_key = collect_slab_top_z_by_key(elements, scale, &level_z, &v03_ctx);
+    let expected_curtain_types = collect_expected_curtain_type_specs(ir);
 
     // Collect hosted slab openings
     let mut slab_openings_by_host: HashMap<String, Vec<Vec<[f64; 2]>>> = HashMap::new();
@@ -1028,6 +1306,33 @@ pub fn verify_ir_against_revit(
                         ir_materials: Vec::new(),
                         revit_materials: rel.materials.clone(),
                         missing_materials: Vec::new(),
+                        curtain_type_mismatches: Vec::new(),
+                    });
+                    continue;
+                }
+                let curtain_type_mismatches = check_element_curtain_type_mismatches(
+                    el,
+                    &kind,
+                    rel,
+                    &expected_curtain_types,
+                );
+                if !curtain_type_mismatches.is_empty() {
+                    differing.push(DifferingElement {
+                        sync_key,
+                        kind,
+                        revit_id: rel.element_id,
+                        reasons: vec!["curtain_type".to_string()],
+                        bbox_diff_mm: None,
+                        ir_bbox_mm: None,
+                        revit_bbox_mm: None,
+                        ir_volume_mm3: None,
+                        ir_union_volume_mm3: None,
+                        revit_volume_mm3: None,
+                        volume_diff_pct: None,
+                        ir_materials: Vec::new(),
+                        revit_materials: rel.materials.clone(),
+                        missing_materials: Vec::new(),
+                        curtain_type_mismatches,
                     });
                     continue;
                 }
@@ -1085,6 +1390,7 @@ pub fn verify_ir_against_revit(
                         ir_materials: expected_materials,
                         revit_materials: rel.materials.clone(),
                         missing_materials: Vec::new(),
+                        curtain_type_mismatches: Vec::new(),
                     });
                     continue;
                 }
@@ -1116,6 +1422,7 @@ pub fn verify_ir_against_revit(
                         ir_materials: expected_materials,
                         revit_materials: rel.materials.clone(),
                         missing_materials: Vec::new(),
+                        curtain_type_mismatches: Vec::new(),
                     });
                     continue;
                 };
@@ -1179,6 +1486,17 @@ pub fn verify_ir_against_revit(
                     }
                 }
 
+                // 4. Curtain wall type composition comparison (when live Revit provides curtain_type_info)
+                let curtain_type_mismatches = check_element_curtain_type_mismatches(
+                    el,
+                    &kind,
+                    rel,
+                    &expected_curtain_types,
+                );
+                if !curtain_type_mismatches.is_empty() {
+                    reasons.push("curtain_type".to_string());
+                }
+
                 let sk_lower = sync_key.trim().to_lowercase();
                 let is_straight_joined_wall = kind == "wall"
                     && v03_ctx
@@ -1235,6 +1553,7 @@ pub fn verify_ir_against_revit(
                         ir_materials: expected_materials,
                         revit_materials: rel.materials.clone(),
                         missing_materials,
+                        curtain_type_mismatches,
                     });
                 }
             }
@@ -5220,5 +5539,185 @@ mod tests {
             (vol - expected_vol).abs() / expected_vol < 1e-4,
             "vol={vol} expected={expected_vol}"
         );
+    }
+
+    #[test]
+    fn arc235_verify_curtain_wall_composition_mismatch_and_match() {
+        let ir = json!({
+            "schema_version": "0.4",
+            "units": "mm",
+            "system_types": [
+                { "kind": "mullion", "name": "M50x120", "width_mm": 50.0, "depth_mm": 120.0, "material": "Aluminum" },
+                { "kind": "curtain_panel", "name": "Glazing40", "thickness_mm": 40.0, "material": "Glass" },
+                {
+                    "kind": "wall",
+                    "name": "Storefront_40",
+                    "curtain": {
+                        "panel": "Glazing40",
+                        "mullions": {
+                            "left": "M50x120",
+                            "right": "M50x120",
+                            "bottom": "M50x120",
+                            "top": "M50x120",
+                            "vertical": "M50x120",
+                            "horizontal": "M50x120"
+                        }
+                    }
+                }
+            ],
+            "elements": [
+                {
+                    "sync_key": "cw/facade_1",
+                    "kind": "wall",
+                    "type_name": "Storefront_40",
+                    "height": 3000.0,
+                    "curve": { "type": "line", "start": [0.0, 0.0, 0.0], "end": [2000.0, 0.0, 0.0] },
+                    "curtain": {
+                        "columns": [1000.0, 1000.0],
+                        "rows": [2200.0, 800.0]
+                    }
+                }
+            ]
+        });
+
+        let lvl_z = HashMap::new();
+        let ctx = IrV03Context::from_doc(&ir, 1.0, &lvl_z);
+        let hw = &ctx.host_walls["cw/facade_1"];
+        let cparts = curtain_parts(&ir["elements"][0], &ctx.curtain, 1.0).unwrap();
+        let mut verts = Vec::new();
+        let mut indices = Vec::new();
+        let mut vol = 0.0;
+        for part in cparts {
+            let m = part.mesh(hw.p0, hw.dir_xy);
+            let base = (verts.len() / 3) as u32;
+            for &[x, y, z] in &m.0 {
+                verts.extend_from_slice(&[x, y, z]);
+            }
+            for &[a, b, c] in &m.1 {
+                indices.extend_from_slice(&[base + a, base + b, base + c]);
+            }
+            vol += mesh_signed_volume(&m).abs();
+        }
+
+        // Case 1: Live Revit wall type is missing mullions and uses 25 mm glass -> verify MUST fail!
+        let mismatched_snap = RevitVerifySnapshot {
+            document: "CurtainMismatchDoc".to_string(),
+            elements: vec![RevitElementSnapshot {
+                sync_key: "cw/facade_1".to_string(),
+                element_id: 701,
+                kind: "wall".to_string(),
+                type_name: "Storefront_40".to_string(),
+                has_geometry: true,
+                is_curtain_wall: true,
+                curtain_type_info: Some(CurtainTypeInfoSnapshot {
+                    type_name: "Storefront_40".to_string(),
+                    panel_type: Some("Glazed".to_string()),
+                    panel_thickness_mm: Some(25.0),
+                    v_interior_mullion: None,
+                    v_border1_mullion: None,
+                    v_border2_mullion: None,
+                    h_interior_mullion: None,
+                    h_border1_mullion: None,
+                    h_border2_mullion: None,
+                }),
+                solid_volume_mm3: Some(vol),
+                materials: vec!["Aluminum".to_string(), "Glass".to_string()],
+                vertices: verts.clone(),
+                indices: indices.clone(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let rep_fail = verify_ir_against_revit(&ir, &mismatched_snap, &VerifyOptions::default());
+        assert!(!rep_fail.passed, "mismatched curtain type composition must fail verify");
+        assert_eq!(rep_fail.differing.len(), 1);
+        let diff = &rep_fail.differing[0];
+        assert!(diff.reasons.iter().any(|r| r == "curtain_type"));
+        let joined = diff.curtain_type_mismatches.join(" | ");
+        assert!(joined.contains("v_interior_mullion"), "expected v_interior mismatch: {joined}");
+        assert!(joined.contains("h_interior_mullion"), "expected h_interior mismatch: {joined}");
+        assert!(joined.contains("panel_type: expected 'Glazing40', got 'Glazed'"), "expected panel_type mismatch: {joined}");
+        assert!(joined.contains("panel_thickness_mm: expected 40.0 mm, got 25.0 mm"), "expected thickness mismatch: {joined}");
+
+        // Case 2: Live Revit wall type matches mullions, panel type (with family prefix), and 40 mm thickness -> PASS!
+        let matching_snap = RevitVerifySnapshot {
+            document: "CurtainMatchDoc".to_string(),
+            elements: vec![RevitElementSnapshot {
+                sync_key: "cw/facade_1".to_string(),
+                element_id: 701,
+                kind: "wall".to_string(),
+                type_name: "Storefront_40".to_string(),
+                has_geometry: true,
+                is_curtain_wall: true,
+                curtain_type_info: Some(CurtainTypeInfoSnapshot {
+                    type_name: "Storefront_40".to_string(),
+                    panel_type: Some("System Panel: Glazing40".to_string()),
+                    panel_thickness_mm: Some(40.2), // within 1.0 mm tolerance
+                    v_interior_mullion: Some("M50x120".to_string()),
+                    v_border1_mullion: Some("M50x120".to_string()),
+                    v_border2_mullion: Some("M50x120".to_string()),
+                    h_interior_mullion: Some("M50x120".to_string()),
+                    h_border1_mullion: Some("M50x120".to_string()),
+                    h_border2_mullion: Some("M50x120".to_string()),
+                }),
+                solid_volume_mm3: Some(vol),
+                materials: vec!["Aluminum".to_string(), "Glass".to_string()],
+                vertices: verts,
+                indices,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let rep_ok = verify_ir_against_revit(&ir, &matching_snap, &VerifyOptions::default());
+        assert!(rep_ok.passed, "matching curtain type composition must pass verify: {:?}", rep_ok);
+        assert_eq!(rep_ok.summary.matched_ok, 1);
+        assert!(rep_ok.differing.is_empty());
+
+        // Case 3: `kind: "curtain_wall"` (LibraryUnknown path) STILL flags curtain_type mismatch!
+        let ir_no_grid = json!({
+            "schema_version": "0.4",
+            "units": "mm",
+            "system_types": [
+                { "kind": "curtain_panel", "name": "Glazing40", "thickness_mm": 40.0 },
+                {
+                    "kind": "wall",
+                    "name": "Storefront_40",
+                    "curtain": {
+                        "panel": "Glazing40",
+                        "mullions": { "vertical": "M50x120" }
+                    }
+                }
+            ],
+            "elements": [
+                {
+                    "sync_key": "cw/no_grid",
+                    "kind": "curtain_wall",
+                    "type_name": "Storefront_40",
+                    "height": 3000.0,
+                    "curve": { "type": "line", "start": [0.0, 0.0, 0.0], "end": [2000.0, 0.0, 0.0] }
+                }
+            ]
+        });
+        let box_mesh = axis_box([0.0, -50.0, 0.0], [2000.0, 50.0, 3000.0]);
+        let mut no_grid_el = raw_mesh_to_revit_element("cw/no_grid", 702, "wall", &box_mesh, [0.0; 3], &[]);
+        no_grid_el.type_name = "Storefront_40".to_string();
+        no_grid_el.is_curtain_wall = true;
+        no_grid_el.curtain_type_info = Some(CurtainTypeInfoSnapshot {
+            type_name: "Storefront_40".to_string(),
+            panel_type: Some("Glazed".to_string()),
+            panel_thickness_mm: Some(25.0),
+            ..Default::default()
+        });
+        let no_grid_snap = RevitVerifySnapshot {
+            document: "CurtainNoGrid".to_string(),
+            elements: vec![no_grid_el],
+            ..Default::default()
+        };
+        let rep_no_grid = verify_ir_against_revit(&ir_no_grid, &no_grid_snap, &VerifyOptions::default());
+        assert!(!rep_no_grid.passed, "curtain_wall must fail on mismatched curtain_type_info");
+        assert_eq!(rep_no_grid.differing.len(), 1);
+        assert_eq!(rep_no_grid.differing[0].reasons, vec!["curtain_type".to_string()]);
     }
 }
