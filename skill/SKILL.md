@@ -88,7 +88,7 @@ Installed copies bundle both files under `docs/` next to `SKILL.md` (canonical c
 | **Live Rhino 8/9 (zero-click)** | `bimmux-rhino live pull --map mapping.yaml` | Uses official `rhinocode.exe` CLI (no plugins). Reverse push: `bimmux-rhino live push in.ir.json`. |
 | **Blender 4.x/5.x (headless)** | `bimmux-blender read model.blend --level "Level 1"` | Reverse Revit context: `bimmux pull \| bimmux-blender write - --out ctx.blend`. |
 | **SketchUp (`.skp` headless & live)** | `bimmux-sketchup read model.skp` / `live pull` | Headless via `SketchUpAPI.dll` (0 GUI) or live TCP Ruby bridge (`live push --zoom`, `live capture --iso`). |
-| **OBJ / STL / GLB / IFC** | `bimmux import read file.ifc` | Native pure-Rust plugin (`bimmux-import.exe`, zero Python, `ifc-lite` for IFC2x3/IFC4/IFC4X3). Use `bimmux import inspect <file>` first to inspect classes/bbox without bloating context. |
+| **OBJ / STL / GLB / IFC** | `bimmux import read file.ifc` | Native pure-Rust plugin (`bimmux-import.exe`, zero Python, `ifc-lite` for IFC2x3/IFC4/IFC4X3). Use `bimmux import inspect <file> [--level-tolerance-mm 1000]` first to inspect classes, bbox, and grouped `elevation_anomalies` (`ELEMENT_OUTSIDE_LEVEL_BAND`, `ELEMENT_ABOVE_BUILDING`, `INSERT_OUTSIDE_HOST_WALL`) without bloating context. |
 
 ### Step C — Two-Loop Agent Verification BEFORE `apply`
 
@@ -122,7 +122,7 @@ python gen.py `
 bimmux render out.ir.json --compare prev.ir.json --clash --view iso --size 1600x1000 --out preview_iso.png
 bimmux clash out.ir.json --catalog catalog.json --fail-on-clash --json
 ```
-- `bimmux audit --profile bim-ready` (native Rust, zero Python) catches `FLOATING_ELEMENT`, `Z_GAP_TO_SLAB`, `WALL_CORNER_GAP`, `DUPLICATE_OVERLAP`, `CLASH_3D`, `CLEAR_HEIGHT`, and on IR v0.4 `drawings` also checks 2D layout & annotation rules (`B1`: viewport sheet bounds/overlap/missing scale/uncropped plan; `B2`: opaque viewport occlusion; `B8`: long sheet titles, empty filled-region hatches, and 2D annotation overlaps) (`exit 2` on fail).
+- `bimmux audit --profile bim-ready [--level-tolerance-mm 1000]` (native Rust, zero Python) catches `FLOATING_ELEMENT`, `Z_GAP_TO_SLAB`, `WALL_CORNER_GAP`, `DUPLICATE_OVERLAP`, `CLASH_3D`, `CLEAR_HEIGHT`, grouped elevation & host-wall insert anomalies (`ELEMENT_OUTSIDE_LEVEL_BAND`, `ELEMENT_ABOVE_BUILDING`, `INSERT_OUTSIDE_HOST_WALL`, also emitted under `elevation_anomalies` in the audit report), and on IR v0.4 `drawings` also checks 2D layout & annotation rules (`B1`: viewport sheet bounds/overlap/missing scale/uncropped plan; `B2`: opaque viewport occlusion; `B8`: long sheet titles, empty filled-region hatches, and 2D annotation overlaps) (`exit 2` on fail).
 - `bimmux render` (synchronous headless Chromium + WebGPU/Three.js, zero Python, zero Revit) renders any angle (`iso`, `top`/`plan`, `front`, `back`, `left`, `right`), orthographic vertical sections (`--section x=<mm>|y=<mm>` with optional `:+`/`:-` look direction; defaults: `x=<mm>` looks `+X` keeping `X >= mm`, `y=<mm>` looks `+Y` keeping `Y >= mm`), horizontal plan cuts (`--plan-cut <mm>`, looks `-Z` keeping `Z <= mm`), and close-up `--crop u0,v0,u1,v1` (2D in section/plan plane) or `x0,y0,z0,x1,y1,z1` (3D box), with filled material cut caps, `--compare` 3D-diff, and `--clash` overlay so you visually verify geometry before `bimmux apply`.
 
 ### Step D — Optional Opt-In Extras (`extras/*`, not installed in core by default)
@@ -175,7 +175,10 @@ bimmux --target 2026 --doc MyModel verify model.ir.json --bbox-tol-mm 1.0 --volu
 bimmux --target 2026 --doc MyModel verify --drawings --json
 bimmux --target 2026 --doc MyModel verify --drawings model_drawings.ir.json --origin project_base --json
 bimmux --target 2026 --doc MyModel capture --out revit_3d.png --view iso3d --width 1600
+bimmux compare house.bimc model.ifc --shift-tolerance-mm 5 --volume-tolerance-pct 5 --json
+bimmux compare model.ir.json revit:2026 --doc MyModel --only wall --only window
 ```
+- `bimmux compare <source> <target>` compares any two models across `.bimc`, `.ifc`, `.glb`/`.gltf`, `.obj`, `.stl`, `.json`/`.ndjson`, and live Revit (`revit` or `revit:<target>`, with `--doc` / `--source-doc` / `--target-doc`). Pairs by GUID, then `sync_key`, then proximity within `--match-radius-mm` (default `15000`, preferring same normalized kind), detects `missing`, `extra`, `shifted`, `volume_changed`, and `class_changed`, and groups identical shift vectors per kind into `shifted_groups`. Filter with repeatable `--only` / `--ignore-kind`. Exits `0` when matching within tolerances, `2` on any difference.
 - `bimmux verify` is read-only (works under `bimmux guard lock`). It matches live Revit elements against the IR by `sync_key` and checks project-coordinate bounding box (default `--bbox-tol-mm 1.0`, accounting for shifted Project Base Point), volume (default `--volume-tol-pct 0.5`, supporting wall joins, hosted openings, curtain walls/panels, and sum or union of joined bodies), materials (disable with `--no-materials`), and presence (missing in Revit or empty body). Non-solid kinds (`level`, `grid`, `room`, `area`) and library families whose geometry the IR does not know are listed in `skipped` and never counted as matching. Exits `2` on any mismatch.
 - `bimmux verify --drawings` invokes the live Revit `drawing_qa` RPC (rules **R1–R8**, read-only safe under `bimmux guard lock`): viewport bounds & overlap (`R1`), viewport title label bounds & overlap (`R2`), uncropped placed plan views (`R3`), 2D annotation overlaps (`R4`), crop-clipped doors/windows (`R5`), tracked tag text drift (`R6`, also checking IR `measured_text` when an IR file is passed), door swing hinge extraction (`R7`, using `--origin` or IR `coord_system.origin`), and callout head overlaps with walls/annotations (`R8`). Omit the positional IR path for fast standalone live drawing QA, or pass an IR file to combine 3D verification and live `drawing_qa`. Exits `2` whenever `errors > 0` or `passed` is `false`.
 - `bimmux capture` takes a native Revit 3D PNG screenshot; pass `--sync-keys key1,key2` to frame a tight `SectionBox` around just-modified elements.
@@ -351,7 +354,7 @@ Every CLI failure (`--json`) emits a structured envelope (`code`, `message`, `re
 | Exit Code | Meaning | Agent Recovery |
 | --- | --- | --- |
 | `0` | Success | Continue |
-| `2` | Client pre-flight error (`SHORT_CURVE`, `UNCLOSED_LOOP`, `AMBIGUOUS_TARGET`, `INVALID_GEOMETRY`, `ONLY_NO_MATCHES`), `verify` mismatch, `audit --fail-on`, or `clash --fail-on-clash` | Fix exact JSONPath `error.context.path`, add `--target`, check `--only` mask, or resolve reported mismatches/clashes |
+| `2` | Client pre-flight error (`SHORT_CURVE`, `UNCLOSED_LOOP`, `AMBIGUOUS_TARGET`, `INVALID_GEOMETRY`, `ONLY_NO_MATCHES`), `verify` mismatch, `compare` diff, `audit --fail-on`, or `clash --fail-on-clash` | Fix exact JSONPath `error.context.path`, add `--target`, check `--only` mask, or resolve reported mismatches/clashes |
 | `3` | `DAEMON_UNREACHABLE` / `REVIT_UI_TIMEOUT` (`retryable: true`) | Run `bimmux up` or dismiss blocking Revit modal dialog, then retry |
 | `4` | `DOC_MISMATCH`, `READ_ONLY_GUARD`, `MISSING_LEVEL`, `MISSING_TYPE`, `MAX_PATH_EXCEEDED` | Follow `error.hint` verbatim (pick from `context.available[]`, shorten path, unlock the guard or change `target.mode` with the user's permission) |
 | `5` | Partial `apply` | Inspect `result.results[]` items where `action == "failed"` |

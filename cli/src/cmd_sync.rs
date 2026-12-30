@@ -48,10 +48,158 @@ pub(crate) fn output_rpc(resp: &Value, json_mode: bool, label: &str) -> Result<u
     Ok(EXIT_OK)
 }
 
+pub(crate) fn enrich_ping_response(resp: &Value) -> (Value, bimmux_rpc::ProtocolCheck) {
+    let daemon_version = bimmux_rpc::extract_protocol_version(resp);
+    let check = bimmux_rpc::check_protocol_version(daemon_version);
+    let mut enriched = resp.clone();
+    if let Some(obj) = enriched.as_object_mut() {
+        obj.insert(
+            "cli_protocol_version".into(),
+            json!(bimmux_rpc::PROTOCOL_VERSION),
+        );
+        obj.insert(
+            "daemon_protocol_version".into(),
+            match daemon_version {
+                Some(v) => json!(v),
+                None => Value::Null,
+            },
+        );
+        obj.insert("protocol_compatible".into(), json!(check.is_compatible()));
+        if let Some(warn) = check.warning() {
+            obj.insert("protocol_warning".into(), json!(warn));
+        }
+    }
+    (enriched, check)
+}
+
+pub(crate) fn format_ping_human(
+    resp: &Value,
+    check: &bimmux_rpc::ProtocolCheck,
+) -> Result<String, CliError> {
+    let lat = resp
+        .get("latency_ms")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    let pretty_result = serde_json::to_string_pretty(resp.get("result").unwrap_or(&Value::Null))
+        .map_err(|e| {
+            CliError::new(
+                EXIT_INTERNAL,
+                "SERIALIZATION_ERROR",
+                format!("Failed serializing ping response: {}", e),
+            )
+        })?;
+    let protocol_line = match check {
+        bimmux_rpc::ProtocolCheck::Compatible => format!(
+            "Protocol: v{} (compatible with CLI v{})",
+            bimmux_rpc::PROTOCOL_VERSION,
+            bimmux_rpc::PROTOCOL_VERSION
+        ),
+        bimmux_rpc::ProtocolCheck::Missing => format!(
+            "Protocol: unknown (CLI expects v{}) [WARN]\nWARNING: {}",
+            bimmux_rpc::PROTOCOL_VERSION,
+            check.message()
+        ),
+        bimmux_rpc::ProtocolCheck::Mismatch { cli, daemon } => format!(
+            "Protocol: daemon v{} != CLI v{} [MISMATCH]\nWARNING: {}",
+            daemon,
+            cli,
+            check.message()
+        ),
+    };
+    Ok(format!(
+        "[ping] ok ({:.2} ms)\n{}\n{}",
+        lat, protocol_line, pretty_result
+    ))
+}
+
+pub(crate) fn build_doctor_protocol_checks(targets: &[&pipe::LiveTarget]) -> Vec<Value> {
+    targets
+        .iter()
+        .map(|t| {
+            let daemon_version = t.live_protocol_version.or(t.meta.protocol_version);
+            let check = bimmux_rpc::check_protocol_version(daemon_version);
+            json!({
+                "pid": t.meta.pid,
+                "revit_version": t.meta.revit_version,
+                "daemon_version": t.meta.daemon_version,
+                "cli_protocol_version": bimmux_rpc::PROTOCOL_VERSION,
+                "daemon_protocol_version": daemon_version,
+                "compatible": check.is_compatible(),
+                "status": check.status_str(),
+                "message": check.message(),
+            })
+        })
+        .collect()
+}
+
+pub(crate) fn format_doctor_protocol_lines(protocol_checks: &[Value]) -> Vec<String> {
+    if protocol_checks.is_empty() {
+        return vec![format!(
+            "Protocol     : CLI v{} (no live Revit daemons)",
+            bimmux_rpc::PROTOCOL_VERSION
+        )];
+    }
+
+    protocol_checks
+        .iter()
+        .map(|entry| {
+            let pid = entry.get("pid").and_then(Value::as_u64).unwrap_or(0);
+            let revit_ver = entry
+                .get("revit_version")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("unknown");
+            let status = entry
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("error");
+            let cli_proto = entry
+                .get("cli_protocol_version")
+                .and_then(Value::as_u64)
+                .unwrap_or(u64::from(bimmux_rpc::PROTOCOL_VERSION));
+            let msg = entry.get("message").and_then(Value::as_str).unwrap_or("");
+            match status {
+                "ok" => {
+                    let daemon_proto = entry
+                        .get("daemon_protocol_version")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(cli_proto);
+                    format!(
+                        "Protocol     : [OK] PID {} (Revit {}) daemon v{} == CLI v{}",
+                        pid, revit_ver, daemon_proto, cli_proto
+                    )
+                }
+                "warn" => format!(
+                    "Protocol     : [WARN] PID {} (Revit {}) - {}",
+                    pid, revit_ver, msg
+                ),
+                _ => format!(
+                    "Protocol     : [ERROR] PID {} (Revit {}) - {}",
+                    pid, revit_ver, msg
+                ),
+            }
+        })
+        .collect()
+}
+
 pub fn run_ping(cli: &Cli, json_mode: bool) -> Result<u8, CliError> {
     let target = pipe::resolve_target(cli.target.as_deref())?;
     let resp = pipe::call_pipe(&target.meta.pipe_name, "ping", json!({}), 2000).map_err(pipe_err)?;
-    output_rpc(&resp, json_mode, "ping")
+    check_rpc_ok(&resp)?;
+    let (enriched, check) = enrich_ping_response(&resp);
+    if json_mode {
+        let serialized = serde_json::to_string(&enriched).map_err(|e| {
+            CliError::new(
+                EXIT_INTERNAL,
+                "SERIALIZATION_ERROR",
+                format!("Failed serializing ping response: {}", e),
+            )
+        })?;
+        println!("{}", serialized);
+    } else {
+        println!("{}", format_ping_human(&enriched, &check)?);
+    }
+    Ok(EXIT_OK)
 }
 
 pub fn run_info(cli: &Cli, timeout_ms: u64, strict_ui: bool, json_mode: bool) -> Result<u8, CliError> {
@@ -115,8 +263,13 @@ pub fn run_doctor(target_selector: Option<&str>, json_mode: bool) -> Result<u8, 
         .collect(),
         None => live_targets.clone(),
     };
+    let protocol_checks = build_doctor_protocol_checks(&inspect_targets);
+    let protocol_compatible = protocol_checks
+        .iter()
+        .all(|c| c.get("compatible").and_then(Value::as_bool) == Some(true));
+
     let mut document_base_points: Vec<Value> = Vec::new();
-    for t in inspect_targets {
+    for t in &inspect_targets {
         if let Ok(resp) = pipe::call_pipe(
             &t.meta.pipe_name,
             "info",
@@ -165,6 +318,9 @@ pub fn run_doctor(target_selector: Option<&str>, json_mode: bool) -> Result<u8, 
         "ok": true,
         "revit_connected": live_count > 0,
         "version": update::CURRENT_VERSION,
+        "cli_protocol_version": bimmux_rpc::PROTOCOL_VERSION,
+        "protocol_compatible": protocol_compatible,
+        "protocol_checks": protocol_checks,
         "update": update_status,
         "skills": skills,
         "binaries": bin_report.binaries,
@@ -184,25 +340,39 @@ pub fn run_doctor(target_selector: Option<&str>, json_mode: bool) -> Result<u8, 
     });
 
     if json_mode {
-        println!("{}", serde_json::to_string(&report).unwrap());
+        let serialized = serde_json::to_string(&report).map_err(|e| {
+            CliError::new(
+                EXIT_INTERNAL,
+                "SERIALIZATION_ERROR",
+                format!("Failed serializing doctor report: {}", e),
+            )
+        })?;
+        println!("{}", serialized);
     } else {
         println!("bimmux doctor (v{})", update::CURRENT_VERSION);
-        for v in report["revit_versions"].as_array().unwrap() {
-            let pending_tag = if v["dll_update_pending"].as_bool() == Some(true) {
-                " [update pending restart]"
-            } else {
-                ""
-            };
-            println!(
-                "  Revit {} : exe={} manifest={} dll={}{}",
-                v["year"].as_str().unwrap(),
-                v["revit_installed"],
-                v["manifest_installed"],
-                v["dll_installed"],
-                pending_tag
-            );
+        if let Some(revit_versions) = report.get("revit_versions").and_then(Value::as_array) {
+            for v in revit_versions {
+                let pending_tag = if v.get("dll_update_pending").and_then(Value::as_bool)
+                    == Some(true)
+                {
+                    " [update pending restart]"
+                } else {
+                    ""
+                };
+                println!(
+                    "  Revit {} : exe={} manifest={} dll={}{}",
+                    v.get("year").and_then(Value::as_str).unwrap_or("-"),
+                    v.get("revit_installed").unwrap_or(&Value::Null),
+                    v.get("manifest_installed").unwrap_or(&Value::Null),
+                    v.get("dll_installed").unwrap_or(&Value::Null),
+                    pending_tag
+                );
+            }
         }
         println!("  Live daemons : {}", live_count);
+        for line in format_doctor_protocol_lines(&protocol_checks) {
+            println!("  {}", line);
+        }
         for bp_entry in &document_base_points {
             if let Some(line) = format_doctor_base_point_line(bp_entry) {
                 println!("  {}", line);
@@ -2439,6 +2609,7 @@ mod tests {
         let mk_target = |pid: u32, ver: &str, doc: &str| pipe::LiveTarget {
             meta: pipe::InstanceMeta {
                 schema_version: None,
+                protocol_version: Some(u64::from(bimmux_rpc::PROTOCOL_VERSION)),
                 pid,
                 pipe_name: format!("bimmux_test_{pid}"),
                 daemon_version: None,
@@ -2456,6 +2627,7 @@ mod tests {
             ping_ms: Some(1.0),
             live_active_document: Some(doc.to_string()),
             live_initialized: Some(true),
+            live_protocol_version: Some(u64::from(bimmux_rpc::PROTOCOL_VERSION)),
         };
         let target = mk_target(4242, "2026", "SAMPLE_01.rvt");
 
@@ -2932,5 +3104,150 @@ mod tests {
         assert!(out_3d.filtered_ir["drawings"]["views"].as_array().unwrap().is_empty());
         assert!(out_3d.filtered_ir["drawings"]["items"].as_array().unwrap().is_empty());
         assert!(out_3d.filtered_ir["annotation_types"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn ping_protocol_version_enrichment_and_human_formatting() {
+        // Compatible daemon (v1)
+        let ok_resp = json!({
+            "id": "cli-1",
+            "ok": true,
+            "latency_ms": 0.42,
+            "result": {
+                "pid": 1001,
+                "protocol_version": 1,
+                "revit_version": "2026"
+            }
+        });
+        let (ok_json, ok_check) = enrich_ping_response(&ok_resp);
+        assert_eq!(ok_check, bimmux_rpc::ProtocolCheck::Compatible);
+        assert_eq!(ok_json["cli_protocol_version"], 1);
+        assert_eq!(ok_json["daemon_protocol_version"], 1);
+        assert_eq!(ok_json["protocol_compatible"], true);
+        assert!(ok_json.get("protocol_warning").is_none());
+        let ok_human = format_ping_human(&ok_json, &ok_check).expect("format ok ping");
+        assert!(ok_human.contains("Protocol: v1 (compatible with CLI v1)"));
+        assert!(!ok_human.contains("WARNING:"));
+
+        // Older daemon without protocol_version (Missing)
+        let missing_resp = json!({
+            "id": "cli-2",
+            "ok": true,
+            "latency_ms": 0.55,
+            "result": {
+                "pid": 1002,
+                "revit_version": "2024"
+            }
+        });
+        let (missing_json, missing_check) = enrich_ping_response(&missing_resp);
+        assert_eq!(missing_check, bimmux_rpc::ProtocolCheck::Missing);
+        assert_eq!(missing_json["cli_protocol_version"], 1);
+        assert!(missing_json["daemon_protocol_version"].is_null());
+        assert_eq!(missing_json["protocol_compatible"], false);
+        assert!(missing_json["protocol_warning"]
+            .as_str()
+            .expect("warning string")
+            .contains("bimmux update"));
+        let missing_human =
+            format_ping_human(&missing_json, &missing_check).expect("format missing ping");
+        assert!(missing_human.contains("[WARN]"));
+        assert!(missing_human.contains("WARNING:"));
+
+        // Mismatched daemon (v2)
+        let mismatch_resp = json!({
+            "id": "cli-3",
+            "ok": true,
+            "latency_ms": 0.75,
+            "result": {
+                "pid": 1003,
+                "protocol_version": 2,
+                "revit_version": "2026"
+            }
+        });
+        let (mismatch_json, mismatch_check) = enrich_ping_response(&mismatch_resp);
+        assert_eq!(
+            mismatch_check,
+            bimmux_rpc::ProtocolCheck::Mismatch { cli: 1, daemon: 2 }
+        );
+        assert_eq!(mismatch_json["cli_protocol_version"], 1);
+        assert_eq!(mismatch_json["daemon_protocol_version"], 2);
+        assert_eq!(mismatch_json["protocol_compatible"], false);
+        assert!(mismatch_json["protocol_warning"]
+            .as_str()
+            .expect("warning string")
+            .contains("v2"));
+        let mismatch_human =
+            format_ping_human(&mismatch_json, &mismatch_check).expect("format mismatch ping");
+        assert!(mismatch_human.contains("[MISMATCH]"));
+        assert!(mismatch_human.contains("WARNING:"));
+    }
+
+    #[test]
+    fn doctor_protocol_checks_cover_ok_warn_error_and_empty() {
+        let mk = |pid: u32, ver: &str, meta_proto: Option<u64>, live_proto: Option<u64>| {
+            pipe::LiveTarget {
+                meta: pipe::InstanceMeta {
+                    schema_version: Some("0.1".into()),
+                    protocol_version: meta_proto,
+                    pid,
+                    pipe_name: format!("bimmux-revit-{pid}"),
+                    daemon_version: Some("0.9.1".into()),
+                    target_framework: Some("net8.0-windows".into()),
+                    revit_version: Some(ver.into()),
+                    revit_build: None,
+                    revit_name: None,
+                    started_at: None,
+                    initialized: Some(true),
+                    active_document: Some("Sample.rvt".into()),
+                    open_documents: None,
+                    open_documents_count: Some(1),
+                },
+                alive: true,
+                ping_ms: Some(0.5),
+                live_initialized: Some(true),
+                live_active_document: Some("Sample.rvt".into()),
+                live_protocol_version: live_proto,
+            }
+        };
+
+        // Empty live targets
+        let empty_checks = build_doctor_protocol_checks(&[]);
+        assert!(empty_checks.is_empty());
+        let empty_lines = format_doctor_protocol_lines(&empty_checks);
+        assert_eq!(empty_lines.len(), 1);
+        assert!(empty_lines[0].contains("CLI v1"));
+
+        // Mixed targets: ok (live=1), ok via registry fallback (live=None, meta=1), warn (missing), error (mismatch=2)
+        let t_ok = mk(101, "2026", Some(1), Some(1));
+        let t_fallback = mk(102, "2025", Some(1), None);
+        let t_warn = mk(103, "2024", None, None);
+        let t_err = mk(104, "2026", Some(1), Some(2));
+        let refs = vec![&t_ok, &t_fallback, &t_warn, &t_err];
+
+        let checks = build_doctor_protocol_checks(&refs);
+        assert_eq!(checks.len(), 4);
+
+        assert_eq!(checks[0]["status"], "ok");
+        assert_eq!(checks[0]["compatible"], true);
+        assert_eq!(checks[0]["daemon_protocol_version"], 1);
+
+        assert_eq!(checks[1]["status"], "ok");
+        assert_eq!(checks[1]["compatible"], true);
+        assert_eq!(checks[1]["daemon_protocol_version"], 1);
+
+        assert_eq!(checks[2]["status"], "warn");
+        assert_eq!(checks[2]["compatible"], false);
+        assert!(checks[2]["daemon_protocol_version"].is_null());
+
+        assert_eq!(checks[3]["status"], "error");
+        assert_eq!(checks[3]["compatible"], false);
+        assert_eq!(checks[3]["daemon_protocol_version"], 2);
+
+        let lines = format_doctor_protocol_lines(&checks);
+        assert_eq!(lines.len(), 4);
+        assert!(lines[0].contains("[OK]") && lines[0].contains("PID 101"));
+        assert!(lines[1].contains("[OK]") && lines[1].contains("PID 102"));
+        assert!(lines[2].contains("[WARN]") && lines[2].contains("PID 103"));
+        assert!(lines[3].contains("[ERROR]") && lines[3].contains("PID 104"));
     }
 }
