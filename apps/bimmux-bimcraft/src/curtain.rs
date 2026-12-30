@@ -29,6 +29,297 @@ fn round(v: f64) -> f64 {
     (v * 1000.0).round() / 1000.0
 }
 
+fn pt2(v: Option<&Value>) -> Option<[f64; 2]> {
+    let arr = v?.as_array()?;
+    if arr.len() < 2 {
+        return None;
+    }
+    let u = arr.first()?.as_f64()?;
+    let w = arr.get(1)?.as_f64()?;
+    if u.is_finite() && w.is_finite() {
+        Some([round(u), round(w)])
+    } else {
+        None
+    }
+}
+
+fn arc_midpoint_2d(start: [f64; 2], end: [f64; 2], turn_deg: f64) -> Option<[f64; 2]> {
+    let dx = end[0] - start[0];
+    let dy = end[1] - start[1];
+    let chord = dx.hypot(dy);
+    if !chord.is_finite()
+        || chord < 1e-6
+        || !turn_deg.is_finite()
+        || turn_deg.abs() < 1e-4
+        || turn_deg.abs() >= 359.999
+    {
+        return None;
+    }
+    let theta = turn_deg.to_radians();
+    let half = theta * 0.5;
+    let left = [-dy / chord, dx / chord];
+    let d_left = if (half.abs() - std::f64::consts::FRAC_PI_2).abs() < 1e-9 {
+        0.0
+    } else {
+        (chord * 0.5) / half.tan()
+    };
+    let cx = (start[0] + end[0]) * 0.5 + left[0] * d_left;
+    let cy = (start[1] + end[1]) * 0.5 + left[1] * d_left;
+    let r = (start[0] - cx).hypot(start[1] - cy);
+    if !r.is_finite() || r < 1e-6 {
+        return None;
+    }
+    let a0 = (start[1] - cy).atan2(start[0] - cx);
+    let amid = a0 + half;
+    let mu = cx + r * amid.cos();
+    let mv = cy + r * amid.sin();
+    if mu.is_finite() && mv.is_finite() {
+        Some([round(mu), round(mv)])
+    } else {
+        None
+    }
+}
+
+fn tessellate_profile_curves(curves: &[Value]) -> Vec<[f64; 2]> {
+    let mut pts: Vec<[f64; 2]> = Vec::new();
+    let push_pt = |out: &mut Vec<[f64; 2]>, p: [f64; 2]| {
+        if out
+            .last()
+            .is_some_and(|l| (l[0] - p[0]).hypot(l[1] - p[1]) < 1e-3)
+        {
+            return;
+        }
+        out.push([round(p[0]), round(p[1])]);
+    };
+
+    for seg in curves {
+        let Some(start) = pt2(seg.get("start")) else {
+            continue;
+        };
+        let Some(end) = pt2(seg.get("end")) else {
+            continue;
+        };
+        push_pt(&mut pts, start);
+        if seg.get("type").and_then(Value::as_str) == Some("arc") {
+            if let Some(mid) = pt2(seg.get("mid")) {
+                if let Some(arc) = bimmux_geom::fit_arc_2d(start, mid, end) {
+                    let steps = ((arc.sweep.abs() / (std::f64::consts::FRAC_PI_2 / 8.0)).ceil()
+                        as usize)
+                        .clamp(4, 64);
+                    for i in 1..steps {
+                        let a = arc.start_ang + arc.sweep * (i as f64 / steps as f64);
+                        push_pt(
+                            &mut pts,
+                            [
+                                arc.center[0] + arc.radius * a.cos(),
+                                arc.center[1] + arc.radius * a.sin(),
+                            ],
+                        );
+                    }
+                }
+            }
+        }
+        push_pt(&mut pts, end);
+    }
+
+    if pts.len() >= 2 {
+        if let (Some(first), Some(last)) = (pts.first().copied(), pts.last().copied()) {
+            if (first[0] - last[0]).hypot(first[1] - last[1]) < 1e-3 {
+                pts.pop();
+            }
+        }
+    }
+    pts
+}
+
+struct ExtractedMullionProfile {
+    curves: Option<Vec<Value>>,
+    polygon: Option<Vec<[f64; 2]>>,
+    bbox: Option<(f64, f64, f64, f64)>,
+}
+
+fn extract_mullion_profile(m: &Value) -> ExtractedMullionProfile {
+    let profile = m.get("profile").unwrap_or(&Value::Null);
+    let mut curves: Vec<Value> = Vec::new();
+
+    // 1. Circular mullion shorthand: { profile: { kind: "circular", radius | diameter } }
+    if profile
+        .get("kind")
+        .and_then(Value::as_str)
+        .is_some_and(|k| k.eq_ignore_ascii_case("circular") || k.eq_ignore_ascii_case("round"))
+    {
+        let r = profile
+            .get("radius")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v > SAME)
+            .or_else(|| {
+                profile
+                    .get("diameter")
+                    .or_else(|| profile.get("width"))
+                    .and_then(Value::as_f64)
+                    .filter(|v| v.is_finite() && *v > SAME)
+                    .map(|d| d * 0.5)
+            });
+        if let Some(r) = r {
+            let rr = round(r);
+            curves.push(json!({ "type": "arc", "start": [rr, 0.0], "mid": [0.0, rr], "end": [-rr, 0.0] }));
+            curves.push(json!({ "type": "arc", "start": [-rr, 0.0], "mid": [0.0, -rr], "end": [rr, 0.0] }));
+        }
+    }
+
+    // 2. Explicit 2D curve loop: curves / sketch / segments / profile_curves
+    let raw_curves = profile
+        .get("curves")
+        .or_else(|| profile.get("sketch"))
+        .or_else(|| profile.get("segments"))
+        .or_else(|| profile.get("profile_curves"))
+        .or_else(|| m.get("profile_curves"))
+        .and_then(Value::as_array);
+    if curves.is_empty() {
+        for seg in raw_curves.into_iter().flatten() {
+            let seg_type = seg.get("type").and_then(Value::as_str).unwrap_or("");
+            if seg_type.eq_ignore_ascii_case("circle")
+                || (seg.get("radius").is_some()
+                    && (seg.get("center").is_some() || seg.get("centre").is_some()))
+            {
+                let c = pt2(seg.get("center").or_else(|| seg.get("centre"))).unwrap_or([0.0, 0.0]);
+                if let Some(r) = seg
+                    .get("radius")
+                    .or_else(|| seg.get("r"))
+                    .and_then(Value::as_f64)
+                    .filter(|v| v.is_finite() && *v > SAME)
+                {
+                    curves.push(json!({
+                        "type": "arc",
+                        "start": [round(c[0] + r), round(c[1])],
+                        "mid": [round(c[0]), round(c[1] + r)],
+                        "end": [round(c[0] - r), round(c[1])],
+                    }));
+                    curves.push(json!({
+                        "type": "arc",
+                        "start": [round(c[0] - r), round(c[1])],
+                        "mid": [round(c[0]), round(c[1] - r)],
+                        "end": [round(c[0] + r), round(c[1])],
+                    }));
+                }
+                continue;
+            }
+            let (Some(start), Some(end)) = (pt2(seg.get("start")), pt2(seg.get("end"))) else {
+                continue;
+            };
+            if (end[0] - start[0]).hypot(end[1] - start[1]) < 1e-4 {
+                continue;
+            }
+            if let Some(mid) = pt2(seg.get("mid")) {
+                if bimmux_geom::fit_arc_2d(start, mid, end).is_some() {
+                    curves.push(json!({ "type": "arc", "start": start, "mid": mid, "end": end }));
+                    continue;
+                }
+            }
+            let turn_deg = seg
+                .get("turn_deg")
+                .or_else(|| seg.get("turn"))
+                .or_else(|| seg.get("arc_deg"))
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite())
+                .or_else(|| {
+                    seg.get("bulge")
+                        .and_then(Value::as_f64)
+                        .filter(|b| b.is_finite() && b.abs() > 1e-6)
+                        .map(|b| (4.0 * b.atan()).to_degrees())
+                });
+            if let Some(td) = turn_deg {
+                if let Some(mid) = arc_midpoint_2d(start, end, td) {
+                    curves.push(json!({ "type": "arc", "start": start, "mid": mid, "end": end }));
+                    continue;
+                }
+            }
+            curves.push(json!({ "type": "line", "start": start, "end": end }));
+        }
+    }
+
+    // 3. Explicit 2D polygon: polygon / points / profile_polygon
+    let raw_poly = profile
+        .get("polygon")
+        .or_else(|| profile.get("points"))
+        .or_else(|| profile.get("profile_polygon"))
+        .or_else(|| m.get("profile_polygon"))
+        .and_then(Value::as_array);
+    let mut polygon: Vec<[f64; 2]> = raw_poly
+        .into_iter()
+        .flatten()
+        .filter_map(|v| pt2(Some(v)))
+        .collect();
+    if polygon.len() >= 2 {
+        if let (Some(first), Some(last)) = (polygon.first().copied(), polygon.last().copied()) {
+            if (first[0] - last[0]).hypot(first[1] - last[1]) < 1e-3 {
+                polygon.pop();
+            }
+        }
+    }
+
+    if polygon.len() < 3 && !curves.is_empty() {
+        polygon = tessellate_profile_curves(&curves);
+    }
+
+    let bbox = if polygon.len() >= 3 {
+        let mut min_u = f64::INFINITY;
+        let mut max_u = f64::NEG_INFINITY;
+        let mut min_v = f64::INFINITY;
+        let mut max_v = f64::NEG_INFINITY;
+        for &[u, v] in &polygon {
+            min_u = min_u.min(u);
+            max_u = max_u.max(u);
+            min_v = min_v.min(v);
+            max_v = max_v.max(v);
+        }
+        if min_u.is_finite() && max_u.is_finite() && min_v.is_finite() && max_v.is_finite() {
+            Some((min_u, max_u, min_v, max_v))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    ExtractedMullionProfile {
+        curves: (!curves.is_empty()).then_some(curves),
+        polygon: (polygon.len() >= 3).then_some(polygon),
+        bbox,
+    }
+}
+
+#[derive(Clone, Debug)]
+enum PartTypeChoice {
+    Default,
+    Removed,
+    Named(String),
+}
+
+#[derive(Clone, Debug)]
+struct PartOverride {
+    kind: PartTypeChoice,
+    rotation_deg: Option<f64>,
+    mirrored: bool,
+}
+
+fn read_rotation_deg(v: &Value) -> Option<f64> {
+    v.get("rotation_deg")
+        .or_else(|| v.get("angle_deg"))
+        .or_else(|| v.get("angle"))
+        .and_then(Value::as_f64)
+        .filter(|a| a.is_finite() && a.abs() > SAME)
+        .map(round)
+}
+
+fn read_mirrored(v: &Value) -> bool {
+    v.get("mirrored")
+        .or_else(|| v.get("flipped"))
+        .or_else(|| v.get("flip"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
 fn fmt(v: f64) -> String {
     let r = (v * 10.0).round() / 10.0;
     format!("{r}")
@@ -277,11 +568,11 @@ impl CurtainTypes {
         let mut out = CurtainTypes { types: HashMap::new(), names: names.clone(), warnings: Vec::new() };
         let table = |k: &str| types.get(k).and_then(Value::as_object).cloned().unwrap_or_default();
         let (mullions, panels) = (table("mullion"), table("curtain_panel"));
-        // IR type name -> offset: one BIMCraft type in walls of other depths stands elsewhere, so it needs a type of its own.
-        let mut taken: BTreeMap<String, i64> = BTreeMap::new();
-        let mut name_for = |kind: &str, name: &str, offset: f64| -> (String, bool) {
-            let key = (offset * 1000.0).round() as i64;
-            for candidate in [name.to_string(), format!("{name} offset {}", fmt(offset))] {
+        // IR type name -> (offset_y, offset_x): one BIMCraft type in walls of other depths stands elsewhere, so it needs a type of its own.
+        let mut taken: BTreeMap<String, (i64, i64)> = BTreeMap::new();
+        let mut name_for = |kind: &str, name: &str, offset_y: f64, offset_x: f64| -> (String, bool) {
+            let key = ((offset_y * 1000.0).round() as i64, (offset_x * 1000.0).round() as i64);
+            for candidate in [name.to_string(), format!("{name} offset {}", fmt(offset_y))] {
                 match taken.get(&format!("{kind}/{candidate}")) {
                     None => {
                         taken.insert(format!("{kind}/{candidate}"), key);
@@ -293,7 +584,7 @@ impl CurtainTypes {
             }
             (name.to_string(), false)
         };
-        let mut shifted: BTreeSet<String> = BTreeSet::new();
+        let mut shifted_rect: BTreeSet<String> = BTreeSet::new();
         let mut wall_types = Vec::new();
 
         for (type_name, val) in &table("wall") {
@@ -323,18 +614,25 @@ impl CurtainTypes {
             // How far the pattern's parts reach either side of BIMCraft's grid plane (its `envelope`).
             // The IR wall curve follows the grid plane, where curtain doors/windows and Revit's curtain grid stand.
             let mut reach: Option<(f64, f64)> = None;
-            let mut add = |offset: f64, size: f64| {
-                let (front, back) = (offset + size / 2.0, size / 2.0 - offset);
+            let mut add_span = |front: f64, back: f64| {
                 reach = Some(reach.map_or((front, back), |(f, b)| (f.max(front), b.max(back))));
             };
             for n in &panel_list {
                 if let Some(p) = panels.get(n) {
-                    add(num(p.get("offset")), num(p.get("thickness")));
+                    let (offset, size) = (num(p.get("offset")), num(p.get("thickness")));
+                    add_span(offset + size / 2.0, size / 2.0 - offset);
                 }
             }
             for n in v_all.iter().chain(&h_all).chain(&sides).flatten() {
                 if let Some(m) = mullions.get(n) {
-                    add(num(m.get("offset_y")), num(m.get("profile").and_then(|p| p.get("depth"))));
+                    let oy = num(m.get("offset_y"));
+                    let extracted = extract_mullion_profile(m);
+                    if let Some((_, _, min_v, max_v)) = extracted.bbox {
+                        add_span(oy + max_v, -(oy + min_v));
+                    } else {
+                        let size = num(m.get("profile").and_then(|p| p.get("depth")));
+                        add_span(oy + size / 2.0, size / 2.0 - oy);
+                    }
                 }
             }
             let (front, back) = reach.unwrap_or((0.0, 0.0));
@@ -347,17 +645,50 @@ impl CurtainTypes {
                 }
                 let m = mullions.get(&name)?;
                 let profile = m.get("profile").unwrap_or(&Value::Null);
-                if num(m.get("offset_x")).abs() > SAME {
-                    shifted.insert(name.clone());
+                let extracted = extract_mullion_profile(m);
+                let offset_x = round(num(m.get("offset_x")));
+                let offset_y = round(num(m.get("offset_y")));
+                if offset_x.abs() > SAME && extracted.curves.is_none() && extracted.polygon.is_none() {
+                    shifted_rect.insert(name.clone());
                 }
-                let offset = round(num(m.get("offset_y")));
-                let width = num(profile.get("width"));
-                let (ir_name, new) = name_for("mullion", &name, offset);
+                let angle_deg = read_rotation_deg(m);
+                let raw_width = num(profile.get("width"));
+                let raw_depth = num(profile.get("depth"));
+                let width = if raw_width > SAME {
+                    raw_width
+                } else if let Some((min_u, max_u, _, _)) = extracted.bbox {
+                    round((max_u - min_u).max(1.0))
+                } else {
+                    raw_width
+                };
+                let depth = if raw_depth > SAME {
+                    raw_depth
+                } else if let Some((_, _, min_v, max_v)) = extracted.bbox {
+                    round((max_v - min_v).max(1.0))
+                } else {
+                    raw_depth
+                };
+                let (ir_name, new) = name_for("mullion", &name, offset_y, offset_x);
                 if new {
                     let mut def = json!({
                         "kind": "mullion", "name": ir_name, "width_mm": width,
-                        "depth_mm": num(profile.get("depth")), "offset_mm": offset,
+                        "depth_mm": depth, "offset_mm": offset_y,
                     });
+                    if offset_x.abs() > SAME {
+                        def["offset_x_mm"] = json!(offset_x);
+                        def["offset_y_mm"] = json!(offset_y);
+                    } else if offset_y.abs() > SAME {
+                        def["offset_y_mm"] = json!(offset_y);
+                    }
+                    if let Some(ang) = angle_deg {
+                        def["angle_deg"] = json!(ang);
+                    }
+                    if let Some(curves) = extracted.curves {
+                        def["profile_curves"] = Value::Array(curves);
+                    }
+                    if let Some(poly) = extracted.polygon {
+                        def["profile_polygon"] = json!(poly);
+                    }
                     if let Some(mat) = m.get("material").and_then(Value::as_str).filter(|s| !s.is_empty()) {
                         def["material"] = json!(names.get(mat).map_or(mat, String::as_str));
                     }
@@ -395,7 +726,7 @@ impl CurtainTypes {
                     continue;
                 }
                 let offset = round(num(p.get("offset")));
-                let (ir_name, new) = name_for("panel", &n, offset);
+                let (ir_name, new) = name_for("panel", &n, offset, 0.0);
                 if new {
                     let mut def = json!({
                         "kind": "curtain_panel", "name": ir_name,
@@ -452,14 +783,14 @@ impl CurtainTypes {
             );
         }
         system_types.extend(wall_types);
-        if !shifted.is_empty() {
+        if !shifted_rect.is_empty() {
             out.warn(
                 "BIMCRAFT_CURTAIN_MULLION_SHIFT",
                 format!(
-                    "Mullion types shifted along the wall face are placed on their grid line: {}.",
-                    shifted.iter().cloned().collect::<Vec<_>>().join(", ")
+                    "Rectangular mullion types shifted along the wall face (offset_x preserved in IR, border alignment approximated): {}.",
+                    shifted_rect.iter().cloned().collect::<Vec<_>>().join(", ")
                 ),
-                json!({ "types": shifted }),
+                json!({ "types": shifted_rect }),
             );
         }
         out
@@ -513,11 +844,23 @@ impl CurtainTypes {
             notes.push("its turned or staggered grid is laid out straight".to_string());
         }
 
-        // Exceptions by BIMCraft address: a type name, or nothing.
-        let mut parts: HashMap<(String, i64, i64), Option<String>> = HashMap::new();
+        // Exceptions by BIMCraft address: a type name, removal, or orientation override (rotation/mirror).
+        let mut parts: HashMap<(String, i64, i64), PartOverride> = HashMap::new();
         for p in edits.and_then(|e| e.get("parts")).and_then(Value::as_array).into_iter().flatten() {
             if let Some(at) = address(p.get("at").unwrap_or(p)) {
-                parts.insert(at, p.get("type").and_then(Value::as_str).map(|n| self.resolve(n)));
+                let kind = match p.get("type") {
+                    Some(Value::Null) => PartTypeChoice::Removed,
+                    Some(Value::String(s)) => PartTypeChoice::Named(self.resolve(s)),
+                    _ => PartTypeChoice::Default,
+                };
+                parts.insert(
+                    at,
+                    PartOverride {
+                        kind,
+                        rotation_deg: read_rotation_deg(p),
+                        mirrored: read_mirrored(p),
+                    },
+                );
             }
         }
         let gone: BTreeSet<(String, i64, i64)> = edits
@@ -531,15 +874,29 @@ impl CurtainTypes {
         let (nc, nr) = (columns.len(), rows.len());
         let past = |spans: &[Span]| spans.iter().filter(|s| !s.manual).map(|s| s.index + 1).max().unwrap_or(0);
         let index = |spans: &[Span], i: usize| spans.get(i).map_or_else(|| past(spans), |s| s.index);
-        let pattern_bar = |grid: &str, r: usize, c: usize, fallback: &Option<Bar>| -> Option<Bar> {
-            let entry = t.layout.get(grid).and_then(|g| g.get(r)).and_then(|x| x.get(c))?;
-            let obj = entry.as_object()?;
-            if let Some(raw_name) = obj.get("type").and_then(Value::as_str) {
+        let pattern_bar = |grid: &str, r: usize, c: usize, fallback: &Option<Bar>| -> (Option<Bar>, Option<f64>, bool) {
+            let Some(entry) = t.layout.get(grid).and_then(|g| g.get(r)).and_then(|x| x.get(c)) else {
+                return (None, None, false);
+            };
+            let Some(obj) = entry.as_object() else {
+                return (None, None, false);
+            };
+            let rot = read_rotation_deg(entry);
+            let mir = read_mirrored(entry);
+            let bar = if let Some(raw_name) = obj.get("type").and_then(Value::as_str) {
                 let resolved = self.resolve(raw_name);
                 t.mullion_bars.get(&resolved).cloned().or_else(|| fallback.clone())
             } else {
                 fallback.clone()
-            }
+            };
+            (bar, rot, mir)
+        };
+        let border_orient = |side: &str| -> (Option<f64>, bool) {
+            t.layout
+                .get("borders")
+                .and_then(|b| b.get(side))
+                .map(|entry| (read_rotation_deg(entry), read_mirrored(entry)))
+                .unwrap_or((None, false))
         };
 
         let mut unresolved_mullions = false;
@@ -569,33 +926,51 @@ impl CurtainTypes {
                     }
                     continue;
                 }
-                let actual: Option<Bar> = match parts.get(&at) {
-                    Some(None) => None,
-                    Some(Some(raw_type)) => match t.mullion_bars.get(raw_type) {
-                        Some(bar) => Some(bar.clone()),
-                        None => {
-                            unresolved_mullions = true;
-                            default_bar.clone()
-                        }
+                let (base_bar, base_rot, base_mir) = match i {
+                    0 => {
+                        let (rot, mir) = border_orient("left");
+                        (t.borders[0].clone(), rot, mir)
+                    }
+                    _ if i == nc => {
+                        let (rot, mir) = border_orient("right");
+                        (t.borders[1].clone(), rot, mir)
+                    }
+                    _ if columns[i].manual => (t.vertical.clone(), None, false),
+                    _ => pattern_bar("vertical", rows[r].seg, columns[i].seg, &t.vertical),
+                };
+                let (actual, seg_rot, seg_mir) = match parts.get(&at) {
+                    Some(ov) => match &ov.kind {
+                        PartTypeChoice::Removed => (None, None, false),
+                        PartTypeChoice::Named(raw_type) => match t.mullion_bars.get(raw_type) {
+                            Some(bar) => (Some(bar.clone()), ov.rotation_deg.or(base_rot), ov.mirrored || base_mir),
+                            None => {
+                                unresolved_mullions = true;
+                                (default_bar.clone(), ov.rotation_deg.or(base_rot), ov.mirrored || base_mir)
+                            }
+                        },
+                        PartTypeChoice::Default => (base_bar, ov.rotation_deg.or(base_rot), ov.mirrored || base_mir),
                     },
-                    None => match i {
-                        0 => t.borders[0].clone(),
-                        _ if i == nc => t.borders[1].clone(),
-                        _ if columns[i].manual => t.vertical.clone(),
-                        _ => pattern_bar("vertical", rows[r].seg, columns[i].seg, &t.vertical),
-                    },
+                    None => (base_bar, base_rot, base_mir),
                 };
                 match actual {
                     Some(bar) => {
                         *cell = bar.width;
-                        if default_bar.as_ref().map(|d| d.name.as_str()) != Some(bar.name.as_str()) {
+                        let type_differs = default_bar.as_ref().map(|d| d.name.as_str()) != Some(bar.name.as_str());
+                        if type_differs || seg_rot.is_some() || seg_mir {
                             let (column, side) = if i == nc { (nc - 1, "right") } else { (i, "left") };
-                            mullion_types.push(json!({
+                            let mut item = json!({
                                 "column": column,
                                 "row": r,
                                 "side": side,
                                 "type": bar.name
-                            }));
+                            });
+                            if let Some(rot) = seg_rot {
+                                item["rotation_deg"] = json!(rot);
+                            }
+                            if seg_mir {
+                                item["mirrored"] = json!(true);
+                            }
+                            mullion_types.push(item);
                         }
                     }
                     None => {
@@ -629,33 +1004,51 @@ impl CurtainTypes {
                     }
                     continue;
                 }
-                let actual: Option<Bar> = match parts.get(&at) {
-                    Some(None) => None,
-                    Some(Some(raw_type)) => match t.mullion_bars.get(raw_type) {
-                        Some(bar) => Some(bar.clone()),
-                        None => {
-                            unresolved_mullions = true;
-                            default_bar.clone()
-                        }
+                let (base_bar, base_rot, base_mir) = match j {
+                    0 => {
+                        let (rot, mir) = border_orient("bottom");
+                        (t.borders[2].clone(), rot, mir)
+                    }
+                    _ if j == nr => {
+                        let (rot, mir) = border_orient("top");
+                        (t.borders[3].clone(), rot, mir)
+                    }
+                    _ if rows[j].manual => (t.horizontal.clone(), None, false),
+                    _ => pattern_bar("horizontal", rows[j].seg, columns[c].seg, &t.horizontal),
+                };
+                let (actual, seg_rot, seg_mir) = match parts.get(&at) {
+                    Some(ov) => match &ov.kind {
+                        PartTypeChoice::Removed => (None, None, false),
+                        PartTypeChoice::Named(raw_type) => match t.mullion_bars.get(raw_type) {
+                            Some(bar) => (Some(bar.clone()), ov.rotation_deg.or(base_rot), ov.mirrored || base_mir),
+                            None => {
+                                unresolved_mullions = true;
+                                (default_bar.clone(), ov.rotation_deg.or(base_rot), ov.mirrored || base_mir)
+                            }
+                        },
+                        PartTypeChoice::Default => (base_bar, ov.rotation_deg.or(base_rot), ov.mirrored || base_mir),
                     },
-                    None => match j {
-                        0 => t.borders[2].clone(),
-                        _ if j == nr => t.borders[3].clone(),
-                        _ if rows[j].manual => t.horizontal.clone(),
-                        _ => pattern_bar("horizontal", rows[j].seg, columns[c].seg, &t.horizontal),
-                    },
+                    None => (base_bar, base_rot, base_mir),
                 };
                 match actual {
                     Some(bar) => {
                         *cell = bar.width;
-                        if default_bar.as_ref().map(|d| d.name.as_str()) != Some(bar.name.as_str()) {
+                        let type_differs = default_bar.as_ref().map(|d| d.name.as_str()) != Some(bar.name.as_str());
+                        if type_differs || seg_rot.is_some() || seg_mir {
                             let (row, side) = if j == nr { (nr - 1, "top") } else { (j, "bottom") };
-                            mullion_types.push(json!({
+                            let mut item = json!({
                                 "column": c,
                                 "row": row,
                                 "side": side,
                                 "type": bar.name
-                            }));
+                            });
+                            if let Some(rot) = seg_rot {
+                                item["rotation_deg"] = json!(rot);
+                            }
+                            if seg_mir {
+                                item["mirrored"] = json!(true);
+                            }
+                            mullion_types.push(item);
                         }
                     }
                     None => {
@@ -740,8 +1133,9 @@ impl CurtainTypes {
                     continue;
                 }
                 let name = match parts.get(&("panel".to_string(), column.index, row.index)) {
-                    Some(n) => n.clone(),
-                    None => t
+                    Some(PartOverride { kind: PartTypeChoice::Removed, .. }) => None,
+                    Some(PartOverride { kind: PartTypeChoice::Named(n), .. }) => Some(n.clone()),
+                    Some(PartOverride { kind: PartTypeChoice::Default, .. }) | None => t
                         .layout
                         .get("panels")
                         .and_then(|g| g.get(row.seg))

@@ -368,6 +368,7 @@ namespace Bimmux.RevitDaemon
 
             var elementSyncKeys = outElementSyncKeys ?? new Dictionary<long, string>();
             var emittedInsertElementIds = new HashSet<long>();
+            var pulledMullionProfileCache = new Dictionary<long, MullionProfileSpec>();
             var emittedMepEquipmentIds = new HashSet<long>();
             var emittedRampIds = new HashSet<long>();
             var floorPlansByLevel = DrawingQa.BuildFloorPlanLookup(targetDoc, out var fallbackFloorPlan);
@@ -442,7 +443,7 @@ namespace Bimmux.RevitDaemon
                     if (w.WallType != null && w.WallType.Kind == WallKind.Curtain)
                     {
                         BimBuilder.RegisterPulledCurtainSystemTypesAndMaterials(
-                            targetDoc, w, outSystemTypes, seenSystemTypeNames, outMaterials, seenMaterialNames);
+                            targetDoc, w, outSystemTypes, seenSystemTypeNames, outMaterials, seenMaterialNames, pulledMullionProfileCache);
                     }
                     else if (w.WallType != null && wallThicknessMm.HasValue)
                     {

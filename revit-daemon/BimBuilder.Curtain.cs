@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using Autodesk.Revit.DB;
 
@@ -352,7 +353,111 @@ namespace Bimmux.RevitDaemon
             return null;
         }
 
-        private static MullionTypeSnapshot ReadMullionTypeSnapshot(Document doc, MullionType type)
+        private static MullionProfileSpec ExtractProfileFromRevitFamily(
+            Document doc,
+            FamilySymbol profileSym,
+            Dictionary<long, MullionProfileSpec> cache)
+        {
+            if (doc == null || profileSym?.Family == null || !profileSym.IsValidObject)
+                return null;
+            long famId = profileSym.Family.Id.Value;
+            if (cache != null && cache.TryGetValue(famId, out var cached))
+                return cached;
+
+            MullionProfileSpec result = null;
+            Document famDoc = null;
+            try
+            {
+                if (!profileSym.Family.IsEditable)
+                    return null;
+                famDoc = doc.EditFamily(profileSym.Family);
+                if (famDoc == null)
+                    return null;
+
+                var curves = new List<MullionProfileCurve2d>();
+                var curveElems = new FilteredElementCollector(famDoc)
+                    .OfClass(typeof(CurveElement))
+                    .Cast<CurveElement>()
+                    .ToList();
+
+                foreach (var ce in curveElems)
+                {
+                    if (!(ce is DetailCurve) && !(ce is ModelCurve))
+                        continue;
+                    var geom = ce.GeometryCurve;
+                    if (geom == null || !geom.IsBound)
+                        continue;
+
+                    if (geom is Line line)
+                    {
+                        var p0 = line.GetEndPoint(0);
+                        var p1 = line.GetEndPoint(1);
+                        curves.Add(new MullionProfileCurve2d
+                        {
+                            Type = "line",
+                            Start = new[] { Math.Round(p0.X * 304.8, 3), Math.Round(p0.Y * 304.8, 3) },
+                            End = new[] { Math.Round(p1.X * 304.8, 3), Math.Round(p1.Y * 304.8, 3) }
+                        });
+                    }
+                    else if (geom is Arc arc)
+                    {
+                        var p0 = arc.GetEndPoint(0);
+                        var pm = arc.Evaluate(0.5, true);
+                        var p1 = arc.GetEndPoint(1);
+                        curves.Add(new MullionProfileCurve2d
+                        {
+                            Type = "arc",
+                            Start = new[] { Math.Round(p0.X * 304.8, 3), Math.Round(p0.Y * 304.8, 3) },
+                            Mid = new[] { Math.Round(pm.X * 304.8, 3), Math.Round(pm.Y * 304.8, 3) },
+                            End = new[] { Math.Round(p1.X * 304.8, 3), Math.Round(p1.Y * 304.8, 3) }
+                        });
+                    }
+                }
+
+                if (curves.Count >= 2)
+                {
+                    var poly = CurtainMullionProfileHelper.TessellateCurvesToPolygon(curves);
+                    if (poly.Count >= 3)
+                    {
+                        double minU = poly.Min(p => p[0]);
+                        double maxU = poly.Max(p => p[0]);
+                        double minV = poly.Min(p => p[1]);
+                        double maxV = poly.Max(p => p[1]);
+                        result = new MullionProfileSpec
+                        {
+                            Curves = curves,
+                            Polygon = poly,
+                            MinU = minU,
+                            MaxU = maxU,
+                            MinV = minV,
+                            MaxV = maxV,
+                            IsValid = true
+                        };
+                    }
+                }
+            }
+            catch
+            {
+                result = null;
+            }
+            finally
+            {
+                if (famDoc != null && famDoc.IsValidObject)
+                {
+                    try { famDoc.Close(false); } catch { }
+                }
+            }
+
+            if (cache != null)
+                cache[famId] = result;
+            return result;
+        }
+
+        private static MullionTypeSnapshot ReadMullionTypeSnapshot(
+            Document doc,
+            MullionType type,
+            bool includeProfileGeometry = false,
+            Dictionary<long, MullionProfileSpec> profileCache = null)
         {
             var snap = new MullionTypeSnapshot
             {
@@ -362,40 +467,289 @@ namespace Bimmux.RevitDaemon
             var w1 = type.get_Parameter(BuiltInParameter.RECT_MULLION_WIDTH1);
             var w2 = type.get_Parameter(BuiltInParameter.RECT_MULLION_WIDTH2);
             if (w1 != null && w1.HasValue && w2 != null && w2.HasValue)
-                snap.WidthMm = (w1.AsDouble() + w2.AsDouble()) * 304.8;
+            {
+                double w1Mm = w1.AsDouble() * 304.8;
+                double w2Mm = w2.AsDouble() * 304.8;
+                snap.WidthMm = w1Mm + w2Mm;
+                double offsetXMm = (w1Mm - w2Mm) * 0.5;
+                if (Math.Abs(offsetXMm) > 0.05)
+                    snap.OffsetXMm = offsetXMm;
+            }
             var depth = type.get_Parameter(BuiltInParameter.RECT_MULLION_THICK);
             if (depth != null && depth.HasValue)
                 snap.DepthMm = depth.AsDouble() * 304.8;
             var offset = type.get_Parameter(BuiltInParameter.MULLION_OFFSET);
             if (offset != null && offset.HasValue)
-                snap.OffsetMm = offset.AsDouble() * 304.8;
+            {
+                double offMm = offset.AsDouble() * 304.8;
+                snap.OffsetMm = offMm;
+                snap.OffsetYMm = offMm;
+            }
+            var angle = type.get_Parameter(BuiltInParameter.MULLION_ANGLE);
+            if (angle != null && angle.HasValue)
+            {
+                double angDeg = angle.AsDouble() * 180.0 / Math.PI;
+                if (Math.Abs(angDeg) > 0.05)
+                    snap.AngleDeg = angDeg;
+            }
+
+            try
+            {
+                var profParam = type.get_Parameter(BuiltInParameter.MULLION_PROFILE);
+                var profId = profParam?.AsElementId();
+                if (profId != null && profId != ElementId.InvalidElementId && doc.GetElement(profId) is FamilySymbol profSym)
+                {
+                    snap.ProfileFamilyName = string.IsNullOrWhiteSpace(profSym.FamilyName)
+                        ? profSym.Name
+                        : profSym.FamilyName + ": " + profSym.Name;
+
+                    if (includeProfileGeometry)
+                    {
+                        var extracted = ExtractProfileFromRevitFamily(doc, profSym, profileCache);
+                        if (extracted != null && extracted.IsValid)
+                        {
+                            snap.ProfileCurves = extracted.Curves;
+                            snap.ProfilePolygon = extracted.Polygon;
+                            if (!snap.WidthMm.HasValue || snap.WidthMm.Value <= 0.1)
+                                snap.WidthMm = extracted.WidthMm;
+                            if (!snap.DepthMm.HasValue || snap.DepthMm.Value <= 0.1)
+                                snap.DepthMm = extracted.DepthMm;
+                        }
+                    }
+                }
+            }
+            catch { }
+
             return snap;
+        }
+
+        private static FamilySymbol FindLoadedProfileSymbolByFamilyName(Document doc, string familyName)
+        {
+            if (doc == null || string.IsNullOrWhiteSpace(familyName))
+                return null;
+            return new FilteredElementCollector(doc)
+                .OfClass(typeof(FamilySymbol))
+                .OfCategory(BuiltInCategory.OST_ProfileFamilies)
+                .Cast<FamilySymbol>()
+                .FirstOrDefault(s => string.Equals(s.FamilyName, familyName, StringComparison.OrdinalIgnoreCase));
+        }
+
+        private static FamilySymbol BuildAndLoadCustomMullionProfileSymbol(
+            BimBuildContext b,
+            string mullionTypeName,
+            MullionProfileSpec profile,
+            out string warningCode,
+            out string warningMessage)
+        {
+            warningCode = null;
+            warningMessage = null;
+            string famName = CurtainMullionProfileHelper.BuildProfileFamilyName(mullionTypeName);
+
+            var existingSym = FindLoadedProfileSymbolByFamilyName(b.Doc, famName);
+            if (existingSym != null)
+                return existingSym;
+
+            string revitVer = b.Doc?.Application?.VersionNumber ?? "2024";
+            string appPath = null;
+            try { appPath = b.Doc?.Application?.FamilyTemplatePath; } catch { }
+            string envOverride = Environment.GetEnvironmentVariable("BIMMUX_FAMILY_TEMPLATES_DIR");
+            string commonData = Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData);
+
+            var candidates = CurtainMullionProfileHelper.FindMullionProfileTemplateCandidates(
+                revitVer, appPath, envOverride, commonData);
+            string rftPath = candidates.FirstOrDefault(File.Exists);
+            if (string.IsNullOrEmpty(rftPath))
+            {
+                warningCode = "CURTAIN_MULLION_PROFILE_TEMPLATE_MISSING";
+                warningMessage = $"No metric profile template (Metric Profile-Mullion.rft / Metric Profile.rft) found for custom mullion '{mullionTypeName}'; falling back to rectangular mullion.";
+                return null;
+            }
+
+            string tempDir = Path.Combine(Path.GetTempPath(), "bimmux_mullion_prof_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
+            string rfaPath = Path.Combine(tempDir, famName + ".rfa");
+            try
+            {
+                bool BuildOutside()
+                {
+                    Document famDoc = null;
+                    string tempRftCopy = null;
+                    bool saved = false;
+                    try
+                    {
+                        famDoc = OpenFreshFamilyDocument(b.Doc.Application, rftPath, out tempRftCopy);
+                        using (var tx = new Transaction(famDoc, "bimmux: build mullion profile " + famName))
+                        {
+                            var prep = new BimmuxFailuresPreprocessor(autoResolveErrors: false);
+                            var opts = tx.GetFailureHandlingOptions();
+                            opts.SetFailuresPreprocessor(prep);
+                            opts.SetClearAfterRollback(true);
+                            tx.SetFailureHandlingOptions(opts);
+                            tx.Start();
+
+                            var usageParam = famDoc.OwnerFamily?.get_Parameter(BuiltInParameter.FAM_PROFILE_USAGE);
+                            if (usageParam != null && !usageParam.IsReadOnly)
+                                usageParam.Set((int)ProfileFamilyUsage.Mullion);
+
+                            var plan = new FilteredElementCollector(famDoc)
+                                .OfClass(typeof(View))
+                                .Cast<View>()
+                                .FirstOrDefault(v => !v.IsTemplate && v.ViewType == ViewType.FloorPlan);
+                            if (plan == null)
+                                throw new InvalidOperationException("Profile template has no FloorPlan view.");
+
+                            foreach (var seg in profile.Curves)
+                            {
+                                var p0 = new XYZ(seg.Start[0] / 304.8, seg.Start[1] / 304.8, 0.0);
+                                var p1 = new XYZ(seg.End[0] / 304.8, seg.End[1] / 304.8, 0.0);
+                                Curve curve;
+                                if (string.Equals(seg.Type, "arc", StringComparison.OrdinalIgnoreCase) && seg.Mid != null && seg.Mid.Length >= 2)
+                                {
+                                    var pm = new XYZ(seg.Mid[0] / 304.8, seg.Mid[1] / 304.8, 0.0);
+                                    curve = Arc.Create(p0, p1, pm);
+                                }
+                                else
+                                {
+                                    curve = Line.CreateBound(p0, p1);
+                                }
+                                famDoc.FamilyCreate.NewDetailCurve(plan, curve);
+                            }
+
+                            famDoc.Regenerate();
+                            if (tx.Commit() != TransactionStatus.Committed)
+                                throw new InvalidOperationException($"Revit rejected profile curves for '{famName}'.");
+                        }
+
+                        famDoc.SaveAs(rfaPath, new SaveAsOptions { OverwriteExistingFile = true });
+                        saved = true;
+                        return true;
+                    }
+                    finally
+                    {
+                        CloseFamilyDocumentSafe(famDoc, saved, tempRftCopy);
+                    }
+                }
+
+                if (b.TxContext != null)
+                    b.TxContext.RunOutsideTransaction(BuildOutside);
+                else
+                    BuildOutside();
+
+                b.Doc.LoadFamily(rfaPath, new BimmuxFamilyLoadOptions(false), out Family loadedFam);
+                Family fam = loadedFam ?? FindLoadedFamilyByName(b.Doc, famName);
+                if (fam != null)
+                {
+                    foreach (var sid in fam.GetFamilySymbolIds())
+                    {
+                        if (b.Doc.GetElement(sid) is FamilySymbol sym)
+                            return sym;
+                    }
+                }
+                return FindLoadedProfileSymbolByFamilyName(b.Doc, famName);
+            }
+            catch (Exception ex)
+            {
+                warningCode = "CURTAIN_MULLION_PROFILE_BUILD_FAILED";
+                warningMessage = $"Failed generating custom profile family for mullion '{mullionTypeName}' ({ex.Message}); falling back to rectangular mullion.";
+                return null;
+            }
+            finally
+            {
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
         }
 
         private static void ApplyMullionTypeSpec(BimBuildContext b, MullionType type, Dictionary<string, object> def, string name, bool isNew)
         {
             double? widthMm = CurtainTypeDiffHelper.TryReadOptionalDouble(def, "width_mm");
-            if (widthMm.HasValue || isNew)
-            {
-                double half = (widthMm ?? 50.0) / 2.0 / 304.8;
-                var p1 = type.get_Parameter(BuiltInParameter.RECT_MULLION_WIDTH1);
-                var p2 = type.get_Parameter(BuiltInParameter.RECT_MULLION_WIDTH2);
-                if (p1 != null && !p1.IsReadOnly) p1.Set(half);
-                if (p2 != null && !p2.IsReadOnly) p2.Set(half);
-            }
-
             double? depthMm = CurtainTypeDiffHelper.TryReadOptionalDouble(def, "depth_mm");
-            if (depthMm.HasValue || isNew)
+            double? offsetXMm = CurtainTypeDiffHelper.TryReadOptionalDouble(def, "offset_x_mm");
+            double? offsetYMm = CurtainTypeDiffHelper.TryReadOptionalDouble(def, "offset_y_mm", "offset_mm");
+            double? angleDeg = CurtainTypeDiffHelper.TryReadOptionalDouble(def, "angle_deg");
+
+            double ox = offsetXMm ?? 0.0;
+            bool hasCustomProfile = CurtainMullionProfileHelper.HasIncomingCustomProfile(def);
+            bool needsShiftedRectProfile = !hasCustomProfile &&
+                Math.Abs(ox) > 0.05 &&
+                !CurtainMullionProfileHelper.TryComputeRectangularHalfWidthsMm(widthMm ?? 50.0, ox, out _, out _);
+
+            bool assignedCustomProfile = false;
+            double? fallbackProfileWidthMm = null;
+            double? fallbackProfileDepthMm = null;
+
+            if (hasCustomProfile || needsShiftedRectProfile)
             {
-                var p = type.get_Parameter(BuiltInParameter.RECT_MULLION_THICK);
-                if (p != null && !p.IsReadOnly) p.Set((depthMm ?? 100.0) / 304.8);
+                MullionProfileSpec profileSpec = hasCustomProfile
+                    ? CurtainMullionProfileHelper.ParseAndValidateMullionProfile(def, shiftXMm: ox)
+                    : CurtainMullionProfileHelper.BuildShiftedRectangleProfile(widthMm ?? 50.0, depthMm ?? 100.0, ox);
+
+                if (!profileSpec.IsValid)
+                {
+                    AddCurtainWarning(b, "CURTAIN_MULLION_PROFILE_INVALID", name,
+                        $"Custom profile for mullion '{name}' is invalid ({profileSpec.ValidationError}); falling back to rectangular mullion.");
+                }
+                else
+                {
+                    fallbackProfileWidthMm = profileSpec.WidthMm;
+                    fallbackProfileDepthMm = profileSpec.DepthMm;
+                    var profileSym = BuildAndLoadCustomMullionProfileSymbol(b, name, profileSpec, out string warnCode, out string warnMsg);
+                    if (profileSym != null)
+                    {
+                        var profParam = type.get_Parameter(BuiltInParameter.MULLION_PROFILE);
+                        if (profParam != null && !profParam.IsReadOnly)
+                        {
+                            profParam.Set(profileSym.Id);
+                            assignedCustomProfile = true;
+                        }
+                        else
+                        {
+                            AddCurtainWarning(b, "CURTAIN_MULLION_PROFILE_BUILD_FAILED", name,
+                                $"Mullion type '{name}' does not expose a writable MULLION_PROFILE parameter; falling back to rectangular sizing.");
+                        }
+                    }
+                    else if (!string.IsNullOrEmpty(warnCode))
+                    {
+                        AddCurtainWarning(b, warnCode, name, warnMsg);
+                    }
+                }
             }
 
-            double? offsetMm = CurtainTypeDiffHelper.TryReadOptionalDouble(def, "offset_mm");
-            if (offsetMm.HasValue || isNew)
+            if (!assignedCustomProfile)
+            {
+                double? effWidth = widthMm ?? fallbackProfileWidthMm;
+                if (effWidth.HasValue || offsetXMm.HasValue || isNew)
+                {
+                    double w = effWidth ?? 50.0;
+                    double w1, w2;
+                    if (!CurtainMullionProfileHelper.TryComputeRectangularHalfWidthsMm(w, ox, out w1, out w2))
+                    {
+                        w1 = w * 0.5;
+                        w2 = w * 0.5;
+                    }
+                    var p1 = type.get_Parameter(BuiltInParameter.RECT_MULLION_WIDTH1);
+                    var p2 = type.get_Parameter(BuiltInParameter.RECT_MULLION_WIDTH2);
+                    if (p1 != null && !p1.IsReadOnly) p1.Set(w1 / 304.8);
+                    if (p2 != null && !p2.IsReadOnly) p2.Set(w2 / 304.8);
+                }
+
+                double? effDepth = depthMm ?? fallbackProfileDepthMm;
+                if (effDepth.HasValue || isNew)
+                {
+                    var p = type.get_Parameter(BuiltInParameter.RECT_MULLION_THICK);
+                    if (p != null && !p.IsReadOnly) p.Set((effDepth ?? 100.0) / 304.8);
+                }
+            }
+
+            if (offsetYMm.HasValue || isNew)
             {
                 var p = type.get_Parameter(BuiltInParameter.MULLION_OFFSET);
-                if (p != null && !p.IsReadOnly) p.Set((offsetMm ?? 0.0) / 304.8);
+                if (p != null && !p.IsReadOnly) p.Set((offsetYMm ?? 0.0) / 304.8);
+            }
+
+            if (angleDeg.HasValue || isNew)
+            {
+                var p = type.get_Parameter(BuiltInParameter.MULLION_ANGLE);
+                if (p != null && !p.IsReadOnly) p.Set((angleDeg ?? 0.0) * Math.PI / 180.0);
             }
 
             SetTypeMaterial(b, type, JsonCodec.GetString(def, "material"), name);
@@ -1824,6 +2178,96 @@ namespace Bimmux.RevitDaemon
                 b.Doc.Regenerate();
         }
 
+        private static bool ApplyMullionSegmentOrientation(
+            BimBuildContext b,
+            Mullion m,
+            double? desiredRotationDeg,
+            bool desiredMirrored,
+            string syncKey,
+            string segLabel)
+        {
+            if (m == null || !m.IsValidObject)
+                return false;
+            if (!desiredRotationDeg.HasValue && !desiredMirrored)
+                return false;
+
+            bool canFlipWp = false, isWpFlipped = false;
+            bool canFlipFacing = false, isFacingFlipped = false;
+            bool canFlipHand = false, isHandFlipped = false;
+            try { canFlipWp = m.CanFlipWorkPlane; isWpFlipped = m.IsWorkPlaneFlipped; } catch { }
+            try { canFlipFacing = m.CanFlipFacing; isFacingFlipped = m.FacingFlipped; } catch { }
+            try { canFlipHand = m.CanFlipHand; isHandFlipped = m.HandFlipped; } catch { }
+
+            Parameter instAngleParam = null;
+            double? currentAngleDeg = null;
+            try
+            {
+                var p = m.get_Parameter(BuiltInParameter.MULLION_ANGLE);
+                if (p != null && !p.IsReadOnly && p.StorageType == StorageType.Double)
+                {
+                    instAngleParam = p;
+                    if (p.HasValue)
+                        currentAngleDeg = p.AsDouble() * 180.0 / Math.PI;
+                }
+            }
+            catch { }
+
+            var plan = CurtainMullionProfileHelper.PlanMullionOrientation(
+                desiredRotationDeg,
+                desiredMirrored,
+                canFlipWp,
+                canFlipFacing,
+                canFlipHand,
+                isWpFlipped,
+                isFacingFlipped,
+                isHandFlipped,
+                hasWritableAngleParam: instAngleParam != null,
+                currentAngleDeg: currentAngleDeg);
+
+            bool changed = false;
+            try
+            {
+                if (plan.FlipWorkPlane)
+                {
+                    if (m.Lock) m.Lock = false;
+                    m.IsWorkPlaneFlipped = !m.IsWorkPlaneFlipped;
+                    changed = true;
+                }
+                else if (plan.FlipFacing)
+                {
+                    if (m.Lock) m.Lock = false;
+                    m.flipFacing();
+                    changed = true;
+                }
+                else if (plan.FlipHand)
+                {
+                    if (m.Lock) m.Lock = false;
+                    m.flipHand();
+                    changed = true;
+                }
+
+                if (plan.SetAngleDeg.HasValue && instAngleParam != null)
+                {
+                    if (m.Lock) m.Lock = false;
+                    instAngleParam.Set(plan.SetAngleDeg.Value * Math.PI / 180.0);
+                    changed = true;
+                }
+            }
+            catch (Exception ex)
+            {
+                AddCurtainWarning(b, "CURTAIN_MULLION_ORIENTATION_UNSUPPORTED", syncKey,
+                    $"Could not apply orientation on mullion {segLabel}: {ex.Message}");
+            }
+
+            if ((plan.UnsupportedFlip || plan.UnsupportedRotation) && !string.IsNullOrEmpty(plan.Diagnostic))
+            {
+                AddCurtainWarning(b, "CURTAIN_MULLION_ORIENTATION_UNSUPPORTED", syncKey,
+                    $"Mullion {segLabel}: {plan.Diagnostic}");
+            }
+
+            return changed;
+        }
+
         private static void SyncMullionTypes(
             BimBuildContext b,
             CurtainFrame f,
@@ -1837,7 +2281,7 @@ namespace Bimmux.RevitDaemon
             int rowCount = uLines.Count + 1;
 
             var invalid = new List<string>();
-            var overrides = CurtainFidelityHelper.ResolveMullionTypeOverrides(spec, colCount, rowCount, invalid);
+            var overrides = CurtainFidelityHelper.ResolveMullionSegmentOverrides(spec, colCount, rowCount, invalid);
             foreach (var bad in invalid)
                 AddCurtainWarning(b, "CURTAIN_MULLION_OVERRIDE_INVALID", syncKey, $"Invalid 'curtain.mullion_types' entry '{bad}'.");
 
@@ -1872,7 +2316,9 @@ namespace Bimmux.RevitDaemon
                 bool horizontal = kv.Key.Horizontal;
                 int lineIdx = kv.Key.LineIndex;
                 int segIdx = kv.Key.SegmentIndex;
-                string wantedTypeName = kv.Value;
+                var ov = kv.Value;
+                string wantedTypeName = ov.TypeName;
+                string segLabel = $"{(horizontal ? "u" : "v")}[{lineIdx}][{segIdx}]";
 
                 var targetMt = ResolveOrEnsureMullionType(wantedTypeName);
                 if (targetMt == null)
@@ -1901,9 +2347,11 @@ namespace Bimmux.RevitDaemon
                         catch (Exception ex)
                         {
                             AddCurtainWarning(b, "CURTAIN_MULLION_TYPE_CHANGE_FAILED", syncKey,
-                                $"Failed changing mullion at {(horizontal ? "u" : "v")}[{lineIdx}][{segIdx}] to '{wantedTypeName}': {ex.Message}");
+                                $"Failed changing mullion at {segLabel} to '{wantedTypeName}': {ex.Message}");
                         }
                     }
+                    if (ApplyMullionSegmentOrientation(b, m, ov.RotationDeg, ov.Mirrored, syncKey, segLabel))
+                        changed = true;
                 }
                 else if (lineIdx > 0 && lineIdx < axisBounds.Count - 1)
                 {
@@ -1917,11 +2365,14 @@ namespace Bimmux.RevitDaemon
                             {
                                 gridLine.AddMullions(seg, targetMt, true);
                                 changed = true;
+                                var added = FindMullionAt(f, horizontal, at, mid);
+                                if (added != null)
+                                    ApplyMullionSegmentOrientation(b, added, ov.RotationDeg, ov.Mirrored, syncKey, segLabel);
                             }
                             catch (Exception ex)
                             {
                                 AddCurtainWarning(b, "CURTAIN_MULLION_TYPE_CHANGE_FAILED", syncKey,
-                                    $"Failed adding mullion '{wantedTypeName}' at {(horizontal ? "u" : "v")}[{lineIdx}][{segIdx}]: {ex.Message}");
+                                    $"Failed adding mullion '{wantedTypeName}' at {segLabel}: {ex.Message}");
                             }
                             break;
                         }
@@ -2368,8 +2819,8 @@ namespace Bimmux.RevitDaemon
             // 1. Removed interior grid segments from CurtainGridLine.SkippedSegmentCurves
             var skippedSegments = ReadSkippedGridSegments(f, vLines, uLines, vBounds, uBounds);
 
-            // 2. Present mullions by segment (including border lines)
-            var presentMullions = new List<(bool Horizontal, int LineIndex, int SegmentIndex, string MullionTypeName)>();
+            // 2. Present mullions by segment (including border lines and non-default orientation)
+            var presentMullions = new List<(bool Horizontal, int LineIndex, int SegmentIndex, string MullionTypeName, double? RotationDeg, bool Mirrored)>();
             var mullionLookup = new Dictionary<(bool Horizontal, int LineIndex, int SegmentIndex), Mullion>();
             foreach (bool horizontal in new[] { false, true })
             {
@@ -2384,7 +2835,22 @@ namespace Bimmux.RevitDaemon
                         var m = FindMullionAt(f, horizontal, at, mid);
                         if (m != null && m.MullionType != null && !string.IsNullOrWhiteSpace(m.MullionType.Name))
                         {
-                            presentMullions.Add((horizontal, lineIdx, segIdx, m.MullionType.Name));
+                            bool mirrored = false;
+                            try { mirrored = m.IsWorkPlaneFlipped || m.FacingFlipped || m.HandFlipped; } catch { }
+                            double? instRotDeg = null;
+                            try
+                            {
+                                var mp = m.get_Parameter(BuiltInParameter.MULLION_ANGLE);
+                                if (mp != null && !mp.IsReadOnly && mp.HasValue && mp.StorageType == StorageType.Double)
+                                {
+                                    double typeAng = (m.MullionType.get_Parameter(BuiltInParameter.MULLION_ANGLE)?.AsDouble() ?? 0.0) * 180.0 / Math.PI;
+                                    double deg = mp.AsDouble() * 180.0 / Math.PI;
+                                    if (Math.Abs(deg - typeAng) > 0.05)
+                                        instRotDeg = deg;
+                                }
+                            }
+                            catch { }
+                            presentMullions.Add((horizontal, lineIdx, segIdx, m.MullionType.Name, instRotDeg, mirrored));
                             mullionLookup[(horizontal, lineIdx, segIdx)] = m;
                         }
                     }
@@ -2517,7 +2983,8 @@ namespace Bimmux.RevitDaemon
             List<object> outSystemTypes,
             HashSet<string> seenSystemTypeKeys,
             List<object> outMaterials,
-            HashSet<string> seenMaterialKeys)
+            HashSet<string> seenMaterialKeys,
+            Dictionary<long, MullionProfileSpec> mullionProfileCache = null)
         {
             if (doc == null || wall?.WallType == null || wall.WallType.Kind != WallKind.Curtain)
                 return;
@@ -2560,7 +3027,7 @@ namespace Bimmux.RevitDaemon
 
             foreach (var mt in mullionTypes.OrderBy(t => t.Name, StringComparer.OrdinalIgnoreCase))
             {
-                var snap = ReadMullionTypeSnapshot(doc, mt);
+                var snap = ReadMullionTypeSnapshot(doc, mt, includeProfileGeometry: true, profileCache: mullionProfileCache);
                 CurtainFidelityHelper.TryRegisterPulledMullionSystemType(snap, outSystemTypes, seenSystemTypeKeys);
                 var matSpec = ReadPulledMaterialSpec(doc, mt);
                 CurtainFidelityHelper.TryRegisterPulledMaterial(matSpec, outMaterials, seenMaterialKeys);

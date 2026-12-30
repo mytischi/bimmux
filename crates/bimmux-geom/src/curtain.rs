@@ -1,7 +1,7 @@
 //! Curtain walls from `wall.curtain` (cell sizes) and the `curtain` system type: mullions and panels as separate boxes,
 //! with the cells taken by hosted doors and windows left open.
 
-use crate::primitives::{axis_box, RawMesh};
+use crate::primitives::{axis_box, extruded_polygon_prism_with_holes, fit_arc_2d, RawMesh};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
@@ -13,6 +13,10 @@ pub struct CurtainBar {
     pub width_mm: f64,
     pub depth_mm: f64,
     pub offset_mm: f64,
+    pub offset_x_mm: f64,
+    pub offset_y_mm: f64,
+    pub angle_deg: f64,
+    pub profile_polygon: Option<Vec<[f64; 2]>>,
     pub material: Option<String>,
 }
 
@@ -54,13 +58,120 @@ pub struct CurtainPartCounts {
     pub panels_by_type: BTreeMap<String, usize>,
 }
 
-/// One box of a curtain wall in wall coordinates: along the wall, across it (left is positive), and up from its base.
+/// One part of a curtain wall in wall coordinates: along the wall, across it (left is positive), and up from its base.
 #[derive(Debug, Clone)]
 pub struct CurtainPart {
     pub min: [f64; 3],
     pub max: [f64; 3],
     pub material: Option<String>,
     pub is_panel: bool,
+    pub custom_mesh: Option<RawMesh>,
+}
+
+fn parse_pt2(v: Option<&Value>) -> Option<[f64; 2]> {
+    let arr = v?.as_array()?;
+    let u = arr.first()?.as_f64()?;
+    let w = arr.get(1)?.as_f64()?;
+    (u.is_finite() && w.is_finite()).then_some([u, w])
+}
+
+fn parse_mullion_profile_polygon(t: &Value) -> Option<Vec<[f64; 2]>> {
+    if let Some(curves) = t.get("profile_curves").and_then(Value::as_array) {
+        if !curves.is_empty() {
+            let mut pts: Vec<[f64; 2]> = Vec::new();
+            let push_pt = |out: &mut Vec<[f64; 2]>, p: [f64; 2]| {
+                if out
+                    .last()
+                    .is_some_and(|l| (l[0] - p[0]).hypot(l[1] - p[1]) < 1e-3)
+                {
+                    return;
+                }
+                out.push(p);
+            };
+            for seg in curves {
+                let (Some(start), Some(end)) = (parse_pt2(seg.get("start")), parse_pt2(seg.get("end"))) else {
+                    continue;
+                };
+                push_pt(&mut pts, start);
+                if seg.get("type").and_then(Value::as_str) == Some("arc") {
+                    if let Some(mid) = parse_pt2(seg.get("mid")) {
+                        if let Some(arc) = fit_arc_2d(start, mid, end) {
+                            let steps = ((arc.sweep.abs() / (std::f64::consts::FRAC_PI_2 / 8.0)).ceil()
+                                as usize)
+                                .clamp(4, 64);
+                            for i in 1..steps {
+                                let a = arc.start_ang + arc.sweep * (i as f64 / steps as f64);
+                                push_pt(
+                                    &mut pts,
+                                    [
+                                        arc.center[0] + arc.radius * a.cos(),
+                                        arc.center[1] + arc.radius * a.sin(),
+                                    ],
+                                );
+                            }
+                        }
+                    }
+                }
+                push_pt(&mut pts, end);
+            }
+            if pts.len() >= 2 {
+                if let (Some(first), Some(last)) = (pts.first().copied(), pts.last().copied()) {
+                    if (first[0] - last[0]).hypot(first[1] - last[1]) < 1e-3 {
+                        pts.pop();
+                    }
+                }
+            }
+            if pts.len() >= 3 {
+                return Some(pts);
+            }
+        }
+    }
+
+    if let Some(raw_poly) = t.get("profile_polygon").and_then(Value::as_array) {
+        let mut pts: Vec<[f64; 2]> = raw_poly.iter().filter_map(|v| parse_pt2(Some(v))).collect();
+        if pts.len() >= 2 {
+            if let (Some(first), Some(last)) = (pts.first().copied(), pts.last().copied()) {
+                if (first[0] - last[0]).hypot(first[1] - last[1]) < 1e-3 {
+                    pts.pop();
+                }
+            }
+        }
+        if pts.len() >= 3 {
+            return Some(pts);
+        }
+    }
+
+    None
+}
+
+fn poly_bbox_2d(poly: &[[f64; 2]]) -> Option<(f64, f64, f64, f64)> {
+    let first = *poly.first()?;
+    let (mut min_u, mut max_u, mut min_v, mut max_v) = (first[0], first[0], first[1], first[1]);
+    for &[u, v] in &poly[1..] {
+        min_u = min_u.min(u);
+        max_u = max_u.max(u);
+        min_v = min_v.min(v);
+        max_v = max_v.max(v);
+    }
+    Some((min_u, max_u, min_v, max_v))
+}
+
+fn transform_profile_2d(poly: &[[f64; 2]], mirrored: bool, angle_deg: f64) -> Vec<[f64; 2]> {
+    let mut pts: Vec<[f64; 2]> = if mirrored {
+        poly.iter().rev().map(|&[u, v]| [-u, v]).collect()
+    } else {
+        poly.to_vec()
+    };
+    if angle_deg.is_finite() && angle_deg.abs() > 1e-6 {
+        let rad = angle_deg.to_radians();
+        let (s, c) = rad.sin_cos();
+        for p in &mut pts {
+            let (u, v) = (p[0], p[1]);
+            p[0] = u * c - v * s;
+            p[1] = u * s + v * c;
+        }
+    }
+    pts
 }
 
 fn text(v: &Value, key: &str) -> Option<String> {
@@ -217,13 +328,31 @@ impl CurtainCatalog {
             let key = raw_name.to_lowercase();
             match t.get("kind").and_then(Value::as_str) {
                 Some("mullion") => {
+                    let profile_polygon = parse_mullion_profile_polygon(t);
+                    let prof_bbox = profile_polygon.as_deref().and_then(poly_bbox_2d);
+                    let offset_mm = number(t, "offset_mm").unwrap_or(0.0);
+                    let offset_x_mm = number(t, "offset_x_mm").unwrap_or(0.0);
+                    let offset_y_mm = number(t, "offset_y_mm").unwrap_or(offset_mm);
+                    let angle_deg = number(t, "angle_deg").unwrap_or(0.0);
+                    let width_mm = number(t, "width_mm")
+                        .filter(|v| *v > 0.0)
+                        .or_else(|| prof_bbox.map(|(u0, u1, _, _)| (u1 - u0).max(1.0)))
+                        .unwrap_or(50.0);
+                    let depth_mm = number(t, "depth_mm")
+                        .filter(|v| *v > 0.0)
+                        .or_else(|| prof_bbox.map(|(_, _, v0, v1)| (v1 - v0).max(1.0)))
+                        .unwrap_or(100.0);
                     out.mullions.insert(
                         key,
                         CurtainBar {
                             name: raw_name,
-                            width_mm: number(t, "width_mm").unwrap_or(50.0),
-                            depth_mm: number(t, "depth_mm").unwrap_or(100.0),
-                            offset_mm: number(t, "offset_mm").unwrap_or(0.0),
+                            width_mm,
+                            depth_mm,
+                            offset_mm,
+                            offset_x_mm,
+                            offset_y_mm,
+                            angle_deg,
+                            profile_polygon,
                             material: text(t, "material"),
                         },
                     );
@@ -448,8 +577,13 @@ pub fn curtain_parts(el: &Value, catalog: &CurtainCatalog, scale: f64) -> Option
     }
     let removed_grid = curtain_removed_grid_segments(spec, cols, rows);
 
+    struct MullionOverride<'a> {
+        bar: &'a CurtainBar,
+        rotation_deg: Option<f64>,
+        mirrored: bool,
+    }
     // Per-segment mullion overrides.
-    let mut mullion_overrides: HashMap<(bool, usize, usize), &CurtainBar> = HashMap::new();
+    let mut mullion_overrides: HashMap<(bool, usize, usize), MullionOverride<'_>> = HashMap::new();
     for ov in spec.get("mullion_types").and_then(Value::as_array).into_iter().flatten() {
         if let (Some((c, w)), Some(side), Some(mtype)) = (
             read_cell(ov),
@@ -457,7 +591,9 @@ pub fn curtain_parts(el: &Value, catalog: &CurtainCatalog, scale: f64) -> Option
             text(ov, "type"),
         ) {
             if let (Some(k), Some(bar)) = (side_key(c, w, side), catalog.mullions.get(&mtype.to_lowercase())) {
-                mullion_overrides.insert(k, bar);
+                let rotation_deg = number(ov, "rotation_deg");
+                let mirrored = ov.get("mirrored").and_then(Value::as_bool).unwrap_or(false);
+                mullion_overrides.insert(k, MullionOverride { bar, rotation_deg, mirrored });
             }
         }
     }
@@ -499,36 +635,116 @@ pub fn curtain_parts(el: &Value, catalog: &CurtainCatalog, scale: f64) -> Option
             (false, _) => "horizontal",
         }
     };
-    // The mullion on a stretch of a line, with its extent square to the line: borders lie inside the wall.
-    let bar = |vertical: bool, line: usize, at: usize| -> Option<(&CurtainBar, f64, f64)> {
+    // The mullion on a stretch of a line, with its extent square to the line (borders lie inside the wall)
+    // and optional transformed 2D cross-section polygon in (cross-axis, depth-axis) wall-local coordinates.
+    struct PlacedBar<'a> {
+        bar: &'a CurtainBar,
+        lo: f64,
+        hi: f64,
+        v_lo: f64,
+        v_hi: f64,
+        poly: Option<Vec<[f64; 2]>>,
+    }
+
+    let bar = |vertical: bool, line: usize, at: usize| -> Option<PlacedBar<'_>> {
         let k = (vertical, line, at);
         if removed.contains(&k) || removed_grid.contains(&k) {
             return None;
         }
-        let b = mullion_overrides
-            .get(&k)
-            .copied()
-            .or_else(|| ct.bars.get(side_of(vertical, line)))?;
+        let (b, seg_rot, mirrored) = match mullion_overrides.get(&k) {
+            Some(ov) => (ov.bar, ov.rotation_deg, ov.mirrored),
+            None => (ct.bars.get(side_of(vertical, line))?, None, false),
+        };
         let axis = if vertical { &u } else { &z };
         let p = axis[line];
-        let (lo, hi) = if line == 0 {
-            (p, p + b.width_mm)
-        } else if line == axis.len() - 1 {
-            (p - b.width_mm, p)
+        let is_first = line == 0;
+        let is_last = line == axis.len() - 1;
+        let total_angle = b.angle_deg + seg_rot.unwrap_or(0.0);
+        let ox = b.offset_x_mm;
+        let oy = b.offset_y_mm;
+
+        if b.profile_polygon.is_some() || total_angle.abs() > 1e-4 {
+            let base_poly: Vec<[f64; 2]> = match &b.profile_polygon {
+                Some(poly) => poly.clone(),
+                None => {
+                    let hw = b.width_mm * 0.5;
+                    let hd = b.depth_mm * 0.5;
+                    vec![[-hw, -hd], [hw, -hd], [hw, hd], [-hw, hd]]
+                }
+            };
+            let transformed = transform_profile_2d(&base_poly, mirrored, total_angle);
+            let (min_u, max_u, min_v, max_v) = poly_bbox_2d(&transformed)?;
+            let shift_u = if is_first {
+                p - min_u + ox
+            } else if is_last {
+                p - max_u + ox
+            } else {
+                p + ox
+            };
+            let shifted: Vec<[f64; 2]> = transformed
+                .into_iter()
+                .map(|[pu, pv]| [pu + shift_u, pv + oy])
+                .collect();
+            Some(PlacedBar {
+                bar: b,
+                lo: min_u + shift_u,
+                hi: max_u + shift_u,
+                v_lo: min_v + oy,
+                v_hi: max_v + oy,
+                poly: Some(shifted),
+            })
         } else {
-            (p - b.width_mm / 2.0, p + b.width_mm / 2.0)
-        };
-        Some((b, lo, hi))
+            let (lo, hi) = if is_first {
+                (p + ox, p + b.width_mm + ox)
+            } else if is_last {
+                (p - b.width_mm + ox, p + ox)
+            } else {
+                (p - b.width_mm / 2.0 + ox, p + b.width_mm / 2.0 + ox)
+            };
+            Some(PlacedBar {
+                bar: b,
+                lo,
+                hi,
+                v_lo: oy - b.depth_mm / 2.0,
+                v_hi: oy + b.depth_mm / 2.0,
+                poly: None,
+            })
+        }
     };
 
     let mut parts = Vec::new();
-    let mut add_bar = |b: &CurtainBar, u0: f64, u1: f64, z0: f64, z1: f64| {
+    let mut add_bar = |pb: &PlacedBar<'_>, vertical: bool, a0: f64, a1: f64| {
+        let (u0, u1, z0, z1) = if vertical {
+            (pb.lo, pb.hi, a0, a1)
+        } else {
+            (a0, a1, pb.lo, pb.hi)
+        };
         if u1 - u0 > 0.1 && z1 - z0 > 0.1 {
+            let custom_mesh = pb.poly.as_ref().and_then(|poly| {
+                if vertical {
+                    extruded_polygon_prism_with_holes(poly, &[], z0, z1)
+                } else {
+                    // Poly is in (z, n), extruded along a (u0..u1); swap axes (z, n, a) -> (a, n, z)
+                    // and reverse triangle winding so outward normals stay positive.
+                    extruded_polygon_prism_with_holes(poly, &[], u0, u1).map(|(verts, tris)| {
+                        let mapped_verts = verts
+                            .into_iter()
+                            .map(|[z_c, n_c, a_c]| [a_c, n_c, z_c])
+                            .collect();
+                        let mapped_tris = tris
+                            .into_iter()
+                            .map(|[i0, i1, i2]| [i0, i2, i1])
+                            .collect();
+                        (mapped_verts, mapped_tris)
+                    })
+                }
+            });
             parts.push(CurtainPart {
-                min: [u0, b.offset_mm - b.depth_mm / 2.0, z0],
-                max: [u1, b.offset_mm + b.depth_mm / 2.0, z1],
-                material: b.material.clone(),
+                min: [u0, pb.v_lo, z0],
+                max: [u1, pb.v_hi, z1],
+                material: pb.bar.material.clone(),
                 is_panel: false,
+                custom_mesh,
             });
         }
     };
@@ -536,82 +752,82 @@ pub fn curtain_parts(el: &Value, catalog: &CurtainCatalog, scale: f64) -> Option
     // Vertical mullions, trimmed at nodes where horizontal is continuous.
     for line in 0..=cols {
         for r in 0..rows {
-            if let Some((b, lo, hi)) = bar(true, line, r) {
+            if let Some(pb) = bar(true, line, r) {
                 let mut z0 = z[r];
                 let mut z1 = z[r + 1];
                 if !vert_cont_at(r, line) {
                     if line > 0 {
-                        if let Some((_, _, h_hi)) = bar(false, r, line - 1) {
-                            z0 = z0.max(h_hi);
+                        if let Some(hb) = bar(false, r, line - 1) {
+                            z0 = z0.max(hb.hi);
                         }
                     }
                     if line < cols {
-                        if let Some((_, _, h_hi)) = bar(false, r, line) {
-                            z0 = z0.max(h_hi);
+                        if let Some(hb) = bar(false, r, line) {
+                            z0 = z0.max(hb.hi);
                         }
                     }
                 }
                 if !vert_cont_at(r + 1, line) {
                     if line > 0 {
-                        if let Some((_, h_lo, _)) = bar(false, r + 1, line - 1) {
-                            z1 = z1.min(h_lo);
+                        if let Some(hb) = bar(false, r + 1, line - 1) {
+                            z1 = z1.min(hb.lo);
                         }
                     }
                     if line < cols {
-                        if let Some((_, h_lo, _)) = bar(false, r + 1, line) {
-                            z1 = z1.min(h_lo);
+                        if let Some(hb) = bar(false, r + 1, line) {
+                            z1 = z1.min(hb.lo);
                         }
                     }
                 }
-                add_bar(b, lo, hi, z0, z1);
+                add_bar(&pb, true, z0, z1);
             }
         }
     }
 
     let clear_u = |c: usize, r: usize| {
         (
-            bar(true, c, r).map_or(u[c], |(_, _, hi)| hi),
-            bar(true, c + 1, r).map_or(u[c + 1], |(_, lo, _)| lo),
+            bar(true, c, r).map_or(u[c], |pb| pb.hi),
+            bar(true, c + 1, r).map_or(u[c + 1], |pb| pb.lo),
         )
     };
     let clear_z = |c: usize, r: usize| {
         (
-            bar(false, r, c).map_or(z[r], |(_, _, hi)| hi),
-            bar(false, r + 1, c).map_or(z[r + 1], |(_, lo, _)| lo),
+            bar(false, r, c).map_or(z[r], |pb| pb.hi),
+            bar(false, r + 1, c).map_or(z[r + 1], |pb| pb.lo),
         )
     };
 
     // Horizontal mullions, trimmed at nodes where vertical is continuous.
     for line in 0..=rows {
         for c in 0..cols {
-            if let Some((b, lo, hi)) = bar(false, line, c) {
+            if let Some(pb) = bar(false, line, c) {
                 let mut u0 = u[c];
                 let mut u1 = u[c + 1];
                 if vert_cont_at(line, c) {
                     if line > 0 {
-                        if let Some((_, _, v_hi)) = bar(true, c, line - 1) {
-                            u0 = u0.max(v_hi);
+                        if let Some(vb) = bar(true, c, line - 1) {
+                            u0 = u0.max(vb.hi);
                         }
                     }
                     if line < rows {
-                        if let Some((_, _, v_hi)) = bar(true, c, line) {
-                            u0 = u0.max(v_hi);
+                        if let Some(vb) = bar(true, c, line) {
+                            u0 = u0.max(vb.hi);
                         }
                     }
                 }
                 if vert_cont_at(line, c + 1) {
                     if line > 0 {
-                        if let Some((_, v_lo, _)) = bar(true, c + 1, line - 1) {
-                            u1 = u1.min(v_lo);
+                        if let Some(vb) = bar(true, c + 1, line - 1) {
+                            u1 = u1.min(vb.lo);
                         }
                     }
                     if line < rows {
-                        if let Some((_, v_lo, _)) = bar(true, c + 1, line) {
-                            u1 = u1.min(v_lo);
+                        if let Some(vb) = bar(true, c + 1, line) {
+                            u1 = u1.min(vb.lo);
                         }
                     }
                 }
-                add_bar(b, u0, u1, lo, hi);
+                add_bar(&pb, false, u0, u1);
             }
         }
     }
@@ -675,6 +891,7 @@ pub fn curtain_parts(el: &Value, catalog: &CurtainCatalog, scale: f64) -> Option
                     max: [ref_u1, p.offset_mm + p.thickness_mm / 2.0, ref_z1],
                     material: p.material.clone(),
                     is_panel: true,
+                    custom_mesh: None,
                 });
             }
         } else {
@@ -689,6 +906,7 @@ pub fn curtain_parts(el: &Value, catalog: &CurtainCatalog, scale: f64) -> Option
                         max: [u1, p.offset_mm + p.thickness_mm / 2.0, z1],
                         material: p.material.clone(),
                         is_panel: true,
+                        custom_mesh: None,
                     });
                 }
             }
@@ -698,9 +916,12 @@ pub fn curtain_parts(el: &Value, catalog: &CurtainCatalog, scale: f64) -> Option
 }
 
 impl CurtainPart {
-    /// The box in model coordinates for a straight wall from `p0` along the unit vector `dir`.
+    /// The mesh in model coordinates for a straight wall from `p0` along the unit vector `dir`.
     pub fn mesh(&self, p0: [f64; 3], dir: [f64; 2]) -> RawMesh {
-        let (verts, tris) = axis_box(self.min, self.max);
+        let (verts, tris) = match &self.custom_mesh {
+            Some((v, t)) => (v.clone(), t.clone()),
+            None => axis_box(self.min, self.max),
+        };
         let verts = verts
             .into_iter()
             .map(|[a, n, up]| [p0[0] + dir[0] * a - dir[1] * n, p0[1] + dir[1] * a + dir[0] * n, p0[2] + up])
@@ -951,5 +1172,127 @@ mod tests {
                 assert!(!over, "overlap between {a:?} and {b:?}");
             }
         }
+    }
+
+    fn signed_volume(mesh: &RawMesh) -> f64 {
+        let (verts, tris) = mesh;
+        let mut vol6 = 0.0;
+        for &[i0, i1, i2] in tris {
+            let a = verts[i0 as usize];
+            let b = verts[i1 as usize];
+            let c = verts[i2 as usize];
+            vol6 += a[0] * (b[1] * c[2] - b[2] * c[1])
+                - a[1] * (b[0] * c[2] - b[2] * c[0])
+                + a[2] * (b[0] * c[1] - b[1] * c[0]);
+        }
+        vol6 / 6.0
+    }
+
+    #[test]
+    fn custom_profile_curves_with_arcs_offsets_rotation_and_mirror_extrude_valid_meshes() {
+        let d = json!({
+            "system_types": [
+                {
+                    "kind": "wall",
+                    "name": "CW_Corner",
+                    "curtain": {
+                        "panel": "Panel_Glass",
+                        "mullions": {
+                            "left": "Mullion_L_Profile",
+                            "right": "Mullion_L_Profile",
+                            "bottom": "Mullion_Bevel_Arc",
+                            "top": "Mullion_Bevel_Arc",
+                            "vertical": "Mullion_Bevel_Arc",
+                            "horizontal": "Mullion_Bevel_Arc"
+                        }
+                    }
+                },
+                {
+                    "kind": "mullion",
+                    "name": "Mullion_L_Profile",
+                    "width_mm": 120,
+                    "depth_mm": 120,
+                    "offset_x_mm": 15,
+                    "offset_y_mm": 10,
+                    "profile_polygon": [[0, 0], [120, 0], [120, 40], [40, 40], [40, 120], [0, 120]],
+                    "material": "Al_Corner"
+                },
+                {
+                    "kind": "mullion",
+                    "name": "Mullion_Bevel_Arc",
+                    "width_mm": 50,
+                    "depth_mm": 125,
+                    "offset_y_mm": 20,
+                    "profile_curves": [
+                        { "type": "line", "start": [-25, -60], "end": [25, -60] },
+                        { "type": "line", "start": [25, -60], "end": [25, 40] },
+                        { "type": "arc", "start": [25, 40], "mid": [0, 65], "end": [-25, 40] },
+                        { "type": "line", "start": [-25, 40], "end": [-25, -60] }
+                    ],
+                    "material": "Al_Std"
+                },
+                { "kind": "curtain_panel", "name": "Panel_Glass", "thickness_mm": 24 }
+            ],
+            "elements": [
+                {
+                    "sync_key": "cw/custom",
+                    "kind": "wall",
+                    "type_name": "CW_Corner",
+                    "curtain": {
+                        "columns": [1200, 1200],
+                        "rows": [3000],
+                        "mullion_types": [
+                            { "column": 1, "row": 0, "side": "right", "type": "Mullion_L_Profile", "mirrored": true },
+                            { "column": 1, "row": 0, "side": "left", "type": "Mullion_Bevel_Arc", "rotation_deg": 90.0 }
+                        ]
+                    }
+                }
+            ]
+        });
+
+        let cat = CurtainCatalog::from_doc(&d);
+        let parts = curtain_parts(&d["elements"][0], &cat, 1.0).unwrap();
+        let mullions: Vec<_> = parts.iter().filter(|p| !p.is_panel).collect();
+        assert!(mullions.iter().all(|m| m.custom_mesh.is_some()), "all custom mullions must produce custom_mesh");
+
+        // Every extruded custom mullion (vertical AND horizontal) must have positive outward volume.
+        for m in &mullions {
+            let world_mesh = m.mesh([0.0, 0.0, 0.0], [1.0, 0.0]);
+            let vol = signed_volume(&world_mesh);
+            assert!(vol > 1000.0, "expected positive outward volume for custom mullion, got {vol} ({m:?})");
+        }
+
+        // Left L-profile has offset_x=15, offset_y=10: min_u=15, max_u=135, min_v=10, max_v=130.
+        let left_l = mullions.iter().find(|m| m.min[0] < 50.0 && m.max[2] - m.min[2] > 2000.0).unwrap();
+        assert!((left_l.min[0] - 15.0).abs() < 1e-6, "offset_x_mm must shift left L-profile: {left_l:?}");
+        assert!((left_l.min[1] - 10.0).abs() < 1e-6, "offset_y_mm must shift left L-profile: {left_l:?}");
+
+        // Interior arc mullion rotated 90 deg swaps its width (50) and depth (125) extents!
+        let mid_arc = mullions
+            .iter()
+            .find(|m| m.min[0] > 900.0 && m.max[0] < 1500.0 && m.max[2] - m.min[2] > 2000.0)
+            .unwrap();
+        assert!((mid_arc.max[0] - mid_arc.min[0] - 125.0).abs() < 1.0, "90 deg rotation should make U-extent ~125 mm: {mid_arc:?}");
+        assert!((mid_arc.max[1] - mid_arc.min[1] - 50.0).abs() < 1.0, "90 deg rotation should make V-extent ~50 mm: {mid_arc:?}");
+        assert!(mid_arc.custom_mesh.as_ref().unwrap().0.len() > 16, "arc curve must be smoothly tessellated");
+
+        // Mirrored right L-profile vs left L-profile: verify x-mirroring of the tall leg (v=130).
+        let right_l = mullions.iter().find(|m| m.min[0] > 2000.0 && m.max[2] - m.min[2] > 2000.0).unwrap();
+        let left_top_avg_u: f64 = {
+            let pts: Vec<f64> = left_l.custom_mesh.as_ref().unwrap().0.iter()
+                .filter(|v| (v[1] - 130.0).abs() < 1e-3 && v[2].abs() < 1e-3)
+                .map(|v| v[0] - left_l.min[0])
+                .collect();
+            pts.iter().sum::<f64>() / pts.len() as f64
+        };
+        let right_top_avg_u: f64 = {
+            let pts: Vec<f64> = right_l.custom_mesh.as_ref().unwrap().0.iter()
+                .filter(|v| (v[1] - 130.0).abs() < 1e-3 && v[2].abs() < 1e-3)
+                .map(|v| v[0] - right_l.min[0])
+                .collect();
+            pts.iter().sum::<f64>() / pts.len() as f64
+        };
+        assert!(left_top_avg_u < 30.0, "unmirrored L tall leg sits on left side (avg u ~20): {left_top_avg_u}");
+        assert!(right_top_avg_u > 90.0, "mirrored L tall leg sits on right side (avg u ~100): {right_top_avg_u}");
     }
 }

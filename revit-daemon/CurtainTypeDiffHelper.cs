@@ -54,12 +54,60 @@ namespace Bimmux.RevitDaemon
         public string MaterialName { get; set; }
     }
 
+    internal sealed class MullionProfileCurve2d
+    {
+        public string Type { get; set; }
+        public double[] Start { get; set; }
+        public double[] Mid { get; set; }
+        public double[] End { get; set; }
+    }
+
+    internal sealed class MullionProfileSpec
+    {
+        public List<MullionProfileCurve2d> Curves { get; set; } = new List<MullionProfileCurve2d>();
+        public List<double[]> Polygon { get; set; } = new List<double[]>();
+        public double MinU { get; set; }
+        public double MaxU { get; set; }
+        public double MinV { get; set; }
+        public double MaxV { get; set; }
+        public double WidthMm => MaxU - MinU;
+        public double DepthMm => MaxV - MinV;
+        public double AreaMm2 { get; set; }
+        public bool HasCustomProfile => Curves.Count > 0 || Polygon.Count >= 3;
+        public bool IsValid { get; set; }
+        public string ValidationError { get; set; }
+    }
+
+    internal sealed class MullionSegmentOverride
+    {
+        public string TypeName { get; set; }
+        public double? RotationDeg { get; set; }
+        public bool Mirrored { get; set; }
+    }
+
+    internal sealed class MullionOrientationPlan
+    {
+        public bool FlipWorkPlane { get; set; }
+        public bool FlipFacing { get; set; }
+        public bool FlipHand { get; set; }
+        public double? SetAngleDeg { get; set; }
+        public bool UnsupportedFlip { get; set; }
+        public bool UnsupportedRotation { get; set; }
+        public string Diagnostic { get; set; }
+    }
+
     internal sealed class MullionTypeSnapshot
     {
         public string TypeName { get; set; }
         public double? WidthMm { get; set; }
         public double? DepthMm { get; set; }
         public double? OffsetMm { get; set; }
+        public double? OffsetXMm { get; set; }
+        public double? OffsetYMm { get; set; }
+        public double? AngleDeg { get; set; }
+        public string ProfileFamilyName { get; set; }
+        public List<MullionProfileCurve2d> ProfileCurves { get; set; }
+        public List<double[]> ProfilePolygon { get; set; }
         public string MaterialName { get; set; }
     }
 
@@ -83,6 +131,7 @@ namespace Bimmux.RevitDaemon
     {
         internal const double ThicknessTolMm = 1.0;
         internal const double DimensionTolMm = 1.0;
+        internal const double AngleTolDeg = 0.5;
         internal const string OwnedTypeCommentToken = "[bimmux:owned]";
         internal const string CodeCurtainTypeDiffers = "CURTAIN_TYPE_DIFFERS";
         internal const string CodeSystemTypeDiffers = "SYSTEM_TYPE_DIFFERS";
@@ -447,15 +496,50 @@ namespace Bimmux.RevitDaemon
                     expDepth.Value));
             }
 
-            double? expOffset = TryReadOptionalDouble(irMullionDef, "offset_mm");
-            if (expOffset.HasValue && actual.OffsetMm.HasValue &&
-                Math.Abs(actual.OffsetMm.Value - expOffset.Value) > DimensionTolMm)
+            double? expOffsetY = TryReadOptionalDouble(irMullionDef, "offset_y_mm", "offset_mm");
+            double? actOffsetY = actual.OffsetYMm ?? actual.OffsetMm;
+            if (expOffsetY.HasValue && actOffsetY.HasValue &&
+                Math.Abs(actOffsetY.Value - expOffsetY.Value) > DimensionTolMm)
             {
                 diffs.Add(string.Format(
                     CultureInfo.InvariantCulture,
                     "offset: Revit={0:F1} mm vs IR={1:F1} mm",
-                    actual.OffsetMm.Value,
-                    expOffset.Value));
+                    actOffsetY.Value,
+                    expOffsetY.Value));
+            }
+
+            double? expOffsetX = TryReadOptionalDouble(irMullionDef, "offset_x_mm");
+            if (expOffsetX.HasValue)
+            {
+                double actOffsetX = actual.OffsetXMm ?? 0.0;
+                if (Math.Abs(actOffsetX - expOffsetX.Value) > DimensionTolMm)
+                {
+                    diffs.Add(string.Format(
+                        CultureInfo.InvariantCulture,
+                        "offset_x: Revit={0:F1} mm vs IR={1:F1} mm",
+                        actOffsetX,
+                        expOffsetX.Value));
+                }
+            }
+
+            double? expAngle = TryReadOptionalDouble(irMullionDef, "angle_deg");
+            if (expAngle.HasValue)
+            {
+                double actAngle = actual.AngleDeg ?? 0.0;
+                if (Math.Abs(actAngle - expAngle.Value) > AngleTolDeg)
+                {
+                    diffs.Add(string.Format(
+                        CultureInfo.InvariantCulture,
+                        "angle: Revit={0:F1} deg vs IR={1:F1} deg",
+                        actAngle,
+                        expAngle.Value));
+                }
+            }
+
+            if (CurtainMullionProfileHelper.HasIncomingCustomProfile(irMullionDef) &&
+                string.IsNullOrWhiteSpace(actual.ProfileFamilyName))
+            {
+                diffs.Add("profile: Revit uses rectangular profile vs IR custom profile");
             }
 
             string expMat = NormalizeName(JsonCodec.GetString(irMullionDef, "material"));
@@ -953,7 +1037,20 @@ namespace Bimmux.RevitDaemon
             int rowCount,
             List<string> invalidEntries = null)
         {
-            var result = new Dictionary<(bool Horizontal, int LineIndex, int SegmentIndex), string>();
+            var detailed = ResolveMullionSegmentOverrides(spec, colCount, rowCount, invalidEntries);
+            var result = new Dictionary<(bool Horizontal, int LineIndex, int SegmentIndex), string>(detailed.Count);
+            foreach (var kv in detailed)
+                result[kv.Key] = kv.Value.TypeName;
+            return result;
+        }
+
+        internal static Dictionary<(bool Horizontal, int LineIndex, int SegmentIndex), MullionSegmentOverride> ResolveMullionSegmentOverrides(
+            Dictionary<string, object> spec,
+            int colCount,
+            int rowCount,
+            List<string> invalidEntries = null)
+        {
+            var result = new Dictionary<(bool Horizontal, int LineIndex, int SegmentIndex), MullionSegmentOverride>();
             if (spec == null || !spec.TryGetValue("mullion_types", out var raw) || !(raw is IList<object> list))
                 return result;
 
@@ -973,7 +1070,16 @@ namespace Bimmux.RevitDaemon
                     invalidEntries?.Add($"{col}/{row} {side} -> '{typeName}'");
                     continue;
                 }
-                result[(horiz, lineIdx, segIdx)] = typeName;
+                double? rotDeg = CurtainTypeDiffHelper.TryReadOptionalDouble(item, "rotation_deg");
+                if (rotDeg.HasValue && Math.Abs(rotDeg.Value) < 1e-4)
+                    rotDeg = null;
+                bool mirrored = item.TryGetValue("mirrored", out var mObj) && mObj is bool mb && mb;
+                result[(horiz, lineIdx, segIdx)] = new MullionSegmentOverride
+                {
+                    TypeName = typeName,
+                    RotationDeg = rotDeg,
+                    Mirrored = mirrored
+                };
             }
             return result;
         }
@@ -1070,6 +1176,38 @@ namespace Bimmux.RevitDaemon
             Dictionary<string, object> panelParams = null,
             Dictionary<string, Dictionary<string, object>> panelParamsByType = null)
         {
+            var expanded = presentMullions?.Select(m => (m.Horizontal, m.LineIndex, m.SegmentIndex, m.MullionTypeName, (double?)null, false));
+            return BuildCanonicalPulledCurtainSpec(
+                columnSizes,
+                rowSizes,
+                defaultPanelName,
+                defaultPanelFullName,
+                defaultContinuous,
+                defaultMullionBySlot,
+                skippedGridSegments,
+                expanded,
+                panels,
+                nodeJoins,
+                mullionParams,
+                panelParams,
+                panelParamsByType);
+        }
+
+        internal static Dictionary<string, object> BuildCanonicalPulledCurtainSpec(
+            IReadOnlyList<double> columnSizes,
+            IReadOnlyList<double> rowSizes,
+            string defaultPanelName,
+            string defaultPanelFullName,
+            string defaultContinuous,
+            IDictionary<string, string> defaultMullionBySlot,
+            IEnumerable<(bool Horizontal, int LineIndex, int SegmentIndex)> skippedGridSegments,
+            IEnumerable<(bool Horizontal, int LineIndex, int SegmentIndex, string MullionTypeName, double? RotationDeg, bool Mirrored)> presentMullions,
+            IEnumerable<(int Column, int Row, string PanelTypeName, string PanelFullName)> panels,
+            IEnumerable<(int UIndex, int VIndex, string Continuous)> nodeJoins,
+            Dictionary<string, object> mullionParams = null,
+            Dictionary<string, object> panelParams = null,
+            Dictionary<string, Dictionary<string, object>> panelParamsByType = null)
+        {
             int colCount = columnSizes?.Count ?? 0;
             int rowCount = rowSizes?.Count ?? 0;
             var res = new Dictionary<string, object>(StringComparer.Ordinal)
@@ -1096,18 +1234,28 @@ namespace Bimmux.RevitDaemon
             foreach (var s in skippedSet)
                 skippedFullLineSet.Add((s.Horizontal, s.LineIndex + 1, s.SegmentIndex));
 
-            // 2. Per-segment present mullions -> mullion_types (diffs from wall type) and remove_mullions (missing defaults)
-            var presentMap = new Dictionary<(bool Horizontal, int LineIndex, int SegmentIndex), string>();
+            // 2. Per-segment present mullions -> mullion_types (diffs from wall type or non-default orientation) and remove_mullions
+            var presentMap = new Dictionary<(bool Horizontal, int LineIndex, int SegmentIndex), MullionSegmentOverride>();
             if (presentMullions != null)
             {
                 foreach (var m in presentMullions)
                 {
                     if (!string.IsNullOrWhiteSpace(m.MullionTypeName))
-                        presentMap[(m.Horizontal, m.LineIndex, m.SegmentIndex)] = m.MullionTypeName.Trim();
+                    {
+                        double? cleanRot = m.RotationDeg.HasValue && Math.Abs(m.RotationDeg.Value) > 0.05
+                            ? (double?)Math.Round(m.RotationDeg.Value, 2)
+                            : null;
+                        presentMap[(m.Horizontal, m.LineIndex, m.SegmentIndex)] = new MullionSegmentOverride
+                        {
+                            TypeName = m.MullionTypeName.Trim(),
+                            RotationDeg = cleanRot,
+                            Mirrored = m.Mirrored
+                        };
+                    }
                 }
             }
 
-            var mullionTypesOut = new List<(int Col, int Row, string Side, string Type)>();
+            var mullionTypesOut = new List<(int Col, int Row, string Side, string Type, double? RotationDeg, bool Mirrored)>();
             var removeMullionsOut = new List<(int Col, int Row, string Side)>();
 
             string DefaultMullionFor(bool horizontal, int lineIdx)
@@ -1128,10 +1276,11 @@ namespace Bimmux.RevitDaemon
                     if (skippedFullLineSet.Contains((false, lineIdx, r)))
                         continue;
                     var (c, row, side) = CanonicalSideForLine(false, lineIdx, r, colCount, rowCount);
-                    if (presentMap.TryGetValue((false, lineIdx, r), out var actualType))
+                    if (presentMap.TryGetValue((false, lineIdx, r), out var actual))
                     {
-                        if (defType == null || !CurtainTypeDiffHelper.TypeNamesMatch(defType, actualType))
-                            mullionTypesOut.Add((c, row, side, actualType));
+                        bool typeDiffers = defType == null || !CurtainTypeDiffHelper.TypeNamesMatch(defType, actual.TypeName);
+                        if (typeDiffers || actual.RotationDeg.HasValue || actual.Mirrored)
+                            mullionTypesOut.Add((c, row, side, actual.TypeName, actual.RotationDeg, actual.Mirrored));
                     }
                     else if (defType != null)
                     {
@@ -1149,10 +1298,11 @@ namespace Bimmux.RevitDaemon
                     if (skippedFullLineSet.Contains((true, lineIdx, c)))
                         continue;
                     var (col, row, side) = CanonicalSideForLine(true, lineIdx, c, colCount, rowCount);
-                    if (presentMap.TryGetValue((true, lineIdx, c), out var actualType))
+                    if (presentMap.TryGetValue((true, lineIdx, c), out var actual))
                     {
-                        if (defType == null || !CurtainTypeDiffHelper.TypeNamesMatch(defType, actualType))
-                            mullionTypesOut.Add((col, row, side, actualType));
+                        bool typeDiffers = defType == null || !CurtainTypeDiffHelper.TypeNamesMatch(defType, actual.TypeName);
+                        if (typeDiffers || actual.RotationDeg.HasValue || actual.Mirrored)
+                            mullionTypesOut.Add((col, row, side, actual.TypeName, actual.RotationDeg, actual.Mirrored));
                     }
                     else if (defType != null)
                     {
@@ -1237,12 +1387,20 @@ namespace Bimmux.RevitDaemon
                     .OrderBy(x => x.Col)
                     .ThenBy(x => x.Row)
                     .ThenBy(x => x.Side, StringComparer.Ordinal)
-                    .Select(x => (object)new Dictionary<string, object>(StringComparer.Ordinal)
+                    .Select(x =>
                     {
-                        ["column"] = x.Col,
-                        ["row"] = x.Row,
-                        ["side"] = x.Side,
-                        ["type"] = x.Type
+                        var item = new Dictionary<string, object>(StringComparer.Ordinal)
+                        {
+                            ["column"] = x.Col,
+                            ["row"] = x.Row,
+                            ["side"] = x.Side,
+                            ["type"] = x.Type
+                        };
+                        if (x.RotationDeg.HasValue && Math.Abs(x.RotationDeg.Value) > 0.05)
+                            item["rotation_deg"] = Math.Round(x.RotationDeg.Value, 2);
+                        if (x.Mirrored)
+                            item["mirrored"] = true;
+                        return (object)item;
                     })
                     .ToList();
             }
@@ -1310,8 +1468,20 @@ namespace Bimmux.RevitDaemon
                 obj["width_mm"] = Math.Round(snap.WidthMm.Value, 2);
             if (snap.DepthMm.HasValue && snap.DepthMm.Value > 0.0)
                 obj["depth_mm"] = Math.Round(snap.DepthMm.Value, 2);
-            if (snap.OffsetMm.HasValue)
-                obj["offset_mm"] = Math.Round(snap.OffsetMm.Value, 2);
+            double? effOffsetY = snap.OffsetYMm ?? snap.OffsetMm;
+            if (effOffsetY.HasValue)
+                obj["offset_mm"] = Math.Round(effOffsetY.Value, 2);
+            bool hasOffsetX = snap.OffsetXMm.HasValue && Math.Abs(snap.OffsetXMm.Value) > 0.05;
+            if (hasOffsetX)
+                obj["offset_x_mm"] = Math.Round(snap.OffsetXMm.Value, 2);
+            if (effOffsetY.HasValue && (Math.Abs(effOffsetY.Value) > 0.05 || hasOffsetX))
+                obj["offset_y_mm"] = Math.Round(effOffsetY.Value, 2);
+            if (snap.AngleDeg.HasValue && Math.Abs(snap.AngleDeg.Value) > 0.05)
+                obj["angle_deg"] = Math.Round(snap.AngleDeg.Value, 2);
+            if (snap.ProfileCurves != null && snap.ProfileCurves.Count > 0)
+                obj["profile_curves"] = CurtainMullionProfileHelper.CurvesToIrList(snap.ProfileCurves);
+            if (snap.ProfilePolygon != null && snap.ProfilePolygon.Count >= 3)
+                obj["profile_polygon"] = CurtainMullionProfileHelper.PolygonToIrList(snap.ProfilePolygon);
             if (!string.IsNullOrWhiteSpace(snap.MaterialName))
                 obj["material"] = snap.MaterialName.Trim();
             outSystemTypes.Add(obj);
@@ -1678,6 +1848,555 @@ namespace Bimmux.RevitDaemon
             {
                 return false;
             }
+        }
+    }
+
+    /// <summary>
+    /// Pure-managed validator, curve/arc tessellator, template candidate finder, and orientation planner
+    /// for custom curtain mullion profiles (ARC-240 / #119). Zero RevitAPI runtime dependency.
+    /// </summary>
+    internal static class CurtainMullionProfileHelper
+    {
+        private const double MinSegmentLenMm = 0.05;
+        private const double ClosureTolMm = 1.0;
+        private const double MinProfileAreaMm2 = 0.5;
+
+        private static readonly string[] MullionProfileTemplateNames =
+        {
+            "Metric Profile-Mullion.rft",
+            "Metric Profile - Mullion.rft",
+            "Метрическая система, профиль - Импост.rft",
+            "Метрическая система, профиль - импост.rft",
+            "Metric Profile.rft",
+            "Метрическая система, профиль.rft"
+        };
+
+        internal static bool HasIncomingCustomProfile(Dictionary<string, object> def)
+        {
+            if (def == null)
+                return false;
+            if (def.TryGetValue("profile_curves", out var cObj) && cObj is IList<object> cList && cList.Count > 0)
+                return true;
+            if (def.TryGetValue("profile_polygon", out var pObj) && pObj is IList<object> pList && pList.Count >= 3)
+                return true;
+            return false;
+        }
+
+        internal static bool TryComputeRectangularHalfWidthsMm(
+            double widthMm,
+            double offsetXMm,
+            out double width1Mm,
+            out double width2Mm)
+        {
+            width1Mm = widthMm * 0.5 + offsetXMm;
+            width2Mm = widthMm * 0.5 - offsetXMm;
+            return widthMm > 0.5 && width1Mm > 0.5 && width2Mm > 0.5;
+        }
+
+        internal static MullionProfileSpec BuildShiftedRectangleProfile(double widthMm, double depthMm, double offsetXMm)
+        {
+            double hw = widthMm * 0.5;
+            double hd = depthMm * 0.5;
+            var poly = new List<double[]>
+            {
+                new[] { offsetXMm - hw, -hd },
+                new[] { offsetXMm + hw, -hd },
+                new[] { offsetXMm + hw, hd },
+                new[] { offsetXMm - hw, hd }
+            };
+            var curves = new List<MullionProfileCurve2d>(4);
+            for (int i = 0; i < 4; i++)
+            {
+                curves.Add(new MullionProfileCurve2d
+                {
+                    Type = "line",
+                    Start = poly[i],
+                    End = poly[(i + 1) % 4]
+                });
+            }
+            return FinalizeSpec(curves, poly);
+        }
+
+        internal static MullionProfileSpec ParseAndValidateMullionProfile(
+            Dictionary<string, object> def,
+            double shiftXMm = 0.0)
+        {
+            var empty = new MullionProfileSpec { IsValid = false };
+            if (def == null)
+            {
+                empty.ValidationError = "Mullion definition is null.";
+                return empty;
+            }
+
+            if (def.TryGetValue("profile_curves", out var rawCurvesObj) && rawCurvesObj is IList<object> rawCurves && rawCurves.Count > 0)
+            {
+                var curves = new List<MullionProfileCurve2d>();
+                foreach (var item in rawCurves)
+                {
+                    if (!(item is Dictionary<string, object> seg))
+                        return InvalidSpec("profile_curves contains a non-object item.");
+                    string kind = (JsonCodec.GetString(seg, "type", "line") ?? "line").Trim().ToLowerInvariant();
+                    if (!TryReadPoint2(seg, "start", out double[] s) || !TryReadPoint2(seg, "end", out double[] e))
+                        return InvalidSpec($"profile_curves segment ({kind}) is missing valid 2D start/end coordinates.");
+
+                    var sShifted = new[] { s[0] + shiftXMm, s[1] };
+                    var eShifted = new[] { e[0] + shiftXMm, e[1] };
+                    double chord = Dist2(sShifted, eShifted);
+                    if (chord < MinSegmentLenMm)
+                        continue;
+
+                    if (kind == "arc")
+                    {
+                        if (!TryReadPoint2(seg, "mid", out double[] m))
+                            return InvalidSpec("profile_curves arc segment is missing valid 2D mid coordinate.");
+                        var mShifted = new[] { m[0] + shiftXMm, m[1] };
+                        if (TryFitArc2d(sShifted, mShifted, eShifted, out _, out _, out _, out _))
+                        {
+                            curves.Add(new MullionProfileCurve2d
+                            {
+                                Type = "arc",
+                                Start = sShifted,
+                                Mid = mShifted,
+                                End = eShifted
+                            });
+                        }
+                        else
+                        {
+                            // Nearly collinear 3-point arc degrades cleanly to a line segment.
+                            curves.Add(new MullionProfileCurve2d
+                            {
+                                Type = "line",
+                                Start = sShifted,
+                                End = eShifted
+                            });
+                        }
+                    }
+                    else if (kind == "line")
+                    {
+                        curves.Add(new MullionProfileCurve2d
+                        {
+                            Type = "line",
+                            Start = sShifted,
+                            End = eShifted
+                        });
+                    }
+                    else
+                    {
+                        return InvalidSpec($"Unsupported profile_curves segment type '{kind}'.");
+                    }
+                }
+
+                if (curves.Count < 2)
+                    return InvalidSpec("profile_curves must contain at least 2 non-degenerate curve segments.");
+
+                // Validate loop connectivity and closure.
+                for (int i = 0; i < curves.Count; i++)
+                {
+                    var curr = curves[i];
+                    var next = curves[(i + 1) % curves.Count];
+                    double gap = Dist2(curr.End, next.Start);
+                    if (gap > ClosureTolMm)
+                    {
+                        return InvalidSpec(string.Format(
+                            CultureInfo.InvariantCulture,
+                            "profile_curves loop is not closed between segment {0} and {1} (gap {2:F2} mm > {3:F1} mm).",
+                            i, (i + 1) % curves.Count, gap, ClosureTolMm));
+                    }
+                    if (gap > 1e-6)
+                    {
+                        // Snap micro-gap for clean Revit closed CurveLoop creation.
+                        next.Start = new[] { curr.End[0], curr.End[1] };
+                    }
+                }
+
+                var poly = TessellateCurvesToPolygon(curves);
+                return FinalizeSpec(curves, poly);
+            }
+
+            if (def.TryGetValue("profile_polygon", out var rawPolyObj) && rawPolyObj is IList<object> rawPoly && rawPoly.Count >= 3)
+            {
+                var pts = new List<double[]>();
+                foreach (var item in rawPoly)
+                {
+                    if (!TryParsePoint2Obj(item, out double[] pt))
+                        return InvalidSpec("profile_polygon contains an invalid 2D coordinate.");
+                    var shifted = new[] { pt[0] + shiftXMm, pt[1] };
+                    if (pts.Count == 0 || Dist2(pts[pts.Count - 1], shifted) >= MinSegmentLenMm)
+                        pts.Add(shifted);
+                }
+                if (pts.Count >= 2 && Dist2(pts[0], pts[pts.Count - 1]) < MinSegmentLenMm)
+                    pts.RemoveAt(pts.Count - 1);
+                if (pts.Count < 3)
+                    return InvalidSpec("profile_polygon must contain at least 3 distinct vertices.");
+
+                var curves = new List<MullionProfileCurve2d>(pts.Count);
+                for (int i = 0; i < pts.Count; i++)
+                {
+                    curves.Add(new MullionProfileCurve2d
+                    {
+                        Type = "line",
+                        Start = pts[i],
+                        End = pts[(i + 1) % pts.Count]
+                    });
+                }
+                return FinalizeSpec(curves, pts);
+            }
+
+            empty.ValidationError = "No profile_curves or profile_polygon specified.";
+            return empty;
+        }
+
+        internal static List<double[]> TessellateCurvesToPolygon(IReadOnlyList<MullionProfileCurve2d> curves)
+        {
+            var pts = new List<double[]>();
+            void Push(double u, double v)
+            {
+                if (pts.Count > 0 && Math.Sqrt((pts[pts.Count - 1][0] - u) * (pts[pts.Count - 1][0] - u) + (pts[pts.Count - 1][1] - v) * (pts[pts.Count - 1][1] - v)) < 1e-3)
+                    return;
+                pts.Add(new[] { Math.Round(u, 3), Math.Round(v, 3) });
+            }
+
+            if (curves == null)
+                return pts;
+
+            foreach (var seg in curves)
+            {
+                if (seg?.Start == null || seg.End == null || seg.Start.Length < 2 || seg.End.Length < 2)
+                    continue;
+                Push(seg.Start[0], seg.Start[1]);
+                if (string.Equals(seg.Type, "arc", StringComparison.OrdinalIgnoreCase) &&
+                    seg.Mid != null && seg.Mid.Length >= 2 &&
+                    TryFitArc2d(seg.Start, seg.Mid, seg.End, out double[] center, out double radius, out double startAng, out double sweep))
+                {
+                    int steps = Math.Max(4, Math.Min(64, (int)Math.Ceiling(Math.Abs(sweep) / (Math.PI / 16.0))));
+                    for (int i = 1; i < steps; i++)
+                    {
+                        double a = startAng + sweep * ((double)i / steps);
+                        Push(center[0] + radius * Math.Cos(a), center[1] + radius * Math.Sin(a));
+                    }
+                }
+                Push(seg.End[0], seg.End[1]);
+            }
+
+            if (pts.Count >= 2 && Dist2(pts[0], pts[pts.Count - 1]) < 1e-2)
+                pts.RemoveAt(pts.Count - 1);
+            return pts;
+        }
+
+        internal static bool TryFitArc2d(
+            double[] a,
+            double[] b,
+            double[] c,
+            out double[] center,
+            out double radius,
+            out double startAng,
+            out double sweep)
+        {
+            center = null;
+            radius = 0.0;
+            startAng = 0.0;
+            sweep = 0.0;
+            if (a == null || b == null || c == null || a.Length < 2 || b.Length < 2 || c.Length < 2)
+                return false;
+
+            double ax = a[0], ay = a[1];
+            double bx = b[0], by = b[1];
+            double cx = c[0], cy = c[1];
+            double d = 2.0 * (ax * (by - cy) + bx * (cy - ay) + cx * (ay - by));
+            if (Math.Abs(d) < 1e-6)
+                return false;
+
+            double a2 = ax * ax + ay * ay;
+            double b2 = bx * bx + by * by;
+            double c2 = cx * cx + cy * cy;
+            double ux = (a2 * (by - cy) + b2 * (cy - ay) + c2 * (ay - by)) / d;
+            double uy = (a2 * (cx - bx) + b2 * (ax - cx) + c2 * (bx - ax)) / d;
+            if (double.IsNaN(ux) || double.IsInfinity(ux) || double.IsNaN(uy) || double.IsInfinity(uy))
+                return false;
+
+            radius = Math.Sqrt((ax - ux) * (ax - ux) + (ay - uy) * (ay - uy));
+            if (radius < 0.05 || radius > 1e7)
+                return false;
+
+            startAng = Math.Atan2(ay - uy, ax - ux);
+            double midAng = Math.Atan2(by - uy, bx - ux);
+            double endAng = Math.Atan2(cy - uy, cx - ux);
+
+            double NormPos(double delta)
+            {
+                double r = delta % (2.0 * Math.PI);
+                return r < 0.0 ? r + 2.0 * Math.PI : r;
+            }
+
+            double dMid = NormPos(midAng - startAng);
+            double dEnd = NormPos(endAng - startAng);
+            if (dEnd < 1e-6)
+                return false;
+
+            sweep = dMid < dEnd ? dEnd : dEnd - 2.0 * Math.PI;
+            center = new[] { ux, uy };
+            return Math.Abs(sweep) > 1e-4 && Math.Abs(sweep) < 2.0 * Math.PI - 1e-4;
+        }
+
+        internal static List<string> FindMullionProfileTemplateCandidates(
+            string revitVersion,
+            string appTemplatePath,
+            string envOverride,
+            string commonAppData)
+        {
+            var relPaths = new List<string>();
+            foreach (var bn in MullionProfileTemplateNames)
+            {
+                relPaths.Add(bn);
+                relPaths.Add(System.IO.Path.Combine("English", bn));
+                relPaths.Add(System.IO.Path.Combine("Russian", bn));
+            }
+
+            var results = new List<string>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            void AddCandidate(string candidatePath)
+            {
+                if (string.IsNullOrWhiteSpace(candidatePath))
+                    return;
+                string normalized = candidatePath.Trim();
+                if (IsImperialPath(normalized))
+                    return;
+                if (seen.Add(normalized))
+                    results.Add(normalized);
+            }
+
+            void ExpandRoot(string rootPath)
+            {
+                if (string.IsNullOrWhiteSpace(rootPath))
+                    return;
+                string trimmed = rootPath.Trim();
+                if (trimmed.EndsWith(".rft", StringComparison.OrdinalIgnoreCase))
+                {
+                    AddCandidate(trimmed);
+                    return;
+                }
+                foreach (var rel in relPaths)
+                    AddCandidate(System.IO.Path.Combine(trimmed, rel));
+            }
+
+            ExpandRoot(envOverride);
+            ExpandRoot(appTemplatePath);
+            if (!string.IsNullOrWhiteSpace(commonAppData))
+            {
+                string ver = string.IsNullOrWhiteSpace(revitVersion) ? "2024" : revitVersion.Trim();
+                ExpandRoot(System.IO.Path.Combine(commonAppData.Trim(), "Autodesk", $"RVT {ver}", "Family Templates"));
+            }
+
+            return results;
+        }
+
+        internal static string BuildProfileFamilyName(string mullionTypeName)
+        {
+            string raw = string.IsNullOrWhiteSpace(mullionTypeName) ? "Custom" : mullionTypeName.Trim();
+            var chars = new char[raw.Length];
+            for (int i = 0; i < raw.Length; i++)
+            {
+                char ch = raw[i];
+                bool forbidden = ch == '\\' || ch == ':' || ch == '{' || ch == '}' || ch == '[' || ch == ']' ||
+                                 ch == '|' || ch == ';' || ch == '<' || ch == '>' || ch == '?' || ch == '`' ||
+                                 ch == '~' || ch == '/' || ch == '*' || ch == '"';
+                chars[i] = forbidden ? '_' : ch;
+            }
+            string clean = new string(chars).Trim();
+            if (clean.Length > 48)
+                clean = clean.Substring(0, 48).TrimEnd();
+            return "bimmux_MullionProfile_" + clean;
+        }
+
+        internal static MullionOrientationPlan PlanMullionOrientation(
+            double? desiredRotationDeg,
+            bool desiredMirrored,
+            bool canFlipWorkPlane,
+            bool canFlipFacing,
+            bool canFlipHand,
+            bool isWorkPlaneFlipped,
+            bool isFacingFlipped,
+            bool isHandFlipped,
+            bool hasWritableAngleParam,
+            double? currentAngleDeg)
+        {
+            var plan = new MullionOrientationPlan();
+            var issues = new List<string>();
+
+            bool currentlyMirrored = isWorkPlaneFlipped || isFacingFlipped || isHandFlipped;
+            if (desiredMirrored != currentlyMirrored)
+            {
+                if (canFlipWorkPlane)
+                    plan.FlipWorkPlane = true;
+                else if (canFlipFacing)
+                    plan.FlipFacing = true;
+                else if (canFlipHand)
+                    plan.FlipHand = true;
+                else
+                {
+                    plan.UnsupportedFlip = true;
+                    issues.Add("Revit Mullion family does not expose work-plane, facing, or hand flip controls.");
+                }
+            }
+
+            if (desiredRotationDeg.HasValue && !double.IsNaN(desiredRotationDeg.Value) && !double.IsInfinity(desiredRotationDeg.Value))
+            {
+                double norm = NormalizeAngleDeg(desiredRotationDeg.Value);
+                double cur = NormalizeAngleDeg(currentAngleDeg ?? 0.0);
+                if (Math.Abs(NormalizeAngleDeg(norm - cur)) > 0.05)
+                {
+                    if (hasWritableAngleParam)
+                    {
+                        plan.SetAngleDeg = norm;
+                    }
+                    else if (Math.Abs(norm) > 0.05)
+                    {
+                        plan.UnsupportedRotation = true;
+                        issues.Add(string.Format(
+                            CultureInfo.InvariantCulture,
+                            "Per-segment rotation ({0:F1} deg) is not writable on this Revit Mullion instance (Angle is type-driven on standard mullions).",
+                            norm));
+                    }
+                }
+            }
+
+            if (issues.Count > 0)
+                plan.Diagnostic = string.Join(" ", issues);
+
+            return plan;
+        }
+
+        internal static List<object> CurvesToIrList(IReadOnlyList<MullionProfileCurve2d> curves)
+        {
+            var list = new List<object>();
+            if (curves == null)
+                return list;
+            foreach (var c in curves)
+            {
+                if (c?.Start == null || c.End == null || c.Start.Length < 2 || c.End.Length < 2)
+                    continue;
+                var obj = new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["type"] = string.Equals(c.Type, "arc", StringComparison.OrdinalIgnoreCase) ? "arc" : "line",
+                    ["start"] = new List<object> { Math.Round(c.Start[0], 3), Math.Round(c.Start[1], 3) }
+                };
+                if (string.Equals(c.Type, "arc", StringComparison.OrdinalIgnoreCase) && c.Mid != null && c.Mid.Length >= 2)
+                    obj["mid"] = new List<object> { Math.Round(c.Mid[0], 3), Math.Round(c.Mid[1], 3) };
+                obj["end"] = new List<object> { Math.Round(c.End[0], 3), Math.Round(c.End[1], 3) };
+                list.Add(obj);
+            }
+            return list;
+        }
+
+        internal static List<object> PolygonToIrList(IReadOnlyList<double[]> polygon)
+        {
+            var list = new List<object>();
+            if (polygon == null)
+                return list;
+            foreach (var p in polygon)
+            {
+                if (p == null || p.Length < 2)
+                    continue;
+                list.Add(new List<object> { Math.Round(p[0], 3), Math.Round(p[1], 3) });
+            }
+            return list;
+        }
+
+        private static MullionProfileSpec FinalizeSpec(List<MullionProfileCurve2d> curves, List<double[]> poly)
+        {
+            if (poly == null || poly.Count < 3)
+                return InvalidSpec("Mullion profile tessellation produced fewer than 3 points.");
+
+            double area2 = 0.0;
+            double minU = double.MaxValue, maxU = double.MinValue;
+            double minV = double.MaxValue, maxV = double.MinValue;
+            for (int i = 0; i < poly.Count; i++)
+            {
+                var a = poly[i];
+                var b = poly[(i + 1) % poly.Count];
+                area2 += a[0] * b[1] - b[0] * a[1];
+                if (a[0] < minU) minU = a[0];
+                if (a[0] > maxU) maxU = a[0];
+                if (a[1] < minV) minV = a[1];
+                if (a[1] > maxV) maxV = a[1];
+            }
+            double area = Math.Abs(area2) * 0.5;
+            if (area < MinProfileAreaMm2)
+                return InvalidSpec(string.Format(CultureInfo.InvariantCulture, "Mullion profile enclosed area ({0:F3} mm^2) is too small.", area));
+
+            return new MullionProfileSpec
+            {
+                Curves = curves,
+                Polygon = poly,
+                MinU = minU,
+                MaxU = maxU,
+                MinV = minV,
+                MaxV = maxV,
+                AreaMm2 = area,
+                IsValid = true
+            };
+        }
+
+        private static MullionProfileSpec InvalidSpec(string error) =>
+            new MullionProfileSpec { IsValid = false, ValidationError = error };
+
+        private static bool TryReadPoint2(Dictionary<string, object> obj, string key, out double[] pt)
+        {
+            pt = null;
+            return obj != null && obj.TryGetValue(key, out var raw) && TryParsePoint2Obj(raw, out pt);
+        }
+
+        private static bool TryParsePoint2Obj(object raw, out double[] pt)
+        {
+            pt = null;
+            if (!(raw is IList<object> arr) || arr.Count < 2)
+                return false;
+            try
+            {
+                double u = Convert.ToDouble(arr[0], CultureInfo.InvariantCulture);
+                double v = Convert.ToDouble(arr[1], CultureInfo.InvariantCulture);
+                if (double.IsNaN(u) || double.IsInfinity(u) || double.IsNaN(v) || double.IsInfinity(v))
+                    return false;
+                pt = new[] { u, v };
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static double Dist2(double[] a, double[] b)
+        {
+            double dx = a[0] - b[0];
+            double dy = a[1] - b[1];
+            return Math.Sqrt(dx * dx + dy * dy);
+        }
+
+        private static double NormalizeAngleDeg(double deg)
+        {
+            double a = deg % 360.0;
+            if (a >= 180.0) a -= 360.0;
+            if (a < -180.0) a += 360.0;
+            return a;
+        }
+
+        private static bool IsImperialPath(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path))
+                return false;
+            var segs = path.Split(new[] { '\\', '/' }, StringSplitOptions.RemoveEmptyEntries);
+            foreach (var seg in segs)
+            {
+                if (seg.Equals("English-Imperial", StringComparison.OrdinalIgnoreCase) ||
+                    seg.Equals("English_I", StringComparison.OrdinalIgnoreCase) ||
+                    seg.IndexOf("Imperial", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    return true;
+                }
+            }
+            return false;
         }
     }
 }

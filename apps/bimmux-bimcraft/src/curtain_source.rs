@@ -163,6 +163,123 @@ pub fn wall_edits(project: &Map<String, Value>, wall: &Value, spec: &Value) -> O
     Some(json!({ "spec": strip_part_params(spec), "edits": edits, "refs": refs }))
 }
 
+fn is_custom_profile_def(def: &Value) -> bool {
+    let Some(profile) = def.get("profile").and_then(Value::as_object) else {
+        return false;
+    };
+    profile.get("curves").and_then(Value::as_array).is_some_and(|a| !a.is_empty())
+        || profile.get("sketch").and_then(Value::as_array).is_some_and(|a| !a.is_empty())
+        || profile.get("segments").and_then(Value::as_array).is_some_and(|a| !a.is_empty())
+        || profile.get("polygon").and_then(Value::as_array).is_some_and(|a| a.len() >= 3)
+        || profile.get("points").and_then(Value::as_array).is_some_and(|a| a.len() >= 3)
+        || profile
+            .get("kind")
+            .and_then(Value::as_str)
+            .is_some_and(|k| !k.eq_ignore_ascii_case("rectangular"))
+}
+
+/// Converts an IR `system_types` entry (`kind: "mullion"`) into a BIMCraft `types.mullion[name]` definition,
+/// preserving custom `profile_curves` / `profile_polygon`, `offset_x_mm`, `offset_y_mm`, and `angle_deg`.
+#[allow(dead_code)]
+pub fn mullion_type_to_bimcraft(st: &Value, mat_ref: &str) -> Value {
+    let width = st
+        .get("width_mm")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(50.0);
+    let depth = st
+        .get("depth_mm")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(150.0);
+    let offset_x = st
+        .get("offset_x_mm")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.0);
+    let offset_y = st
+        .get("offset_y_mm")
+        .or_else(|| st.get("offset_mm"))
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.0);
+    let angle_deg = st
+        .get("angle_deg")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && v.abs() > 1e-3);
+
+    let curves = st
+        .get("profile_curves")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty());
+    let polygon = st
+        .get("profile_polygon")
+        .and_then(Value::as_array)
+        .filter(|a| a.len() >= 3);
+
+    let profile = if curves.is_some() || polygon.is_some() {
+        let mut p = Map::new();
+        p.insert("kind".to_string(), json!("custom"));
+        p.insert("width".to_string(), json!(width));
+        p.insert("depth".to_string(), json!(depth));
+        if let Some(c) = curves {
+            p.insert("curves".to_string(), Value::Array(c.clone()));
+        }
+        if let Some(poly) = polygon {
+            p.insert("polygon".to_string(), Value::Array(poly.clone()));
+        }
+        Value::Object(p)
+    } else {
+        json!({ "kind": "rectangular", "width": width, "depth": depth })
+    };
+
+    let mut out = json!({
+        "profile": profile,
+        "offset_x": offset_x,
+        "offset_y": offset_y,
+        "material": mat_ref
+    });
+    if let Some(ang) = angle_deg {
+        out["angle"] = json!(ang);
+    }
+    out
+}
+
+/// Applies IR `system_types` entries with `kind == "mullion"` onto `project.types.mullion`,
+/// upgrading rectangular stubs with custom `profile_curves`/`profile_polygon`, dual-axis offsets, and `angle_deg`.
+#[allow(dead_code)]
+pub fn apply_mullion_system_types(
+    project: &mut Map<String, Value>,
+    next_id: &mut u64,
+    system_types: &[Value],
+    material: fn(&mut Map<String, Value>, &mut u64, &str) -> String,
+    library_entry: fn(&mut Map<String, Value>, &mut u64, &str, &str) -> String,
+) {
+    for st in system_types {
+        if st.get("kind").and_then(Value::as_str) != Some("mullion") {
+            continue;
+        }
+        let Some(name) = st.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let mat_ref = st
+            .get("material")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(|m| material(project, next_id, m))
+            .unwrap_or_default();
+        let def = mullion_type_to_bimcraft(st, &mat_ref);
+        if let Some(lib) = ensure_child_map(project, "library") {
+            let _ = library_entry(lib, next_id, "type:mullion", name);
+        }
+        if let Some(types) = ensure_child_map(project, "types") {
+            if let Some(mullions) = ensure_child_map(types, "mullion") {
+                mullions.insert(name.to_string(), def);
+            }
+        }
+    }
+}
+
 /// `part` of a stored source with the GUIDs of the project being written; adds the types it needs.
 fn restore(
     project: &mut Map<String, Value>,
@@ -183,10 +300,34 @@ fn restore(
         if let Some(mut def) = item.get("def").cloned() {
             let has = project.get("types").and_then(|t| t.get(table)).and_then(|t| t.get(name)).cloned();
             match has {
-                // The IR type doesn't carry the shift along the face.
+                // Restore dual-axis offsets, angle, and custom profiles onto rectangular stubs created by Pass A.
                 Some(mut have) if table == "mullion" => {
+                    let mut updated = false;
                     if have.get("offset_x").is_none_or(|v| v.as_f64() == Some(0.0)) {
-                        have["offset_x"] = def.get("offset_x").cloned().unwrap_or(json!(0.0));
+                        if let Some(ox) = def.get("offset_x").cloned() {
+                            have["offset_x"] = ox;
+                            updated = true;
+                        }
+                    }
+                    if have.get("offset_y").is_none_or(|v| v.as_f64() == Some(0.0)) {
+                        if let Some(oy) = def.get("offset_y").cloned() {
+                            have["offset_y"] = oy;
+                            updated = true;
+                        }
+                    }
+                    if have.get("angle").is_none() {
+                        if let Some(ang) = def.get("angle").cloned() {
+                            have["angle"] = ang;
+                            updated = true;
+                        }
+                    }
+                    if !is_custom_profile_def(&have) && is_custom_profile_def(&def) {
+                        if let Some(prof) = def.get("profile").cloned() {
+                            have["profile"] = prof;
+                            updated = true;
+                        }
+                    }
+                    if updated {
                         child(child(project, "types")?, table)?.insert(name.to_string(), have);
                     }
                 }
@@ -289,10 +430,21 @@ fn synthesize_edits_from_ir(
         let guid = ensure_child_map(project, "library")
             .map(|lib| library_entry(lib, next_id, "type:mullion", mtype))
             .unwrap_or_else(|| mtype.to_string());
-        parts.push(json!({
+        let mut entry = json!({
             "at": { "part": part, "column": c, "row": r },
             "type": guid
-        }));
+        });
+        if let Some(rot) = item
+            .get("rotation_deg")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && v.abs() > 1e-3)
+        {
+            entry["rotation_deg"] = json!(rot);
+        }
+        if item.get("mirrored").and_then(Value::as_bool) == Some(true) {
+            entry["mirrored"] = json!(true);
+        }
+        parts.push(entry);
     }
 
     // 2. Removed mullions -> BIMCraft `parts` with `type: null`
