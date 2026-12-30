@@ -7,6 +7,7 @@ mod cli_args;
 mod cmd_audit;
 mod cmd_clash;
 mod cmd_cockpit;
+mod cmd_compare;
 mod cmd_mcp;
 mod cmd_misc;
 mod cmd_render;
@@ -195,6 +196,7 @@ fn run(cli: &Cli, json_mode: bool) -> Result<u8, CliError> {
         Commands::Cockpit(c) => cmd_cockpit::run_cockpit(c, json_mode),
         Commands::Audit(a) => cmd_audit::run_audit(a),
         Commands::Zones(z) => cmd_zones::run_zones(z, json_mode),
+        Commands::Compare(c) => cmd_compare::run_compare(cli, c, json_mode),
         Commands::External(args) => plugin::run_external_plugin(args, cli.json),
     }
 }
