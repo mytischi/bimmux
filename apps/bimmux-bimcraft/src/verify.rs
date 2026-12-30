@@ -15,9 +15,8 @@ use bimmux_geom::{
 };
 use bimmux_ir::defaults::geometry_defaults;
 use serde::Serialize;
-#[cfg(test)]
-use serde_json::json;
-use serde_json::Value;
+use serde_json::{json, Value};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::fs;
@@ -1289,6 +1288,371 @@ struct IrElementGeom {
     stats: Option<MeshStats>,
 }
 
+fn resolve_level_offset_z_mm(
+    level_z_opt: Option<f64>,
+    offset_mm: f64,
+    geom_z_opt: Option<f64>,
+) -> f64 {
+    if let Some(lz) = level_z_opt {
+        return lz + offset_mm;
+    }
+    match geom_z_opt {
+        Some(gz) if gz.abs() > 1e-3 => gz,
+        _ => offset_mm,
+    }
+}
+
+fn resolve_column_base_z_mm(level_z_opt: Option<f64>, base_off_mm: f64, bp_z_mm: f64) -> f64 {
+    if let Some(lz) = level_z_opt {
+        if bp_z_mm.abs() < 1e-3 || (bp_z_mm - lz).abs() < 1e-3 {
+            lz + base_off_mm
+        } else {
+            bp_z_mm
+        }
+    } else if bp_z_mm.abs() > 1e-3 {
+        bp_z_mm
+    } else {
+        base_off_mm
+    }
+}
+
+fn lookup_level_z(el: &Value, level_z: &HashMap<String, f64>) -> Option<f64> {
+    el.get("level")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| level_z.get(&s.to_lowercase()).copied())
+}
+
+fn set_point_z(pt: &mut Value, z_doc: f64) {
+    if let Some(arr) = pt.as_array_mut() {
+        if arr.len() >= 3 {
+            arr[2] = json!(z_doc);
+        } else if arr.len() == 2 {
+            arr.push(json!(z_doc));
+        }
+    }
+}
+
+fn set_curve_z(curve: &mut Value, z_doc: f64) {
+    if let Some(obj) = curve.as_object_mut() {
+        for key in ["start", "mid", "end"] {
+            if let Some(pt) = obj.get_mut(key) {
+                set_point_z(pt, z_doc);
+            }
+        }
+        if let Some(cps) = obj.get_mut("control_points").and_then(Value::as_array_mut) {
+            for cp in cps {
+                set_point_z(cp, z_doc);
+            }
+        }
+    }
+}
+
+fn first_stair_z_mm(el: &Value, scale: f64) -> Option<f64> {
+    let pt_z = |v: &Value| -> Option<f64> {
+        v.as_array()
+            .and_then(|a| a.get(2))
+            .and_then(Value::as_f64)
+            .filter(|z| z.is_finite())
+            .map(|z| z * scale)
+    };
+    el.get("runs")
+        .and_then(Value::as_array)
+        .and_then(|a| a.first())
+        .and_then(|r| {
+            r.get("base_elevation")
+                .and_then(Value::as_f64)
+                .filter(|z| z.is_finite())
+                .map(|z| z * scale)
+                .or_else(|| r.get("start").and_then(pt_z))
+        })
+        .or_else(|| el.get("start").and_then(pt_z))
+}
+
+fn first_ramp_z_mm(el: &Value, scale: f64) -> Option<f64> {
+    let pt_z = |v: &Value| -> Option<f64> {
+        v.as_array()
+            .and_then(|a| a.get(2))
+            .and_then(Value::as_f64)
+            .filter(|z| z.is_finite())
+            .map(|z| z * scale)
+    };
+    el.get("curve")
+        .and_then(|c| parse_curve_endpoints(c, scale))
+        .map(|(p0, _)| p0[2])
+        .or_else(|| el.get("start").and_then(pt_z))
+        .or_else(|| {
+            el.get("boundary")
+                .and_then(Value::as_array)
+                .and_then(|bnd| extract_curve_loop_xy(bnd, scale).1)
+        })
+}
+
+fn wall_needs_v03_z_norm(
+    el: &Value,
+    scale: f64,
+    level_z: &HashMap<String, f64>,
+) -> Option<f64> {
+    let (p0, p1) = el
+        .get("curve")
+        .and_then(|c| parse_curve_endpoints(c, scale))?;
+    let lvl_z_opt = lookup_level_z(el, level_z);
+    let base_off = el.get("base_offset").and_then(Value::as_f64).unwrap_or(0.0) * scale;
+    let target_z = resolve_level_offset_z_mm(lvl_z_opt, base_off, Some(p0[2]));
+    let desired_curve_z = if lvl_z_opt.is_some() {
+        target_z
+    } else {
+        target_z - base_off
+    };
+    ((p0[2] - desired_curve_z).abs() > 1e-3 || (p1[2] - desired_curve_z).abs() > 1e-3)
+        .then_some(desired_curve_z)
+}
+
+fn normalize_stair_for_geom<'a>(
+    el: &'a Value,
+    scale: f64,
+    level_z: &HashMap<String, f64>,
+) -> Cow<'a, Value> {
+    let base_off = el.get("base_offset").and_then(Value::as_f64).unwrap_or(0.0) * scale;
+    if lookup_level_z(el, level_z).is_none()
+        && base_off.abs() > 1e-3
+        && first_stair_z_mm(el, scale).is_some_and(|z| z.abs() > 1e-3)
+    {
+        let mut cloned = el.clone();
+        if let Some(obj) = cloned.as_object_mut() {
+            obj.insert("base_offset".to_string(), json!(0.0));
+        }
+        return Cow::Owned(cloned);
+    }
+    Cow::Borrowed(el)
+}
+
+fn normalize_ramp_for_geom<'a>(
+    el: &'a Value,
+    scale: f64,
+    level_z: &HashMap<String, f64>,
+) -> Cow<'a, Value> {
+    let lvl_z_opt = lookup_level_z(el, level_z);
+    let has_base_off_key = el.get("base_offset").is_some();
+    let base_off = el.get("base_offset").and_then(Value::as_f64).unwrap_or(0.0) * scale;
+    if lvl_z_opt.is_some() && !has_base_off_key {
+        let mut cloned = el.clone();
+        if let Some(obj) = cloned.as_object_mut() {
+            obj.insert("base_offset".to_string(), json!(0.0));
+        }
+        return Cow::Owned(cloned);
+    }
+    if lvl_z_opt.is_none()
+        && base_off.abs() > 1e-3
+        && first_ramp_z_mm(el, scale).is_some_and(|z| z.abs() > 1e-3)
+    {
+        let mut cloned = el.clone();
+        if let Some(obj) = cloned.as_object_mut() {
+            obj.insert("base_offset".to_string(), json!(0.0));
+        }
+        return Cow::Owned(cloned);
+    }
+    Cow::Borrowed(el)
+}
+
+fn normalize_ir_for_geom<'a>(
+    ir: &'a Value,
+    scale: f64,
+    level_z: &HashMap<String, f64>,
+) -> Cow<'a, Value> {
+    let Some(elements) = ir.get("elements").and_then(Value::as_array) else {
+        return Cow::Borrowed(ir);
+    };
+    let needs_norm = elements.iter().any(|el| {
+        let kind = el.get("kind").and_then(Value::as_str).unwrap_or("");
+        if kind.eq_ignore_ascii_case("wall") {
+            wall_needs_v03_z_norm(el, scale, level_z).is_some()
+        } else if kind.eq_ignore_ascii_case("stair") {
+            matches!(normalize_stair_for_geom(el, scale, level_z), Cow::Owned(_))
+        } else if kind.eq_ignore_ascii_case("ramp") {
+            matches!(normalize_ramp_for_geom(el, scale, level_z), Cow::Owned(_))
+        } else {
+            false
+        }
+    });
+    if !needs_norm {
+        return Cow::Borrowed(ir);
+    }
+    let mut cloned = ir.clone();
+    if let Some(els) = cloned.get_mut("elements").and_then(Value::as_array_mut) {
+        for el in els {
+            let kind = el
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            match kind.as_str() {
+                "wall" => {
+                    if let Some(desired_z) = wall_needs_v03_z_norm(el, scale, level_z) {
+                        if let Some(curve) = el.get_mut("curve") {
+                            set_curve_z(curve, desired_z / scale);
+                        }
+                    }
+                }
+                "stair" => {
+                    if let Cow::Owned(norm) = normalize_stair_for_geom(el, scale, level_z) {
+                        *el = norm;
+                    }
+                }
+                "ramp" => {
+                    if let Cow::Owned(norm) = normalize_ramp_for_geom(el, scale, level_z) {
+                        *el = norm;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Cow::Owned(cloned)
+}
+
+fn collect_slab_top_z_by_key(
+    elements: &[Value],
+    scale: f64,
+    level_z: &HashMap<String, f64>,
+    v03_ctx: &IrV03Context<'_>,
+) -> HashMap<String, f64> {
+    let mut out = HashMap::new();
+    for el in elements {
+        let kind = el
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if kind != "floor" && kind != "roof" {
+            continue;
+        }
+        if kind == "roof"
+            && el
+                .get("slope_deg")
+                .and_then(Value::as_f64)
+                .is_some_and(|s| s > 1e-3)
+        {
+            continue;
+        }
+        let Some(sk) = el
+            .get("sync_key")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let first_z = el
+            .get("boundary")
+            .and_then(Value::as_array)
+            .and_then(|bnd| extract_curve_loop_xy(bnd, scale).1);
+        let lvl_z_opt = lookup_level_z(el, level_z);
+        let off = el.get("offset").and_then(Value::as_f64).unwrap_or(0.0) * scale;
+        let z_top = resolve_level_offset_z_mm(lvl_z_opt, off, first_z);
+        let top_surface_z = if kind == "roof" {
+            let thick = resolve_slab_thickness_with_source(
+                el,
+                &kind,
+                scale,
+                Some(&v03_ctx.system_types_mm),
+                None,
+            )
+            .mm;
+            z_top + thick
+        } else {
+            z_top
+        };
+        out.insert(sk, top_surface_z);
+    }
+    out
+}
+
+fn normalize_railing_for_geom<'a>(
+    el: &'a Value,
+    scale: f64,
+    level_z: &HashMap<String, f64>,
+    v03_ctx: &IrV03Context<'_>,
+    slab_top_z_by_key: &HashMap<String, f64>,
+) -> Cow<'a, Value> {
+    let host_key_lc = el
+        .get("host_sync_key")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty());
+    let is_flight_hosted = host_key_lc.as_deref().is_some_and(|hk| {
+        v03_ctx.host_flights.contains_key(hk) || v03_ctx.host_stairs.contains_key(hk)
+    });
+    if is_flight_hosted {
+        return Cow::Borrowed(el);
+    }
+    let Some(path_arr) = el
+        .get("path")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty())
+    else {
+        return Cow::Borrowed(el);
+    };
+
+    let mut z_min = f64::INFINITY;
+    let mut z_max = f64::NEG_INFINITY;
+    let mut inspect_pt = |v: &Value| {
+        if let Some(arr) = v.as_array() {
+            if let Some(z) = arr.get(2).and_then(Value::as_f64).filter(|z| z.is_finite()) {
+                let zm = z * scale;
+                z_min = z_min.min(zm);
+                z_max = z_max.max(zm);
+            }
+        }
+    };
+    for seg in path_arr {
+        for k in ["start", "mid", "end"] {
+            if let Some(v) = seg.get(k) {
+                inspect_pt(v);
+            }
+        }
+        if let Some(cps) = seg.get("control_points").and_then(Value::as_array) {
+            for cp in cps {
+                inspect_pt(cp);
+            }
+        }
+    }
+
+    let flat_z = if z_min.is_finite() && z_max.is_finite() {
+        if (z_max - z_min) > 1e-3 {
+            return Cow::Borrowed(el);
+        }
+        Some(z_min)
+    } else {
+        None
+    };
+
+    let lvl_z_opt = lookup_level_z(el, level_z);
+    let base_off = el.get("base_offset").and_then(Value::as_f64).unwrap_or(0.0) * scale;
+    let target_base_z = if let Some(host_top_z) = host_key_lc
+        .as_deref()
+        .and_then(|hk| slab_top_z_by_key.get(hk).copied())
+    {
+        host_top_z + base_off
+    } else {
+        resolve_level_offset_z_mm(lvl_z_opt, base_off, flat_z)
+    };
+
+    let mut cloned = el.clone();
+    if let Some(obj) = cloned.as_object_mut() {
+        if let Some(segs) = obj.get_mut("path").and_then(Value::as_array_mut) {
+            let z_doc = target_base_z / scale;
+            for seg in segs {
+                set_curve_z(seg, z_doc);
+            }
+        }
+        obj.insert("base_offset".to_string(), json!(0.0));
+        obj.remove("level");
+    }
+    Cow::Owned(cloned)
+}
+
 fn build_all_ir_element_geoms(ir: &Value) -> Vec<IrElementGeom> {
     let scale = match ir.get("units").and_then(Value::as_str).unwrap_or("mm") {
         "m" => 1000.0,
@@ -1313,7 +1677,9 @@ fn build_all_ir_element_geoms(ir: &Value) -> Vec<IrElementGeom> {
         }
     }
 
-    let v03_ctx = IrV03Context::from_doc(ir, scale, &level_z);
+    let norm_ir = normalize_ir_for_geom(ir, scale, &level_z);
+    let v03_ctx = IrV03Context::from_doc(&norm_ir, scale, &level_z);
+    let slab_top_z_by_key = collect_slab_top_z_by_key(elements, scale, &level_z, &v03_ctx);
     let defs = geometry_defaults();
 
     // Collect hosted slab openings (wall openings are already collected inside IrV03Context::from_doc)
@@ -1380,8 +1746,8 @@ fn build_all_ir_element_geoms(ir: &Value) -> Vec<IrElementGeom> {
             continue;
         }
 
-        let level = el.get("level").and_then(Value::as_str).unwrap_or("");
-        let lvl_z = level_z.get(&level.to_lowercase()).copied().unwrap_or(0.0);
+        let lvl_z_opt = lookup_level_z(el, &level_z);
+        let lvl_z = lvl_z_opt.unwrap_or(0.0);
         let mut parts: Vec<RawMesh> = Vec::new();
 
         match kind.as_str() {
@@ -1409,8 +1775,9 @@ fn build_all_ir_element_geoms(ir: &Value) -> Vec<IrElementGeom> {
                     if let Some((mut p0, mut p1)) = parse_curve_endpoints(curve, scale) {
                         let base_off =
                             el.get("base_offset").and_then(Value::as_f64).unwrap_or(0.0) * scale;
-                        p0[2] += base_off;
-                        p1[2] += base_off;
+                        let z_base = resolve_level_offset_z_mm(lvl_z_opt, base_off, Some(p0[2]));
+                        p0[2] = z_base;
+                        p1[2] = z_base;
                         let h = resolve_constrained_height_mm(
                             el,
                             p0[2],
@@ -1445,12 +1812,7 @@ fn build_all_ir_element_geoms(ir: &Value) -> Vec<IrElementGeom> {
                         holes_xy.extend(extra.iter().cloned());
                     }
                     let off = el.get("offset").and_then(Value::as_f64).unwrap_or(0.0) * scale;
-                    let z_top = if !level.is_empty() && level_z.contains_key(&level.to_lowercase())
-                    {
-                        lvl_z + off
-                    } else {
-                        first_z.unwrap_or(0.0) + off
-                    };
+                    let z_top = resolve_level_offset_z_mm(lvl_z_opt, off, first_z);
                     let thick = resolve_slab_thickness_with_source(
                         el,
                         &kind,
@@ -1476,11 +1838,9 @@ fn build_all_ir_element_geoms(ir: &Value) -> Vec<IrElementGeom> {
             }
             "column" => {
                 if let Some(bp) = el.get("base_point").and_then(|p| parse_pt3(p, scale)) {
-                    let z0 = if bp[2].abs() < 1e-3 && level_z.contains_key(&level.to_lowercase()) {
-                        lvl_z
-                    } else {
-                        bp[2]
-                    };
+                    let base_off =
+                        el.get("base_offset").and_then(Value::as_f64).unwrap_or(0.0) * scale;
+                    let z0 = resolve_column_base_z_mm(lvl_z_opt, base_off, bp[2]);
                     let h = resolve_constrained_height_mm(
                         el,
                         z0,
@@ -1505,17 +1865,26 @@ fn build_all_ir_element_geoms(ir: &Value) -> Vec<IrElementGeom> {
                 }
             }
             "stair" => {
-                if let Some(m) = build_stair_mesh(el, scale, &level_z) {
+                let norm_el = normalize_stair_for_geom(el, scale, &level_z);
+                if let Some(m) = build_stair_mesh(&norm_el, scale, &level_z) {
                     parts.push(m);
                 }
             }
             "ramp" => {
-                if let Some(m) = build_ramp_mesh(el, scale, &level_z) {
+                let norm_el = normalize_ramp_for_geom(el, scale, &level_z);
+                if let Some(m) = build_ramp_mesh(&norm_el, scale, &level_z) {
                     parts.push(m);
                 }
             }
             "railing" => {
-                if let Some(m) = build_railing_mesh_v03(el, scale, &level_z, &v03_ctx) {
+                let norm_el = normalize_railing_for_geom(
+                    el,
+                    scale,
+                    &level_z,
+                    &v03_ctx,
+                    &slab_top_z_by_key,
+                );
+                if let Some(m) = build_railing_mesh_v03(&norm_el, scale, &level_z, &v03_ctx) {
                     parts.push(m);
                 }
             }
@@ -1935,5 +2304,109 @@ mod tests {
         assert!(report.passed, "room_separator must not fail --verify: {:?}", report);
         assert_eq!(report.summary.missing_in_glb, 0);
         assert_eq!(report.summary.matched_ok, 1);
+    }
+
+    #[test]
+    fn arc224_verify_glb_does_not_double_add_offsets_with_or_without_levels() {
+        let rect_loop = |z: f64| {
+            json!([
+                { "type": "line", "start": [0.0, 2000.0, z], "end": [4000.0, 2000.0, z] },
+                { "type": "line", "start": [4000.0, 2000.0, z], "end": [4000.0, 5000.0, z] },
+                { "type": "line", "start": [4000.0, 5000.0, z], "end": [0.0, 5000.0, z] },
+                { "type": "line", "start": [0.0, 5000.0, z], "end": [0.0, 2000.0, z] }
+            ])
+        };
+
+        let wall_mesh = axis_box([0.0, -100.0, 4900.0], [5000.0, 100.0, 8000.0]);
+        let floor_mesh = axis_box([0.0, 2000.0, 5000.0], [4000.0, 5000.0, 5200.0]);
+        let ceil_mesh = axis_box([0.0, 2000.0, 5200.0], [4000.0, 5000.0, 5250.0]);
+        let glb = build_test_glb(&[
+            ("w-off", "wall", 10, &wall_mesh),
+            ("f-off", "floor", 11, &floor_mesh),
+            ("c-off", "ceiling", 12, &ceil_mesh),
+        ]);
+
+        let core_els = json!([
+            {
+                "sync_key": "wall/off",
+                "kind": "wall",
+                "level": "Level 2",
+                "base_offset": -100.0,
+                "thickness_mm": 200.0,
+                "height": 3100.0,
+                "curve": { "type": "line", "start": [0.0, 0.0, 4900.0], "end": [5000.0, 0.0, 4900.0] },
+                "extensions": { "bimcraft_guid": "w-off" }
+            },
+            {
+                "sync_key": "floor/off",
+                "kind": "floor",
+                "level": "Level 2",
+                "offset": 200.0,
+                "thickness_mm": 200.0,
+                "boundary": rect_loop(5200.0),
+                "extensions": { "bimcraft_guid": "f-off" }
+            },
+            {
+                "sync_key": "ceil/off",
+                "kind": "ceiling",
+                "level": "Level 2",
+                "offset": 200.0,
+                "thickness_mm": 50.0,
+                "boundary": rect_loop(5200.0),
+                "extensions": { "bimcraft_guid": "c-off" }
+            }
+        ]);
+
+        for include_level in [true, false] {
+            let mut elements = Vec::new();
+            if include_level {
+                elements.push(json!({ "sync_key": "lvl/2", "kind": "level", "name": "Level 2", "elevation": 5000.0 }));
+            }
+            elements.extend(core_els.as_array().unwrap().iter().cloned());
+            let ir = json!({
+                "schema_version": "0.3",
+                "units": "mm",
+                "elements": elements
+            });
+
+            let rep = verify_ir_against_glb_bytes(&ir, &glb, "offsets.glb", &VerifyOptions::default());
+            assert!(
+                rep.passed,
+                "bimcraft verify (include_level={include_level}) must not double-add offsets: {:?}",
+                rep
+            );
+            assert_eq!(rep.summary.matched_ok, 3);
+        }
+
+        // Also check freestanding railing with base_offset=450 and path.z=5450 (both with and without level)
+        for include_level in [true, false] {
+            let mut elements = Vec::new();
+            if include_level {
+                elements.push(json!({ "sync_key": "lvl/2", "kind": "level", "name": "Level 2", "elevation": 5000.0 }));
+            }
+            elements.push(json!({
+                "sync_key": "rail/off",
+                "kind": "railing",
+                "level": "Level 2",
+                "base_offset": 450.0,
+                "height": 1000.0,
+                "path": [{ "type": "line", "start": [0.0, 0.0, 5450.0], "end": [3000.0, 0.0, 5450.0] }],
+                "extensions": { "bimcraft_guid": "r-off" }
+            }));
+            let ir = json!({ "schema_version": "0.3", "units": "mm", "elements": elements });
+            let geoms = build_all_ir_element_geoms(&ir);
+            let rail = geoms.iter().find(|g| g.sync_key == "rail/off").unwrap();
+            let bb = rail.stats.as_ref().unwrap().bbox;
+            assert!(
+                (bb[2] - 5450.0).abs() < 1e-2,
+                "railing (include_level={include_level}) min_z={} expected 5450",
+                bb[2]
+            );
+            assert!(
+                (bb[5] - 6450.0).abs() < 1e-2,
+                "railing (include_level={include_level}) max_z={} expected 6450",
+                bb[5]
+            );
+        }
     }
 }
