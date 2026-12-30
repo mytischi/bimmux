@@ -744,7 +744,7 @@ namespace Bimmux.RevitDaemon
                 var wallTypeId = wallType.Id;
                 var locLineProf = JsonCodec.GetString(el, "location_line");
                 var profilePointsFt = SampleCurveLoopPointsFt(profileCurves);
-                var irCenterlineLine = TryReadProfileWallCenterline(el, b.Ctx, b.ShortCurveTol);
+                var irCenterlineLine = TryResolveProfileWallCenterline(el, profilePointsFt, b.Ctx, b.ShortCurveTol);
                 var constraintTargets = ComputeProfileWallConstraintTargetsForRevit(
                     profilePointsFt,
                     baseLevel.ProjectElevation,
@@ -769,6 +769,14 @@ namespace Bimmux.RevitDaemon
 
                     if (b.TxContext != null && wallSketchId != null && wallSketchId != ElementId.InvalidElementId)
                     {
+                        // Resolve target join flags from the pre-edit wall and disallow requested ends BEFORE
+                        // SketchEditScope commits, so Revit cannot auto-join/elongate the wall during sketch edit.
+                        bool curJoin0 = WallUtils.IsWallJoinAllowedAtEnd(oldProfileWall, 0);
+                        bool curJoin1 = WallUtils.IsWallJoinAllowedAtEnd(oldProfileWall, 1);
+                        var (targetJoin0, targetJoin1) = ProfileWallHelper.ResolveProfileWallJoinEnds(el, curJoin0, curJoin1);
+                        if (!targetJoin0) WallUtils.DisallowWallJoinAtEnd(oldProfileWall, 0);
+                        if (!targetJoin1) WallUtils.DisallowWallJoinAtEnd(oldProfileWall, 1);
+
                         // Normalize constraints before editing the profile sketch so a stale top constraint
                         // cannot clip or reject the updated profile geometry inside SketchEditScope.
                         ApplyProfileWallConstraints(b, oldProfileWall, baseLevelId, constraintTargets);
@@ -784,7 +792,7 @@ namespace Bimmux.RevitDaemon
                                 if (updatedWall.GetTypeId() != wallTypeId)
                                     updatedWall.ChangeTypeId(wallTypeId);
                                 ApplyProfileWallJoinEndsAndRestoreCenterline(
-                                    b, updatedWall, el, irCenterlineLine, isUpdate: true, syncKey);
+                                    b, updatedWall, targetJoin0, targetJoin1, irCenterlineLine, syncKey);
                                 ApplyProfileWallConstraints(b, updatedWall, baseLevelId, constraintTargets);
                                 var structParamProf = updatedWall.get_Parameter(BuiltInParameter.WALL_STRUCTURAL_SIGNIFICANT);
                                 if (structParamProf != null && !structParamProf.IsReadOnly)
@@ -815,9 +823,10 @@ namespace Bimmux.RevitDaemon
                     recreated = true;
                 }
 
+                var (createJoin0, createJoin1) = ProfileWallHelper.ResolveProfileWallJoinEnds(el, null, null);
                 var profileWall = Wall.Create(b.Doc, profileCurves, wallTypeId, baseLevelId, structural);
                 ApplyProfileWallJoinEndsAndRestoreCenterline(
-                    b, profileWall, el, irCenterlineLine, isUpdate: false, syncKey);
+                    b, profileWall, createJoin0, createJoin1, irCenterlineLine, syncKey);
                 ApplyProfileWallConstraints(b, profileWall, baseLevelId, constraintTargets);
 
                 if (profileWall.Flipped != flipped)
@@ -1064,23 +1073,54 @@ namespace Bimmux.RevitDaemon
             return pts;
         }
 
-        private static Line TryReadProfileWallCenterline(Dictionary<string, object> el, CoordContext ctx, double shortCurveTol)
+        private static Line TryResolveProfileWallCenterline(
+            Dictionary<string, object> el,
+            IList<XYZ> profilePointsFt,
+            CoordContext ctx,
+            double shortCurveTol)
         {
-            if (el == null || !el.TryGetValue("curve", out var rawCurveObj) || !(rawCurveObj is Dictionary<string, object> curveDict))
+            if (el != null && el.TryGetValue("curve", out var rawCurveObj) && rawCurveObj is Dictionary<string, object> curveDict)
+            {
+                string curveType = (JsonCodec.GetString(curveDict, "type", string.Empty) ?? string.Empty).Trim().ToLowerInvariant();
+                if (curveType == "line")
+                {
+                    try
+                    {
+                        if (GeometryConverter.ToRevitCurve(curveDict, ctx, shortCurveTol) is Line explicitLine)
+                            return explicitLine;
+                    }
+                    catch { }
+                }
+            }
+
+            if (profilePointsFt == null || profilePointsFt.Count < 2)
                 return null;
 
-            string curveType = (JsonCodec.GetString(curveDict, "type", string.Empty) ?? string.Empty).Trim().ToLowerInvariant();
-            if (curveType != "line")
+            double minZFt = double.PositiveInfinity;
+            var ptsMm = new List<Point3Mm>(profilePointsFt.Count);
+            for (int i = 0; i < profilePointsFt.Count; i++)
+            {
+                var p = profilePointsFt[i];
+                if (p.Z < minZFt) minZFt = p.Z;
+                ptsMm.Add(new Point3Mm(
+                    p.X * ProfileWallHelper.MmPerFoot,
+                    p.Y * ProfileWallHelper.MmPerFoot,
+                    p.Z * ProfileWallHelper.MmPerFoot));
+            }
+
+            if (double.IsInfinity(minZFt))
                 return null;
 
-            try
-            {
-                return GeometryConverter.ToRevitCurve(curveDict, ctx, shortCurveTol) as Line;
-            }
-            catch
-            {
+            if (!ProfileWallHelper.TryDeriveProfileCenterlineXyMm(ptsMm, out var startMm, out var endMm))
                 return null;
-            }
+
+            var p0 = new XYZ(startMm.X / ProfileWallHelper.MmPerFoot, startMm.Y / ProfileWallHelper.MmPerFoot, minZFt);
+            var p1 = new XYZ(endMm.X / ProfileWallHelper.MmPerFoot, endMm.Y / ProfileWallHelper.MmPerFoot, minZFt);
+            if (p0.DistanceTo(p1) <= shortCurveTol)
+                return null;
+
+            try { return Line.CreateBound(p0, p1); }
+            catch { return null; }
         }
 
         private static ProfileWallConstraintTargets ComputeProfileWallConstraintTargetsForRevit(
@@ -1123,18 +1163,20 @@ namespace Bimmux.RevitDaemon
             ElementId baseLevelId,
             ProfileWallConstraintTargets targets)
         {
-            // 1. Set WALL_BASE_CONSTRAINT to level.Id (if different)
-            var baseConstraintParam = wall.get_Parameter(BuiltInParameter.WALL_BASE_CONSTRAINT);
-            if (baseConstraintParam != null && !baseConstraintParam.IsReadOnly && baseConstraintParam.AsElementId() != baseLevelId)
-                baseConstraintParam.Set(baseLevelId);
-
-            // 2. Clear WALL_HEIGHT_TYPE to ElementId.InvalidElementId (unconnected, so a prior wall's top constraint never clips the profile)
+            // 1. Clear WALL_HEIGHT_TYPE to ElementId.InvalidElementId FIRST (unconnected), so raising
+            //    WALL_BASE_CONSTRAINT to a level at or above a stale top constraint never triggers
+            //    a transient Base >= Top rejection in Revit.
             var topConstraintParam = wall.get_Parameter(BuiltInParameter.WALL_HEIGHT_TYPE);
             if (targets.ClearTopConstraint && topConstraintParam != null && !topConstraintParam.IsReadOnly &&
                 topConstraintParam.AsElementId() != ElementId.InvalidElementId)
             {
                 topConstraintParam.Set(ElementId.InvalidElementId);
             }
+
+            // 2. Set WALL_BASE_CONSTRAINT to level.Id (if different)
+            var baseConstraintParam = wall.get_Parameter(BuiltInParameter.WALL_BASE_CONSTRAINT);
+            if (baseConstraintParam != null && !baseConstraintParam.IsReadOnly && baseConstraintParam.AsElementId() != baseLevelId)
+                baseConstraintParam.Set(baseLevelId);
 
             // 3. Set WALL_BASE_OFFSET to baseOffsetFt
             var baseOffsetParam = wall.get_Parameter(BuiltInParameter.WALL_BASE_OFFSET);
@@ -1165,15 +1207,11 @@ namespace Bimmux.RevitDaemon
         private static void ApplyProfileWallJoinEndsAndRestoreCenterline(
             BimBuildContext b,
             Wall wall,
-            Dictionary<string, object> el,
+            bool targetJoin0,
+            bool targetJoin1,
             Line irCenterlineLine,
-            bool isUpdate,
             string syncKey)
         {
-            bool? curJoin0 = isUpdate ? (bool?)WallUtils.IsWallJoinAllowedAtEnd(wall, 0) : null;
-            bool? curJoin1 = isUpdate ? (bool?)WallUtils.IsWallJoinAllowedAtEnd(wall, 1) : null;
-            var (targetJoin0, targetJoin1) = ProfileWallHelper.ResolveProfileWallJoinEnds(el, curJoin0, curJoin1);
-
             if (!targetJoin0) WallUtils.DisallowWallJoinAtEnd(wall, 0);
             if (!targetJoin1) WallUtils.DisallowWallJoinAtEnd(wall, 1);
 
@@ -1352,12 +1390,14 @@ namespace Bimmux.RevitDaemon
 
             var axisDir = ProfileWallHelper.ResolveProfileAxisDirectionXy(ptsMm, axisStartMm, axisEndMm);
             double? actualSketchLengthMm = TryReadActualProfileSketchLengthMm(b.Doc, wall, axisDir);
+            bool isCurtainWall = wall.WallType?.Kind == WallKind.Curtain;
 
             var cmp = ProfileWallHelper.CompareProfileWallBbox(
                 expectedBbox,
                 actualBbox,
                 toleranceMm,
-                actualSketchLengthMm);
+                actualSketchLengthMm,
+                checkZAndSketchLengthOnly: isCurtainWall);
 
             var warning = ProfileWallHelper.BuildProfileWallVerifyWarning(syncKey, wall.Id.Value, cmp);
             if (warning != null)

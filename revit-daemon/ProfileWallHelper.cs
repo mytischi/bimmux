@@ -416,6 +416,66 @@ namespace Bimmux.RevitDaemon
         }
 
         /// <summary>
+        /// Derives the expected 2D horizontal centerline endpoints (in mm) of a planar profiled wall.
+        /// Prefers explicit <paramref name="axisStartMm"/>/<paramref name="axisEndMm"/> when provided,
+        /// and falls back to the min/max projection of <paramref name="profilePointsMm"/> along
+        /// <see cref="ResolveProfileAxisDirectionXy"/> so profile-only walls without an IR <c>curve</c>
+        /// still detect and restore join elongation drift.
+        /// </summary>
+        internal static bool TryDeriveProfileCenterlineXyMm(
+            IList<Point3Mm> profilePointsMm,
+            out (double X, double Y) startMm,
+            out (double X, double Y) endMm,
+            (double X, double Y)? axisStartMm = null,
+            (double X, double Y)? axisEndMm = null)
+        {
+            startMm = (0.0, 0.0);
+            endMm = (0.0, 0.0);
+
+            if (axisStartMm.HasValue && axisEndMm.HasValue &&
+                Dist2d(axisStartMm.Value, axisEndMm.Value) > 1e-3)
+            {
+                startMm = axisStartMm.Value;
+                endMm = axisEndMm.Value;
+                return true;
+            }
+
+            if (profilePointsMm == null || profilePointsMm.Count < 2)
+                return false;
+
+            var (ux, uy) = ResolveProfileAxisDirectionXy(profilePointsMm);
+            double nx = -uy;
+            double ny = ux;
+
+            double minProj = double.PositiveInfinity;
+            double maxProj = double.NegativeInfinity;
+            double perpSum = 0.0;
+            int validCount = 0;
+
+            for (int i = 0; i < profilePointsMm.Count; i++)
+            {
+                var p = profilePointsMm[i];
+                if (double.IsNaN(p.X) || double.IsInfinity(p.X) ||
+                    double.IsNaN(p.Y) || double.IsInfinity(p.Y))
+                    continue;
+
+                double proj = p.X * ux + p.Y * uy;
+                if (proj < minProj) minProj = proj;
+                if (proj > maxProj) maxProj = proj;
+                perpSum += p.X * nx + p.Y * ny;
+                validCount++;
+            }
+
+            if (validCount < 2 || double.IsInfinity(minProj) || double.IsInfinity(maxProj) || (maxProj - minProj) <= 1e-3)
+                return false;
+
+            double avgPerp = perpSum / validCount;
+            startMm = (minProj * ux + avgPerp * nx, minProj * uy + avgPerp * ny);
+            endMm = (maxProj * ux + avgPerp * nx, maxProj * uy + avgPerp * ny);
+            return true;
+        }
+
+        /// <summary>
         /// Extracts 3D sample points (in mm) from an IR <c>profile</c> curve list (<c>line</c>, <c>arc</c>, <c>nurbs</c>).
         /// </summary>
         internal static List<Point3Mm> ExtractProfilePointsMm(IList<object> rawProfile, double unitToMmFactor = 1.0)
@@ -502,12 +562,16 @@ namespace Bimmux.RevitDaemon
         /// <summary>
         /// Compares actual post-regenerate bounding box (and optional sketch/curve horizontal span) against
         /// the expected IR profile bounds using <paramref name="toleranceMm"/> (default 5 mm).
+        /// When <paramref name="checkZAndSketchLengthOnly"/> is true (e.g. profiled curtain walls whose
+        /// <c>Wall.Width == 0</c> while mullions extend along the wall normal), only vertical bounds and
+        /// sketch/curve length are enforced so mullion depth never causes false-positive drift warnings.
         /// </summary>
         internal static ProfileWallBboxComparison CompareProfileWallBbox(
             ProfileWallBboxMm expected,
             ProfileWallBboxMm actual,
             double toleranceMm = DefaultBboxToleranceMm,
-            double? actualSketchLengthMm = null)
+            double? actualSketchLengthMm = null,
+            bool checkZAndSketchLengthOnly = false)
         {
             double minXDelta = actual.MinX - expected.MinX;
             double maxXDelta = actual.MaxX - expected.MaxX;
@@ -529,15 +593,18 @@ namespace Bimmux.RevitDaemon
             }
 
             double maxDev = 0.0;
-            maxDev = Math.Max(maxDev, Math.Abs(minXDelta));
-            maxDev = Math.Max(maxDev, Math.Abs(maxXDelta));
-            maxDev = Math.Max(maxDev, Math.Abs(minYDelta));
-            maxDev = Math.Max(maxDev, Math.Abs(maxYDelta));
             maxDev = Math.Max(maxDev, Math.Abs(minZDelta));
             maxDev = Math.Max(maxDev, Math.Abs(maxZDelta));
-            maxDev = Math.Max(maxDev, Math.Abs(spanXDelta));
-            maxDev = Math.Max(maxDev, Math.Abs(spanYDelta));
             maxDev = Math.Max(maxDev, Math.Abs(spanZDelta));
+            if (!checkZAndSketchLengthOnly)
+            {
+                maxDev = Math.Max(maxDev, Math.Abs(minXDelta));
+                maxDev = Math.Max(maxDev, Math.Abs(maxXDelta));
+                maxDev = Math.Max(maxDev, Math.Abs(minYDelta));
+                maxDev = Math.Max(maxDev, Math.Abs(maxYDelta));
+                maxDev = Math.Max(maxDev, Math.Abs(spanXDelta));
+                maxDev = Math.Max(maxDev, Math.Abs(spanYDelta));
+            }
             if (sketchLengthDelta.HasValue)
                 maxDev = Math.Max(maxDev, Math.Abs(sketchLengthDelta.Value));
 
@@ -548,18 +615,21 @@ namespace Bimmux.RevitDaemon
                 reasons.Add(FormatDeltaReason("max_z", maxZDelta));
             if (Math.Abs(spanZDelta) > toleranceMm)
                 reasons.Add(FormatDeltaReason("span_z", spanZDelta));
-            if (Math.Abs(minXDelta) > toleranceMm)
-                reasons.Add(FormatDeltaReason("min_x", minXDelta));
-            if (Math.Abs(maxXDelta) > toleranceMm)
-                reasons.Add(FormatDeltaReason("max_x", maxXDelta));
-            if (Math.Abs(spanXDelta) > toleranceMm)
-                reasons.Add(FormatDeltaReason("span_x", spanXDelta));
-            if (Math.Abs(minYDelta) > toleranceMm)
-                reasons.Add(FormatDeltaReason("min_y", minYDelta));
-            if (Math.Abs(maxYDelta) > toleranceMm)
-                reasons.Add(FormatDeltaReason("max_y", maxYDelta));
-            if (Math.Abs(spanYDelta) > toleranceMm)
-                reasons.Add(FormatDeltaReason("span_y", spanYDelta));
+            if (!checkZAndSketchLengthOnly)
+            {
+                if (Math.Abs(minXDelta) > toleranceMm)
+                    reasons.Add(FormatDeltaReason("min_x", minXDelta));
+                if (Math.Abs(maxXDelta) > toleranceMm)
+                    reasons.Add(FormatDeltaReason("max_x", maxXDelta));
+                if (Math.Abs(spanXDelta) > toleranceMm)
+                    reasons.Add(FormatDeltaReason("span_x", spanXDelta));
+                if (Math.Abs(minYDelta) > toleranceMm)
+                    reasons.Add(FormatDeltaReason("min_y", minYDelta));
+                if (Math.Abs(maxYDelta) > toleranceMm)
+                    reasons.Add(FormatDeltaReason("max_y", maxYDelta));
+                if (Math.Abs(spanYDelta) > toleranceMm)
+                    reasons.Add(FormatDeltaReason("span_y", spanYDelta));
+            }
             if (sketchLengthDelta.HasValue && Math.Abs(sketchLengthDelta.Value) > toleranceMm)
                 reasons.Add(FormatDeltaReason("sketch_length", sketchLengthDelta.Value));
 

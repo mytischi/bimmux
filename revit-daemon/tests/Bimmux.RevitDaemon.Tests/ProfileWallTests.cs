@@ -307,5 +307,100 @@ namespace Bimmux.RevitDaemon.Tests
             Assert.NotNull(warn);
             Assert.Equal("profile_wall_verify", warn["source"]);
         }
+
+        [Fact]
+        public void TryDeriveProfileCenterlineXyMm_ProfileOnlyWallsWithoutCurve_DeriveExactAxisAndDetectDrift()
+        {
+            // 1. Orthogonal gable wall with NO IR "curve" (profile-only): X=1000..5000 at Y=2500
+            var gablePts = new List<Point3Mm>
+            {
+                new Point3Mm(1000.0, 2500.0, 0.0),
+                new Point3Mm(5000.0, 2500.0, 0.0),
+                new Point3Mm(5000.0, 2500.0, 2800.0),
+                new Point3Mm(3000.0, 2500.0, 4400.0),
+                new Point3Mm(1000.0, 2500.0, 2800.0)
+            };
+
+            Assert.True(ProfileWallHelper.TryDeriveProfileCenterlineXyMm(gablePts, out var sGable, out var eGable));
+            Assert.Equal(1000.0, sGable.X, 4);
+            Assert.Equal(2500.0, sGable.Y, 4);
+            Assert.Equal(5000.0, eGable.X, 4);
+            Assert.Equal(2500.0, eGable.Y, 4);
+
+            // Detect 100 mm auto-join elongation on profile-only wall
+            var drift = ProfileWallHelper.DoesLocationCurveDrift(sGable, eGable, (1000.0, 2500.0), (5100.0, 2500.0));
+            Assert.True(drift.Drifted);
+            Assert.Equal(100.0, drift.MaxDriftMm, 3);
+
+            // 2. Diagonal profile-only wall from (100, 200) to (1100, 1200)
+            var diagPts = new List<Point3Mm>
+            {
+                new Point3Mm(100.0, 200.0, 1320.0),
+                new Point3Mm(1100.0, 1200.0, 1320.0),
+                new Point3Mm(1100.0, 1200.0, 3000.0),
+                new Point3Mm(100.0, 200.0, 3000.0)
+            };
+            Assert.True(ProfileWallHelper.TryDeriveProfileCenterlineXyMm(diagPts, out var sDiag, out var eDiag));
+            Assert.Equal(100.0, sDiag.X, 3);
+            Assert.Equal(200.0, sDiag.Y, 3);
+            Assert.Equal(1100.0, eDiag.X, 3);
+            Assert.Equal(1200.0, eDiag.Y, 3);
+
+            // 3. Explicit axis endpoints override profile derivation when provided
+            Assert.True(ProfileWallHelper.TryDeriveProfileCenterlineXyMm(
+                gablePts, out var sExp, out var eExp, axisStartMm: (950.0, 2500.0), axisEndMm: (5050.0, 2500.0)));
+            Assert.Equal(950.0, sExp.X, 4);
+            Assert.Equal(5050.0, eExp.X, 4);
+
+            // 4. Degenerate profile returns false
+            Assert.False(ProfileWallHelper.TryDeriveProfileCenterlineXyMm(
+                new List<Point3Mm> { new Point3Mm(0.0, 0.0, 0.0), new Point3Mm(0.0, 0.0, 3000.0) },
+                out _, out _));
+        }
+
+        [Fact]
+        public void CompareProfileWallBbox_CurtainWallMullionDepth_DoesNotFalseWarn_ButStillCatchesZAndSketchDrift()
+        {
+            // Profiled curtain wall: Wall.Width == 0 so expected Y is [1000, 1000], while actual Revit bbox
+            // includes 150 mm mullion depth (Y = [925, 1075]).
+            var expectedCurtain = new ProfileWallBboxMm(
+                minX: 0.0, minY: 1000.0, minZ: 1320.0,
+                maxX: 4000.0, maxY: 1000.0, maxZ: 3000.0,
+                horizontalSpanMm: 4000.0);
+
+            var actualWithMullions = new ProfileWallBboxMm(
+                minX: 0.0, minY: 925.0, minZ: 1320.0,
+                maxX: 4000.0, maxY: 1075.0, maxZ: 3000.0);
+
+            // Ignoring normal-axis mullion thickness produces zero warnings when Z and sketch length match
+            var okCmp = ProfileWallHelper.CompareProfileWallBbox(
+                expectedCurtain,
+                actualWithMullions,
+                actualSketchLengthMm: 4000.0,
+                checkZAndSketchLengthOnly: true);
+            Assert.False(okCmp.HasDrift);
+            Assert.Null(ProfileWallHelper.BuildProfileWallVerifyWarning("wall/curtain_ok", 301, okCmp));
+
+            // Z shift still triggers warning on profiled curtain wall
+            var shiftedCurtain = new ProfileWallBboxMm(
+                minX: 0.0, minY: 925.0, minZ: 3000.0,
+                maxX: 4000.0, maxY: 1075.0, maxZ: 4680.0);
+            var zCmp = ProfileWallHelper.CompareProfileWallBbox(
+                expectedCurtain,
+                shiftedCurtain,
+                actualSketchLengthMm: 4000.0,
+                checkZAndSketchLengthOnly: true);
+            Assert.True(zCmp.HasDrift);
+            Assert.Equal(1680.0, zCmp.MinZDeltaMm, 3);
+
+            // Sketch elongation still triggers warning on profiled curtain wall
+            var elongCmp = ProfileWallHelper.CompareProfileWallBbox(
+                expectedCurtain,
+                actualWithMullions,
+                actualSketchLengthMm: 4110.0,
+                checkZAndSketchLengthOnly: true);
+            Assert.True(elongCmp.HasDrift);
+            Assert.Equal(110.0, elongCmp.SketchLengthDeltaMm.Value, 3);
+        }
     }
 }
