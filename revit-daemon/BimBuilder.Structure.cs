@@ -153,6 +153,8 @@ namespace Bimmux.RevitDaemon
                         rotParam.Set(rotDeg * Math.PI / 180.0);
                 }
 
+                RoomBoundingHelper.TryApplyToElement(col, el);
+
                 return new BimApplyItemResult { Element = col, Action = action };
             }
 
@@ -243,6 +245,8 @@ namespace Bimmux.RevitDaemon
                 }
                 action = recreated ? "recreated" : "created";
             }
+
+            RoomBoundingHelper.TryApplyToElement(col, el);
 
             VerifyVerticalColumnPlacementAndWarn(
                 b,

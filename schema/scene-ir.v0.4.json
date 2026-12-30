@@ -776,6 +776,11 @@
               "default": false,
               "description": "Controls Revit automatic wall end joins (WallUtils.AllowWallJoinAtEnd / DisallowWallJoinAtEnd). Defaults to false so newly created wall axes and endpoints stay exact to IR coordinates; set true to allow Revit auto-joins."
             },
+            "room_bounding": {
+              "type": "boolean",
+              "default": true,
+              "description": "Whether this element bounds rooms/spaces (maps to Revit BuiltInParameter.WALL_ATTR_ROOM_BOUNDING). Defaults to true."
+            },
             "curtain": {
               "type": "object",
               "description": "Curtain wall grid as cell sizes between grid line axes: columns from the start of the wall curve, rows from its base. They must add up to the wall length and height. Doors and windows fill cells through family_instance.cell.",
@@ -1169,6 +1174,11 @@
               "type": "boolean",
               "default": false
             },
+            "room_bounding": {
+              "type": "boolean",
+              "default": true,
+              "description": "Whether this element bounds rooms/spaces (maps to Revit BuiltInParameter.WALL_ATTR_ROOM_BOUNDING). Defaults to true."
+            },
             "slope_deg": {
               "type": "number",
               "minimum": 0,
@@ -1261,6 +1271,11 @@
             "structural": {
               "type": "boolean",
               "default": true
+            },
+            "room_bounding": {
+              "type": "boolean",
+              "default": true,
+              "description": "Whether this element bounds rooms/spaces (maps to Revit BuiltInParameter.WALL_ATTR_ROOM_BOUNDING). Defaults to true."
             }
           }
         }

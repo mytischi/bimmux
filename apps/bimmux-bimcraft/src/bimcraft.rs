@@ -17,6 +17,20 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::Path;
 
+fn attach_bimc_room_bounding(obj: &mut Map<String, Value>, el: &Value) {
+    if el.get("room_bounding").and_then(Value::as_bool) == Some(false) {
+        obj.insert("room_bounding".to_string(), json!(false));
+    }
+}
+
+fn apply_ir_room_bounding_to_bimc(rec: &mut Map<String, Value>, el: &Value) {
+    if el.get("room_bounding").and_then(Value::as_bool) == Some(false) {
+        rec.insert("room_bounding".to_string(), json!(false));
+    } else {
+        rec.remove("room_bounding");
+    }
+}
+
 fn err_internal(code: &str, msg: impl Into<String>, hint: &str, ctx: Option<Value>) -> CliError {
     let e = CliError::new(EXIT_INTERNAL, code, msg).with_hint(hint);
     match ctx {
@@ -5514,6 +5528,7 @@ pub fn convert_bimc_project_with_drawings(
                     if bimc_join && !is_panel_wall && !curtain_plans.contains_key(guid) {
                         obj.insert("join_ends".to_string(), json!(true));
                     }
+                    attach_bimc_room_bounding(&mut obj, el);
                     let arc_opt = Arc2d::from_start_end_turn(s, e, winfo.arc_deg);
                     if let Some(arc) = arc_opt {
                         let m = arc.mid();
@@ -5722,6 +5737,7 @@ pub fn convert_bimc_project_with_drawings(
                                 .unwrap_or(false);
                             obj.insert("structural".to_string(), json!(is_structural));
                         }
+                        attach_bimc_room_bounding(&mut obj, el);
                         if cat == "roof" {
                             let roof_slopes = compute_bimc_roof_slopes_for_read(
                                 el,
@@ -6336,6 +6352,7 @@ pub fn convert_bimc_project_with_drawings(
                         }));
                     }
                     obj.insert("structural".to_string(), json!(cat == "structuralcolumn"));
+                    attach_bimc_room_bounding(&mut obj, el);
                     obj.insert(
                         "base_point".to_string(),
                         json!([
@@ -13624,6 +13641,7 @@ pub fn convert_ir_to_bimc_project_with_options(
                 {
                     rec.insert("join".to_string(), json!(false));
                 }
+                apply_ir_room_bounding_to_bimc(&mut rec, el);
                 stamp_bimc_roundtrip_params(&mut rec, sk, revit_uid, el.get("parameters"));
                 stamp_bimc_curtain_part_params(&mut rec, el.get("curtain"));
 
@@ -13800,6 +13818,7 @@ pub fn convert_ir_to_bimc_project_with_options(
                         preserve_base_geom,
                     );
                 }
+                apply_ir_room_bounding_to_bimc(&mut rec, el);
                 stamp_bimc_roundtrip_params(&mut rec, sk, revit_uid, el.get("parameters"));
                 host_guid_by_sync_key.insert(sk.to_string(), guid);
                 written_elem_id_by_ir_idx.insert(ir_idx, id_str.clone());
@@ -14877,6 +14896,7 @@ pub fn convert_ir_to_bimc_project_with_options(
                 if let Some(rot) = el.get("rotation_deg").and_then(Value::as_f64) {
                     rec.insert("angle".to_string(), json!(rot));
                 }
+                apply_ir_room_bounding_to_bimc(&mut rec, el);
                 stamp_bimc_roundtrip_params(&mut rec, sk, revit_uid, el.get("parameters"));
                 written_elem_id_by_ir_idx.insert(ir_idx, id_str.clone());
                 object_mut(&mut project, "elements").insert(id_str, Value::Object(rec));
