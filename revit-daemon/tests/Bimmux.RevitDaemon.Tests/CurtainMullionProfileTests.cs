@@ -374,5 +374,195 @@ namespace Bimmux.RevitDaemon.Tests
             Assert.Equal(4, Assert.IsType<List<object>>(st["profile_curves"]).Count);
             Assert.Equal(5, Assert.IsType<List<object>>(st["profile_polygon"]).Count);
         }
+
+        [Fact]
+        public void EvaluateMullionType_CustomProfileIsIdempotentOnReapplyAndDetectsOwnedProfileAndOffsetXEdits()
+        {
+            var irCustom = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["kind"] = "mullion",
+                ["name"] = "Mullion_L_Profile",
+                ["width_mm"] = 120.0,
+                ["depth_mm"] = 120.0,
+                ["offset_x_mm"] = 15.0,
+                ["offset_y_mm"] = 10.0,
+                ["angle_deg"] = 0.0,
+                ["material"] = "Aluminum",
+                ["profile_polygon"] = new List<object>
+                {
+                    new List<object> { 0.0, 0.0 },
+                    new List<object> { 120.0, 0.0 },
+                    new List<object> { 120.0, 40.0 },
+                    new List<object> { 40.0, 40.0 },
+                    new List<object> { 40.0, 120.0 },
+                    new List<object> { 0.0, 120.0 }
+                }
+            };
+
+            // Actual Revit snapshot extracted from baked profile family (already shifted by +15 mm in U,
+            // with cyclic-rotated & reversed polygon, and NO stale rectangular OffsetXMm).
+            var matchingActual = new MullionTypeSnapshot
+            {
+                TypeName = "Mullion_L_Profile",
+                WidthMm = 120.0,
+                DepthMm = 120.0,
+                OffsetMm = 10.0,
+                OffsetYMm = 10.0,
+                OffsetXMm = null,
+                AngleDeg = 0.0,
+                ProfileFamilyName = "bimmux_MullionProfile_Mullion_L_Profile: Default",
+                ProfilePolygon = new List<double[]>
+                {
+                    new[] { 15.0, 120.0 },
+                    new[] { 55.0, 120.0 },
+                    new[] { 55.0, 40.0 },
+                    new[] { 135.0, 40.0 },
+                    new[] { 135.0, 0.0 },
+                    new[] { 15.0, 0.0 }
+                },
+                MaterialName = "Aluminum"
+            };
+
+            // Idempotent for BOTH owned and unowned custom-profile mullions!
+            var ownedSame = CurtainTypeDiffHelper.EvaluateMullionType("Mullion_L_Profile", matchingActual, irCustom, isBimmuxOwned: true);
+            Assert.Equal(ExistingTypeAction.NoChange, ownedSame.Action);
+            Assert.Empty(ownedSame.Differences);
+
+            var unownedSame = CurtainTypeDiffHelper.EvaluateMullionType("Mullion_L_Profile", matchingActual, irCustom, isBimmuxOwned: false);
+            Assert.Equal(ExistingTypeAction.NoChange, unownedSame.Action);
+            Assert.Null(unownedSame.Warning);
+
+            // Editing offset_x_mm on an owned custom mullion triggers UpdateOwnedInPlace so .rfa is rebuilt/reloaded.
+            var irShifted = new Dictionary<string, object>(irCustom, StringComparer.Ordinal) { ["offset_x_mm"] = 30.0 };
+            var ownedOffsetEdit = CurtainTypeDiffHelper.EvaluateMullionType("Mullion_L_Profile", matchingActual, irShifted, isBimmuxOwned: true);
+            Assert.Equal(ExistingTypeAction.UpdateOwnedInPlace, ownedOffsetEdit.Action);
+            Assert.Contains(ownedOffsetEdit.Differences, d => d.Contains("profile:"));
+
+            // Editing profile shape (L-leg thickness 40 -> 60 mm, same outer bbox 120x120) also triggers UpdateOwnedInPlace.
+            var irShapeEdited = new Dictionary<string, object>(irCustom, StringComparer.Ordinal)
+            {
+                ["profile_polygon"] = new List<object>
+                {
+                    new List<object> { 0.0, 0.0 },
+                    new List<object> { 120.0, 0.0 },
+                    new List<object> { 120.0, 60.0 },
+                    new List<object> { 60.0, 60.0 },
+                    new List<object> { 60.0, 120.0 },
+                    new List<object> { 0.0, 120.0 }
+                }
+            };
+            var ownedShapeEdit = CurtainTypeDiffHelper.EvaluateMullionType("Mullion_L_Profile", matchingActual, irShapeEdited, isBimmuxOwned: true);
+            Assert.Equal(ExistingTypeAction.UpdateOwnedInPlace, ownedShapeEdit.Action);
+            Assert.Contains(ownedShapeEdit.Differences, d => d.Contains("profile:"));
+
+            // Same shape diff on unowned custom mullion emits CURTAIN_TYPE_DIFFERS without mutating.
+            var unownedShapeDiff = CurtainTypeDiffHelper.EvaluateMullionType("Mullion_L_Profile", matchingActual, irShapeEdited, isBimmuxOwned: false);
+            Assert.Equal(ExistingTypeAction.WarnUnownedDiffers, unownedShapeDiff.Action);
+            Assert.Equal(CurtainTypeDiffHelper.CodeCurtainTypeDiffers, unownedShapeDiff.WarningCode);
+        }
+
+        [Fact]
+        public void ChainAndOrientCurveLoop_AndSplitFullCircle_ProduceValidClosedCanonicalLoops()
+        {
+            // Scrambled ElementId order + reversed directions (including a reversed arc!)
+            var scrambled = new List<MullionProfileCurve2d>
+            {
+                // Arc reversed: (-25, 40) -> (25, 40) with mid (0, 65)
+                new MullionProfileCurve2d { Type = "arc", Start = new[] { -25.0, 40.0 }, Mid = new[] { 0.0, 65.0 }, End = new[] { 25.0, 40.0 } },
+                // Bottom edge reversed: (25, -60) -> (-25, -60)
+                new MullionProfileCurve2d { Type = "line", Start = new[] { 25.0, -60.0 }, End = new[] { -25.0, -60.0 } },
+                // Right edge forward: (25, -60) -> (25, 40)
+                new MullionProfileCurve2d { Type = "line", Start = new[] { 25.0, -60.0 }, End = new[] { 25.0, 40.0 } },
+                // Left edge reversed: (-25, -60) -> (-25, 40)
+                new MullionProfileCurve2d { Type = "line", Start = new[] { -25.0, -60.0 }, End = new[] { -25.0, 40.0 } }
+            };
+
+            var chained = CurtainMullionProfileHelper.ChainAndOrientCurveLoop(scrambled);
+            Assert.NotNull(chained);
+            Assert.Equal(4, chained.Count);
+
+            // Chained loop must be strictly closed head-to-tail and pass ParseAndValidateMullionProfile!
+            var roundtripDef = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["profile_curves"] = CurtainMullionProfileHelper.CurvesToIrList(chained)
+            };
+            var validated = CurtainMullionProfileHelper.ParseAndValidateMullionProfile(roundtripDef);
+            Assert.True(validated.IsValid, validated.ValidationError);
+            Assert.Contains(validated.Curves, c => c.Type == "arc" && Math.Abs(c.Mid[1] - 65.0) < 0.01);
+            Assert.InRange(validated.WidthMm, 49.9, 50.1);
+            Assert.InRange(validated.DepthMm, 124.5, 125.5);
+
+            // Full circle split into two semicircular 3-point arcs
+            var circleArcs = CurtainMullionProfileHelper.SplitFullCircleToTwoArcs(10.0, -5.0, 30.0);
+            Assert.Equal(2, circleArcs.Count);
+            var circleChained = CurtainMullionProfileHelper.ChainAndOrientCurveLoop(circleArcs);
+            Assert.NotNull(circleChained);
+            var circleSpec = CurtainMullionProfileHelper.ParseAndValidateMullionProfile(
+                new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["profile_curves"] = CurtainMullionProfileHelper.CurvesToIrList(circleChained)
+                });
+            Assert.True(circleSpec.IsValid, circleSpec.ValidationError);
+            Assert.InRange(circleSpec.WidthMm, 59.5, 60.5);
+            Assert.InRange(circleSpec.DepthMm, 59.5, 60.5);
+            Assert.InRange(circleSpec.AreaMm2, Math.PI * 900.0 * 0.97, Math.PI * 900.0 * 1.03);
+        }
+
+        [Fact]
+        public void PlanMullionOrientation_ResetsClearedMirrorAndRotationBackToTypeDefaultAndOverridesAbsoluteAngle()
+        {
+            // Previously mirrored (via FacingFlipped) and rotated to 90 deg on a type with angle_deg=15:
+            // clearing the override (desiredRotationDeg: null, desiredMirrored: false) resets both!
+            var resetPlan = CurtainMullionProfileHelper.PlanMullionOrientation(
+                desiredRotationDeg: null,
+                desiredMirrored: false,
+                canFlipWorkPlane: true,
+                canFlipFacing: true,
+                canFlipHand: false,
+                isWorkPlaneFlipped: false,
+                isFacingFlipped: true,
+                isHandFlipped: false,
+                hasWritableAngleParam: true,
+                currentAngleDeg: 90.0,
+                typeAngleDeg: 15.0);
+            Assert.False(resetPlan.FlipWorkPlane);
+            Assert.True(resetPlan.FlipFacing, "must flip back the axis that was actually flipped");
+            Assert.Equal(15.0, resetPlan.SetAngleDeg);
+            Assert.Null(resetPlan.Diagnostic);
+
+            // Explicit absolute rotation_deg=0.0 overrides typeAngleDeg=45.0 cleanly
+            var zeroOverride = CurtainMullionProfileHelper.PlanMullionOrientation(
+                desiredRotationDeg: 0.0,
+                desiredMirrored: false,
+                canFlipWorkPlane: false,
+                canFlipFacing: false,
+                canFlipHand: false,
+                isWorkPlaneFlipped: false,
+                isFacingFlipped: false,
+                isHandFlipped: false,
+                hasWritableAngleParam: true,
+                currentAngleDeg: 45.0,
+                typeAngleDeg: 45.0);
+            Assert.Equal(0.0, zeroOverride.SetAngleDeg);
+            Assert.Null(zeroOverride.Diagnostic);
+
+            // ResolveMullionSegmentOverrides preserves explicit rotation_deg: 0.0
+            var specZero = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["mullion_types"] = new List<object>
+                {
+                    new Dictionary<string, object>
+                    {
+                        ["column"] = 0,
+                        ["row"] = 0,
+                        ["side"] = "left",
+                        ["type"] = "Mullion_Angled",
+                        ["rotation_deg"] = 0.0
+                    }
+                }
+            };
+            var resolved = CurtainFidelityHelper.ResolveMullionSegmentOverrides(specZero, colCount: 1, rowCount: 1);
+            Assert.Equal(0.0, resolved[(false, 0, 0)].RotationDeg);
+        }
     }
 }

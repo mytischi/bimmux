@@ -659,7 +659,8 @@ pub fn curtain_parts(el: &Value, catalog: &CurtainCatalog, scale: f64) -> Option
         let p = axis[line];
         let is_first = line == 0;
         let is_last = line == axis.len() - 1;
-        let total_angle = b.angle_deg + seg_rot.unwrap_or(0.0);
+        // Canonical IR contract: per-segment rotation_deg is an absolute angle overriding the type's angle_deg.
+        let total_angle = seg_rot.unwrap_or(b.angle_deg);
         let ox = b.offset_x_mm;
         let oy = b.offset_y_mm;
 
@@ -1294,5 +1295,74 @@ mod tests {
         };
         assert!(left_top_avg_u < 30.0, "unmirrored L tall leg sits on left side (avg u ~20): {left_top_avg_u}");
         assert!(right_top_avg_u > 90.0, "mirrored L tall leg sits on right side (avg u ~100): {right_top_avg_u}");
+    }
+
+    #[test]
+    fn segment_rotation_deg_overrides_type_angle_deg_absolutely_without_double_counting() {
+        let d = json!({
+            "system_types": [
+                {
+                    "kind": "wall",
+                    "name": "CW_Angle",
+                    "curtain": {
+                        "panel": "Panel_Glass",
+                        "mullions": {
+                            "left": "Mullion_Angled",
+                            "right": "Mullion_Angled",
+                            "bottom": "Mullion_Angled",
+                            "top": "Mullion_Angled",
+                            "vertical": "Mullion_Angled",
+                            "horizontal": "Mullion_Angled"
+                        }
+                    }
+                },
+                {
+                    "kind": "mullion",
+                    "name": "Mullion_Angled",
+                    "width_mm": 50,
+                    "depth_mm": 150,
+                    "angle_deg": 45.0
+                },
+                { "kind": "curtain_panel", "name": "Panel_Glass", "thickness_mm": 24 }
+            ],
+            "elements": [
+                {
+                    "sync_key": "cw/angle",
+                    "kind": "wall",
+                    "type_name": "CW_Angle",
+                    "curtain": {
+                        "columns": [1200, 1200],
+                        "rows": [3000],
+                        "mullion_types": [
+                            { "column": 1, "row": 0, "side": "left", "type": "Mullion_Angled", "rotation_deg": 90.0 },
+                            { "column": 1, "row": 0, "side": "right", "type": "Mullion_Angled", "rotation_deg": 0.0 }
+                        ]
+                    }
+                }
+            ]
+        });
+
+        let cat = CurtainCatalog::from_doc(&d);
+        let parts = curtain_parts(&d["elements"][0], &cat, 1.0).unwrap();
+        let verts: Vec<_> = parts
+            .iter()
+            .filter(|p| !p.is_panel && p.max[2] - p.min[2] > 2000.0)
+            .collect();
+        assert_eq!(verts.len(), 3);
+
+        // Left border keeps type angle_deg=45 deg: U and V extents are both (50+150)/sqrt(2) ~= 141.42 mm.
+        let left = verts.iter().find(|p| p.min[0] < 10.0).unwrap();
+        let expected_45 = (50.0 + 150.0) / std::f64::consts::SQRT_2;
+        assert!((left.max[0] - left.min[0] - expected_45).abs() < 0.5, "type 45 deg extent: {left:?}");
+
+        // Interior line overrides to absolute 90 deg (NOT 45+90=135 deg!): U-extent=150 mm, V-extent=50 mm.
+        let mid = verts.iter().find(|p| p.min[0] > 900.0 && p.max[0] < 1500.0).unwrap();
+        assert!((mid.max[0] - mid.min[0] - 150.0).abs() < 0.5, "absolute 90 deg must not add type 45 deg: {mid:?}");
+        assert!((mid.max[1] - mid.min[1] - 50.0).abs() < 0.5, "absolute 90 deg depth extent: {mid:?}");
+
+        // Right border overrides to absolute 0 deg: U-extent=50 mm, V-extent=150 mm.
+        let right = verts.iter().find(|p| p.min[0] > 2000.0).unwrap();
+        assert!((right.max[0] - right.min[0] - 50.0).abs() < 0.5, "absolute 0 deg overrides type 45 deg: {right:?}");
+        assert!((right.max[1] - right.min[1] - 150.0).abs() < 0.5, "absolute 0 deg depth extent: {right:?}");
     }
 }

@@ -303,13 +303,17 @@ struct PartOverride {
     mirrored: bool,
 }
 
-fn read_rotation_deg(v: &Value) -> Option<f64> {
+fn read_rotation_deg_opt(v: &Value) -> Option<f64> {
     v.get("rotation_deg")
         .or_else(|| v.get("angle_deg"))
         .or_else(|| v.get("angle"))
         .and_then(Value::as_f64)
-        .filter(|a| a.is_finite() && a.abs() > SAME)
+        .filter(|a| a.is_finite())
         .map(round)
+}
+
+fn read_rotation_deg(v: &Value) -> Option<f64> {
+    read_rotation_deg_opt(v).filter(|a| a.abs() > SAME)
 }
 
 fn read_mirrored(v: &Value) -> bool {
@@ -463,11 +467,12 @@ fn absorb_ends(spans: &mut Vec<Span>, too_small: impl Fn(&Span, bool, bool) -> b
     }
 }
 
-/// A mullion type as the pattern names it, with its width.
+/// A mullion type as the pattern names it, with its width and default profile rotation angle.
 #[derive(Clone, Debug, PartialEq)]
 struct Bar {
     name: String,
     width: f64,
+    angle_deg: f64,
 }
 
 #[derive(Clone, Debug)]
@@ -694,7 +699,7 @@ impl CurtainTypes {
                     }
                     out.push(def);
                 }
-                let b = Bar { name: ir_name, width };
+                let b = Bar { name: ir_name, width, angle_deg: angle_deg.unwrap_or(0.0) };
                 mullion_bars.insert(name, b.clone());
                 Some(b)
             };
@@ -857,7 +862,7 @@ impl CurtainTypes {
                     at,
                     PartOverride {
                         kind,
-                        rotation_deg: read_rotation_deg(p),
+                        rotation_deg: read_rotation_deg_opt(p),
                         mirrored: read_mirrored(p),
                     },
                 );
@@ -881,7 +886,7 @@ impl CurtainTypes {
             let Some(obj) = entry.as_object() else {
                 return (None, None, false);
             };
-            let rot = read_rotation_deg(entry);
+            let rot = read_rotation_deg_opt(entry);
             let mir = read_mirrored(entry);
             let bar = if let Some(raw_name) = obj.get("type").and_then(Value::as_str) {
                 let resolved = self.resolve(raw_name);
@@ -895,7 +900,7 @@ impl CurtainTypes {
             t.layout
                 .get("borders")
                 .and_then(|b| b.get(side))
-                .map(|entry| (read_rotation_deg(entry), read_mirrored(entry)))
+                .map(|entry| (read_rotation_deg_opt(entry), read_mirrored(entry)))
                 .unwrap_or((None, false))
         };
 
@@ -955,8 +960,9 @@ impl CurtainTypes {
                 match actual {
                     Some(bar) => {
                         *cell = bar.width;
+                        let effective_rot = seg_rot.filter(|r| (*r - bar.angle_deg).abs() > SAME);
                         let type_differs = default_bar.as_ref().map(|d| d.name.as_str()) != Some(bar.name.as_str());
-                        if type_differs || seg_rot.is_some() || seg_mir {
+                        if type_differs || effective_rot.is_some() || seg_mir {
                             let (column, side) = if i == nc { (nc - 1, "right") } else { (i, "left") };
                             let mut item = json!({
                                 "column": column,
@@ -964,7 +970,7 @@ impl CurtainTypes {
                                 "side": side,
                                 "type": bar.name
                             });
-                            if let Some(rot) = seg_rot {
+                            if let Some(rot) = effective_rot {
                                 item["rotation_deg"] = json!(rot);
                             }
                             if seg_mir {
@@ -1033,8 +1039,9 @@ impl CurtainTypes {
                 match actual {
                     Some(bar) => {
                         *cell = bar.width;
+                        let effective_rot = seg_rot.filter(|r| (*r - bar.angle_deg).abs() > SAME);
                         let type_differs = default_bar.as_ref().map(|d| d.name.as_str()) != Some(bar.name.as_str());
-                        if type_differs || seg_rot.is_some() || seg_mir {
+                        if type_differs || effective_rot.is_some() || seg_mir {
                             let (row, side) = if j == nr { (nr - 1, "top") } else { (j, "bottom") };
                             let mut item = json!({
                                 "column": c,
@@ -1042,7 +1049,7 @@ impl CurtainTypes {
                                 "side": side,
                                 "type": bar.name
                             });
-                            if let Some(rot) = seg_rot {
+                            if let Some(rot) = effective_rot {
                                 item["rotation_deg"] = json!(rot);
                             }
                             if seg_mir {

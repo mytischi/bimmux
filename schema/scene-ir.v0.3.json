@@ -881,7 +881,7 @@
                       },
                       "rotation_deg": {
                         "type": "number",
-                        "description": "Optional per-segment mullion profile rotation angle in degrees."
+                        "description": "Optional absolute per-segment mullion profile rotation angle in degrees (overrides the mullion system type's angle_deg when specified)."
                       },
                       "mirrored": {
                         "type": "boolean",

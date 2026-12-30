@@ -474,26 +474,164 @@ namespace Bimmux.RevitDaemon
             if (irMullionDef == null)
                 return new TypeDiffEvaluation { Action = ExistingTypeAction.NoChange };
 
-            double? expWidth = TryReadOptionalDouble(irMullionDef, "width_mm");
-            if (expWidth.HasValue && actual.WidthMm.HasValue &&
-                Math.Abs(actual.WidthMm.Value - expWidth.Value) > DimensionTolMm)
-            {
-                diffs.Add(string.Format(
-                    CultureInfo.InvariantCulture,
-                    "width: Revit={0:F1} mm vs IR={1:F1} mm",
-                    actual.WidthMm.Value,
-                    expWidth.Value));
-            }
+            bool actualHasCustomProfile =
+                !string.IsNullOrWhiteSpace(actual.ProfileFamilyName) ||
+                (actual.ProfileCurves != null && actual.ProfileCurves.Count > 0) ||
+                (actual.ProfilePolygon != null && actual.ProfilePolygon.Count >= 3);
+            bool irHasCustomProfile = CurtainMullionProfileHelper.HasIncomingCustomProfile(irMullionDef);
+            double? expOffsetX = TryReadOptionalDouble(irMullionDef, "offset_x_mm");
 
-            double? expDepth = TryReadOptionalDouble(irMullionDef, "depth_mm");
-            if (expDepth.HasValue && actual.DepthMm.HasValue &&
-                Math.Abs(actual.DepthMm.Value - expDepth.Value) > DimensionTolMm)
+            if (actualHasCustomProfile && irHasCustomProfile)
             {
-                diffs.Add(string.Format(
-                    CultureInfo.InvariantCulture,
-                    "depth: Revit={0:F1} mm vs IR={1:F1} mm",
-                    actual.DepthMm.Value,
-                    expDepth.Value));
+                var expectedSpec = CurtainMullionProfileHelper.ParseAndValidateMullionProfile(
+                    irMullionDef,
+                    shiftXMm: expOffsetX ?? 0.0);
+                bool hasActualGeom = (actual.ProfileCurves != null && actual.ProfileCurves.Count >= 2) ||
+                                     (actual.ProfilePolygon != null && actual.ProfilePolygon.Count >= 3);
+                if (hasActualGeom && expectedSpec.IsValid)
+                {
+                    if (!CurtainMullionProfileHelper.ProfilesMatch(
+                            actual.ProfileCurves,
+                            actual.ProfilePolygon,
+                            expectedSpec,
+                            DimensionTolMm,
+                            out string profileDiffReason))
+                    {
+                        diffs.Add($"profile: {profileDiffReason}");
+                    }
+                }
+                else
+                {
+                    // Fallback when actual Revit profile geometry could not be extracted: compare profile extents/offset_x if known.
+                    double? expWidth = TryReadOptionalDouble(irMullionDef, "width_mm")
+                        ?? (expectedSpec.IsValid ? (double?)expectedSpec.WidthMm : null);
+                    if (expWidth.HasValue && actual.WidthMm.HasValue &&
+                        Math.Abs(actual.WidthMm.Value - expWidth.Value) > DimensionTolMm)
+                    {
+                        diffs.Add(string.Format(
+                            CultureInfo.InvariantCulture,
+                            "width: Revit={0:F1} mm vs IR={1:F1} mm",
+                            actual.WidthMm.Value,
+                            expWidth.Value));
+                    }
+                    double? expDepth = TryReadOptionalDouble(irMullionDef, "depth_mm")
+                        ?? (expectedSpec.IsValid ? (double?)expectedSpec.DepthMm : null);
+                    if (expDepth.HasValue && actual.DepthMm.HasValue &&
+                        Math.Abs(actual.DepthMm.Value - expDepth.Value) > DimensionTolMm)
+                    {
+                        diffs.Add(string.Format(
+                            CultureInfo.InvariantCulture,
+                            "depth: Revit={0:F1} mm vs IR={1:F1} mm",
+                            actual.DepthMm.Value,
+                            expDepth.Value));
+                    }
+                    if (expOffsetX.HasValue && actual.OffsetXMm.HasValue &&
+                        Math.Abs(actual.OffsetXMm.Value - expOffsetX.Value) > DimensionTolMm)
+                    {
+                        diffs.Add(string.Format(
+                            CultureInfo.InvariantCulture,
+                            "offset_x: Revit={0:F1} mm vs IR={1:F1} mm",
+                            actual.OffsetXMm.Value,
+                            expOffsetX.Value));
+                    }
+                }
+            }
+            else if (actualHasCustomProfile && !irHasCustomProfile)
+            {
+                double? expWidth = TryReadOptionalDouble(irMullionDef, "width_mm");
+                if (expWidth.HasValue && actual.WidthMm.HasValue &&
+                    Math.Abs(actual.WidthMm.Value - expWidth.Value) > DimensionTolMm)
+                {
+                    diffs.Add(string.Format(
+                        CultureInfo.InvariantCulture,
+                        "width: Revit={0:F1} mm vs IR={1:F1} mm",
+                        actual.WidthMm.Value,
+                        expWidth.Value));
+                }
+
+                double? expDepth = TryReadOptionalDouble(irMullionDef, "depth_mm");
+                if (expDepth.HasValue && actual.DepthMm.HasValue &&
+                    Math.Abs(actual.DepthMm.Value - expDepth.Value) > DimensionTolMm)
+                {
+                    diffs.Add(string.Format(
+                        CultureInfo.InvariantCulture,
+                        "depth: Revit={0:F1} mm vs IR={1:F1} mm",
+                        actual.DepthMm.Value,
+                        expDepth.Value));
+                }
+
+                // Shifted rectangular IR mullion that uses a baked custom profile family (|offset_x| >= width/2):
+                // compare against the shifted-rectangle profile geometry so updates are detected and unchanged types stay idempotent.
+                if (expOffsetX.HasValue && Math.Abs(expOffsetX.Value) > 0.05 &&
+                    expWidth.HasValue && expDepth.HasValue &&
+                    !CurtainMullionProfileHelper.TryComputeRectangularHalfWidthsMm(expWidth.Value, expOffsetX.Value, out _, out _))
+                {
+                    var expectedShifted = CurtainMullionProfileHelper.BuildShiftedRectangleProfile(
+                        expWidth.Value, expDepth.Value, expOffsetX.Value);
+                    bool hasActualGeom = (actual.ProfileCurves != null && actual.ProfileCurves.Count >= 2) ||
+                                         (actual.ProfilePolygon != null && actual.ProfilePolygon.Count >= 3);
+                    if (hasActualGeom && expectedShifted.IsValid &&
+                        !CurtainMullionProfileHelper.ProfilesMatch(
+                            actual.ProfileCurves,
+                            actual.ProfilePolygon,
+                            expectedShifted,
+                            DimensionTolMm,
+                            out string profileDiffReason))
+                    {
+                        diffs.Add($"profile: {profileDiffReason}");
+                    }
+                }
+                else if (expOffsetX.HasValue && actual.OffsetXMm.HasValue &&
+                    Math.Abs(actual.OffsetXMm.Value - expOffsetX.Value) > DimensionTolMm)
+                {
+                    diffs.Add(string.Format(
+                        CultureInfo.InvariantCulture,
+                        "offset_x: Revit={0:F1} mm vs IR={1:F1} mm",
+                        actual.OffsetXMm.Value,
+                        expOffsetX.Value));
+                }
+            }
+            else
+            {
+                double? expWidth = TryReadOptionalDouble(irMullionDef, "width_mm");
+                if (expWidth.HasValue && actual.WidthMm.HasValue &&
+                    Math.Abs(actual.WidthMm.Value - expWidth.Value) > DimensionTolMm)
+                {
+                    diffs.Add(string.Format(
+                        CultureInfo.InvariantCulture,
+                        "width: Revit={0:F1} mm vs IR={1:F1} mm",
+                        actual.WidthMm.Value,
+                        expWidth.Value));
+                }
+
+                double? expDepth = TryReadOptionalDouble(irMullionDef, "depth_mm");
+                if (expDepth.HasValue && actual.DepthMm.HasValue &&
+                    Math.Abs(actual.DepthMm.Value - expDepth.Value) > DimensionTolMm)
+                {
+                    diffs.Add(string.Format(
+                        CultureInfo.InvariantCulture,
+                        "depth: Revit={0:F1} mm vs IR={1:F1} mm",
+                        actual.DepthMm.Value,
+                        expDepth.Value));
+                }
+
+                if (expOffsetX.HasValue)
+                {
+                    double actOffsetX = actual.OffsetXMm ?? 0.0;
+                    if (Math.Abs(actOffsetX - expOffsetX.Value) > DimensionTolMm)
+                    {
+                        diffs.Add(string.Format(
+                            CultureInfo.InvariantCulture,
+                            "offset_x: Revit={0:F1} mm vs IR={1:F1} mm",
+                            actOffsetX,
+                            expOffsetX.Value));
+                    }
+                }
+
+                if (irHasCustomProfile)
+                {
+                    diffs.Add("profile: Revit uses rectangular profile vs IR custom profile");
+                }
             }
 
             double? expOffsetY = TryReadOptionalDouble(irMullionDef, "offset_y_mm", "offset_mm");
@@ -508,20 +646,6 @@ namespace Bimmux.RevitDaemon
                     expOffsetY.Value));
             }
 
-            double? expOffsetX = TryReadOptionalDouble(irMullionDef, "offset_x_mm");
-            if (expOffsetX.HasValue)
-            {
-                double actOffsetX = actual.OffsetXMm ?? 0.0;
-                if (Math.Abs(actOffsetX - expOffsetX.Value) > DimensionTolMm)
-                {
-                    diffs.Add(string.Format(
-                        CultureInfo.InvariantCulture,
-                        "offset_x: Revit={0:F1} mm vs IR={1:F1} mm",
-                        actOffsetX,
-                        expOffsetX.Value));
-                }
-            }
-
             double? expAngle = TryReadOptionalDouble(irMullionDef, "angle_deg");
             if (expAngle.HasValue)
             {
@@ -534,12 +658,6 @@ namespace Bimmux.RevitDaemon
                         actAngle,
                         expAngle.Value));
                 }
-            }
-
-            if (CurtainMullionProfileHelper.HasIncomingCustomProfile(irMullionDef) &&
-                string.IsNullOrWhiteSpace(actual.ProfileFamilyName))
-            {
-                diffs.Add("profile: Revit uses rectangular profile vs IR custom profile");
             }
 
             string expMat = NormalizeName(JsonCodec.GetString(irMullionDef, "material"));
@@ -1071,8 +1189,6 @@ namespace Bimmux.RevitDaemon
                     continue;
                 }
                 double? rotDeg = CurtainTypeDiffHelper.TryReadOptionalDouble(item, "rotation_deg");
-                if (rotDeg.HasValue && Math.Abs(rotDeg.Value) < 1e-4)
-                    rotDeg = null;
                 bool mirrored = item.TryGetValue("mirrored", out var mObj) && mObj is bool mb && mb;
                 result[(horiz, lineIdx, segIdx)] = new MullionSegmentOverride
                 {
@@ -1242,7 +1358,7 @@ namespace Bimmux.RevitDaemon
                 {
                     if (!string.IsNullOrWhiteSpace(m.MullionTypeName))
                     {
-                        double? cleanRot = m.RotationDeg.HasValue && Math.Abs(m.RotationDeg.Value) > 0.05
+                        double? cleanRot = m.RotationDeg.HasValue
                             ? (double?)Math.Round(m.RotationDeg.Value, 2)
                             : null;
                         presentMap[(m.Horizontal, m.LineIndex, m.SegmentIndex)] = new MullionSegmentOverride
@@ -1396,7 +1512,7 @@ namespace Bimmux.RevitDaemon
                             ["side"] = x.Side,
                             ["type"] = x.Type
                         };
-                        if (x.RotationDeg.HasValue && Math.Abs(x.RotationDeg.Value) > 0.05)
+                        if (x.RotationDeg.HasValue)
                             item["rotation_deg"] = Math.Round(x.RotationDeg.Value, 2);
                         if (x.Mirrored)
                             item["mirrored"] = true;
@@ -2209,6 +2325,282 @@ namespace Bimmux.RevitDaemon
             return "bimmux_MullionProfile_" + clean;
         }
 
+        /// <summary>
+        /// Splits a full 2D circle into two closed semicircular 3-point arcs (CCW).
+        /// </summary>
+        internal static List<MullionProfileCurve2d> SplitFullCircleToTwoArcs(double centerU, double centerV, double radiusMm)
+        {
+            if (double.IsNaN(centerU) || double.IsInfinity(centerU) ||
+                double.IsNaN(centerV) || double.IsInfinity(centerV) ||
+                double.IsNaN(radiusMm) || double.IsInfinity(radiusMm) ||
+                radiusMm < MinSegmentLenMm)
+            {
+                return new List<MullionProfileCurve2d>();
+            }
+            return new List<MullionProfileCurve2d>(2)
+            {
+                new MullionProfileCurve2d
+                {
+                    Type = "arc",
+                    Start = new[] { Math.Round(centerU + radiusMm, 3), Math.Round(centerV, 3) },
+                    Mid = new[] { Math.Round(centerU, 3), Math.Round(centerV + radiusMm, 3) },
+                    End = new[] { Math.Round(centerU - radiusMm, 3), Math.Round(centerV, 3) }
+                },
+                new MullionProfileCurve2d
+                {
+                    Type = "arc",
+                    Start = new[] { Math.Round(centerU - radiusMm, 3), Math.Round(centerV, 3) },
+                    Mid = new[] { Math.Round(centerU, 3), Math.Round(centerV - radiusMm, 3) },
+                    End = new[] { Math.Round(centerU + radiusMm, 3), Math.Round(centerV, 3) }
+                }
+            };
+        }
+
+        private static MullionProfileCurve2d CloneCurve(MullionProfileCurve2d c, bool reverse)
+        {
+            var s = reverse ? c.End : c.Start;
+            var e = reverse ? c.Start : c.End;
+            return new MullionProfileCurve2d
+            {
+                Type = c.Type,
+                Start = new[] { s[0], s[1] },
+                Mid = c.Mid != null ? new[] { c.Mid[0], c.Mid[1] } : null,
+                End = new[] { e[0], e[1] }
+            };
+        }
+
+        /// <summary>
+        /// Chains unordered, arbitrarily directed 2D line/arc segments into a closed, head-to-tail,
+        /// CCW-oriented curve loop starting deterministically at the lexicographically smallest vertex.
+        /// Returns null when the segments cannot form a closed loop within <paramref name="tolMm"/>.
+        /// </summary>
+        internal static List<MullionProfileCurve2d> ChainAndOrientCurveLoop(
+            IReadOnlyList<MullionProfileCurve2d> rawCurves,
+            double tolMm = ClosureTolMm)
+        {
+            if (rawCurves == null || rawCurves.Count < 2)
+                return null;
+
+            var usable = new List<MullionProfileCurve2d>(rawCurves.Count);
+            foreach (var c in rawCurves)
+            {
+                if (c?.Start == null || c.End == null || c.Start.Length < 2 || c.End.Length < 2)
+                    continue;
+                if (Dist2(c.Start, c.End) < MinSegmentLenMm)
+                    continue;
+                usable.Add(CloneCurve(c, reverse: false));
+            }
+            if (usable.Count < 2)
+                return null;
+
+            var used = new bool[usable.Count];
+            var ordered = new List<MullionProfileCurve2d>(usable.Count) { usable[0] };
+            used[0] = true;
+
+            for (int step = 1; step < usable.Count; step++)
+            {
+                var curEnd = ordered[ordered.Count - 1].End;
+                int bestIdx = -1;
+                bool bestRev = false;
+                double bestDist = double.MaxValue;
+                for (int i = 0; i < usable.Count; i++)
+                {
+                    if (used[i]) continue;
+                    double ds = Dist2(curEnd, usable[i].Start);
+                    if (ds < bestDist)
+                    {
+                        bestDist = ds;
+                        bestIdx = i;
+                        bestRev = false;
+                    }
+                    double de = Dist2(curEnd, usable[i].End);
+                    if (de < bestDist)
+                    {
+                        bestDist = de;
+                        bestIdx = i;
+                        bestRev = true;
+                    }
+                }
+                if (bestIdx < 0 || bestDist > tolMm)
+                    return null;
+
+                used[bestIdx] = true;
+                var next = CloneCurve(usable[bestIdx], bestRev);
+                if (bestDist > 1e-6)
+                    next.Start = new[] { curEnd[0], curEnd[1] };
+                ordered.Add(next);
+            }
+
+            double closeGap = Dist2(ordered[ordered.Count - 1].End, ordered[0].Start);
+            if (closeGap > tolMm)
+                return null;
+            if (closeGap > 1e-6)
+                ordered[ordered.Count - 1].End = new[] { ordered[0].Start[0], ordered[0].Start[1] };
+
+            // Ensure consistent CCW orientation (positive signed area).
+            var poly = TessellateCurvesToPolygon(ordered);
+            if (poly.Count < 3)
+                return null;
+            double area2 = 0.0;
+            for (int i = 0; i < poly.Count; i++)
+            {
+                var a = poly[i];
+                var b = poly[(i + 1) % poly.Count];
+                area2 += a[0] * b[1] - b[0] * a[1];
+            }
+            if (Math.Abs(area2) * 0.5 < MinProfileAreaMm2)
+                return null;
+            if (area2 < 0.0)
+            {
+                var reversed = new List<MullionProfileCurve2d>(ordered.Count);
+                for (int i = ordered.Count - 1; i >= 0; i--)
+                    reversed.Add(CloneCurve(ordered[i], reverse: true));
+                ordered = reversed;
+            }
+
+            // Canonical rotation: start at the curve whose Start has minimum (u, v).
+            int startIdx = 0;
+            for (int i = 1; i < ordered.Count; i++)
+            {
+                var a = ordered[i].Start;
+                var b = ordered[startIdx].Start;
+                if (a[0] < b[0] - 1e-4 || (Math.Abs(a[0] - b[0]) <= 1e-4 && a[1] < b[1] - 1e-4))
+                    startIdx = i;
+            }
+            if (startIdx > 0)
+            {
+                var rotated = new List<MullionProfileCurve2d>(ordered.Count);
+                for (int i = 0; i < ordered.Count; i++)
+                    rotated.Add(ordered[(startIdx + i) % ordered.Count]);
+                ordered = rotated;
+            }
+
+            return ordered;
+        }
+
+        /// <summary>
+        /// Compares an existing custom Revit profile against an expected (already offset_x-shifted) IR profile.
+        /// Invariant to cyclic start vertex and loop winding while catching shape, arc, and offset_x edits.
+        /// </summary>
+        internal static bool ProfilesMatch(
+            IReadOnlyList<MullionProfileCurve2d> actualCurves,
+            IReadOnlyList<double[]> actualPoly,
+            MullionProfileSpec expected,
+            double tolMm,
+            out string diffReason)
+        {
+            diffReason = null;
+            if (expected == null || !expected.IsValid)
+                return true;
+
+            var actPoly = (actualPoly != null && actualPoly.Count >= 3)
+                ? actualPoly
+                : TessellateCurvesToPolygon(actualCurves);
+            if (actPoly == null || actPoly.Count < 3)
+            {
+                diffReason = "Revit profile has no valid closed geometry vs IR custom profile";
+                return false;
+            }
+
+            double actMinU = double.MaxValue, actMaxU = double.MinValue;
+            double actMinV = double.MaxValue, actMaxV = double.MinValue;
+            double actArea2 = 0.0;
+            for (int i = 0; i < actPoly.Count; i++)
+            {
+                var a = actPoly[i];
+                var b = actPoly[(i + 1) % actPoly.Count];
+                actArea2 += a[0] * b[1] - b[0] * a[1];
+                if (a[0] < actMinU) actMinU = a[0];
+                if (a[0] > actMaxU) actMaxU = a[0];
+                if (a[1] < actMinV) actMinV = a[1];
+                if (a[1] > actMaxV) actMaxV = a[1];
+            }
+            double actArea = Math.Abs(actArea2) * 0.5;
+
+            if (Math.Abs(actMinU - expected.MinU) > tolMm ||
+                Math.Abs(actMaxU - expected.MaxU) > tolMm ||
+                Math.Abs(actMinV - expected.MinV) > tolMm ||
+                Math.Abs(actMaxV - expected.MaxV) > tolMm)
+            {
+                diffReason = string.Format(
+                    CultureInfo.InvariantCulture,
+                    "profile bounds differ: Revit=[{0:F1}..{1:F1}, {2:F1}..{3:F1}] mm vs IR=[{4:F1}..{5:F1}, {6:F1}..{7:F1}] mm",
+                    actMinU, actMaxU, actMinV, actMaxV, expected.MinU, expected.MaxU, expected.MinV, expected.MaxV);
+                return false;
+            }
+
+            double areaTol = Math.Max(2.0, expected.AreaMm2 * 0.01);
+            if (Math.Abs(actArea - expected.AreaMm2) > areaTol)
+            {
+                diffReason = string.Format(
+                    CultureInfo.InvariantCulture,
+                    "profile area differs: Revit={0:F1} mm^2 vs IR={1:F1} mm^2",
+                    actArea, expected.AreaMm2);
+                return false;
+            }
+
+            if (actualCurves != null && actualCurves.Count > 0 && expected.Curves != null && expected.Curves.Count > 0)
+            {
+                bool actHasArc = actualCurves.Any(c => string.Equals(c.Type, "arc", StringComparison.OrdinalIgnoreCase));
+                bool expHasArc = expected.Curves.Any(c => string.Equals(c.Type, "arc", StringComparison.OrdinalIgnoreCase));
+                if (actHasArc != expHasArc)
+                {
+                    diffReason = actHasArc
+                        ? "Revit profile has arc segments vs IR straight polygon profile"
+                        : "Revit profile has only straight segments vs IR arc profile";
+                    return false;
+                }
+            }
+
+            double maxDist = Math.Max(
+                MaxVertexToPolygonEdgeDist(actPoly, expected.Polygon),
+                MaxVertexToPolygonEdgeDist(expected.Polygon, actPoly));
+            if (maxDist > tolMm)
+            {
+                diffReason = string.Format(
+                    CultureInfo.InvariantCulture,
+                    "profile contour deviates by {0:F1} mm (tolerance {1:F1} mm)",
+                    maxDist, tolMm);
+                return false;
+            }
+
+            return true;
+        }
+
+        private static double MaxVertexToPolygonEdgeDist(IReadOnlyList<double[]> pts, IReadOnlyList<double[]> poly)
+        {
+            double worst = 0.0;
+            for (int i = 0; i < pts.Count; i++)
+            {
+                var p = pts[i];
+                double best = double.MaxValue;
+                for (int j = 0; j < poly.Count; j++)
+                {
+                    double d = PointToSegmentDist2(p, poly[j], poly[(j + 1) % poly.Count]);
+                    if (d < best) best = d;
+                }
+                if (best > worst) worst = best;
+            }
+            return worst;
+        }
+
+        private static double PointToSegmentDist2(double[] p, double[] a, double[] b)
+        {
+            double abx = b[0] - a[0];
+            double aby = b[1] - a[1];
+            double lenSq = abx * abx + aby * aby;
+            if (lenSq < 1e-12)
+                return Dist2(p, a);
+            double t = ((p[0] - a[0]) * abx + (p[1] - a[1]) * aby) / lenSq;
+            if (t < 0.0) t = 0.0;
+            else if (t > 1.0) t = 1.0;
+            double px = a[0] + t * abx;
+            double py = a[1] + t * aby;
+            double dx = p[0] - px;
+            double dy = p[1] - py;
+            return Math.Sqrt(dx * dx + dy * dy);
+        }
+
         internal static MullionOrientationPlan PlanMullionOrientation(
             double? desiredRotationDeg,
             bool desiredMirrored,
@@ -2219,7 +2611,8 @@ namespace Bimmux.RevitDaemon
             bool isFacingFlipped,
             bool isHandFlipped,
             bool hasWritableAngleParam,
-            double? currentAngleDeg)
+            double? currentAngleDeg,
+            double typeAngleDeg = 0.0)
         {
             var plan = new MullionOrientationPlan();
             var issues = new List<string>();
@@ -2227,37 +2620,57 @@ namespace Bimmux.RevitDaemon
             bool currentlyMirrored = isWorkPlaneFlipped || isFacingFlipped || isHandFlipped;
             if (desiredMirrored != currentlyMirrored)
             {
-                if (canFlipWorkPlane)
-                    plan.FlipWorkPlane = true;
-                else if (canFlipFacing)
-                    plan.FlipFacing = true;
-                else if (canFlipHand)
-                    plan.FlipHand = true;
+                if (!desiredMirrored)
+                {
+                    // Reset whichever axis is currently flipped so un-mirroring restores default orientation.
+                    if (isWorkPlaneFlipped && canFlipWorkPlane)
+                        plan.FlipWorkPlane = true;
+                    else if (isFacingFlipped && canFlipFacing)
+                        plan.FlipFacing = true;
+                    else if (isHandFlipped && canFlipHand)
+                        plan.FlipHand = true;
+                    else
+                    {
+                        plan.UnsupportedFlip = true;
+                        issues.Add("Revit Mullion family does not expose a flip control to reset its mirrored state.");
+                    }
+                }
                 else
                 {
-                    plan.UnsupportedFlip = true;
-                    issues.Add("Revit Mullion family does not expose work-plane, facing, or hand flip controls.");
+                    if (canFlipWorkPlane)
+                        plan.FlipWorkPlane = true;
+                    else if (canFlipFacing)
+                        plan.FlipFacing = true;
+                    else if (canFlipHand)
+                        plan.FlipHand = true;
+                    else
+                    {
+                        plan.UnsupportedFlip = true;
+                        issues.Add("Revit Mullion family does not expose work-plane, facing, or hand flip controls.");
+                    }
                 }
             }
 
-            if (desiredRotationDeg.HasValue && !double.IsNaN(desiredRotationDeg.Value) && !double.IsInfinity(desiredRotationDeg.Value))
+            // Canonical contract: rotation_deg is the absolute per-segment profile angle in degrees
+            // (overriding typeAngleDeg when specified; null resets back to typeAngleDeg).
+            double targetAngleDeg = (desiredRotationDeg.HasValue && !double.IsNaN(desiredRotationDeg.Value) && !double.IsInfinity(desiredRotationDeg.Value))
+                ? desiredRotationDeg.Value
+                : typeAngleDeg;
+            double normTarget = NormalizeAngleDeg(targetAngleDeg);
+            double cur = NormalizeAngleDeg(currentAngleDeg ?? typeAngleDeg);
+            if (Math.Abs(NormalizeAngleDeg(normTarget - cur)) > 0.05)
             {
-                double norm = NormalizeAngleDeg(desiredRotationDeg.Value);
-                double cur = NormalizeAngleDeg(currentAngleDeg ?? 0.0);
-                if (Math.Abs(NormalizeAngleDeg(norm - cur)) > 0.05)
+                if (hasWritableAngleParam)
                 {
-                    if (hasWritableAngleParam)
-                    {
-                        plan.SetAngleDeg = norm;
-                    }
-                    else if (Math.Abs(norm) > 0.05)
-                    {
-                        plan.UnsupportedRotation = true;
-                        issues.Add(string.Format(
-                            CultureInfo.InvariantCulture,
-                            "Per-segment rotation ({0:F1} deg) is not writable on this Revit Mullion instance (Angle is type-driven on standard mullions).",
-                            norm));
-                    }
+                    plan.SetAngleDeg = normTarget;
+                }
+                else if (desiredRotationDeg.HasValue)
+                {
+                    plan.UnsupportedRotation = true;
+                    issues.Add(string.Format(
+                        CultureInfo.InvariantCulture,
+                        "Per-segment rotation ({0:F1} deg) is not writable on this Revit Mullion instance (Angle is type-driven on standard mullions).",
+                        normTarget));
                 }
             }
 

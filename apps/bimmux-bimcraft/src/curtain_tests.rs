@@ -420,64 +420,119 @@ fn reads_custom_profile_curves_with_arcs_dual_offsets_and_per_segment_orientatio
         "expected mirrored corner override in mullion_types: {mt:?}"
     );
 
-    // Round-trip write back to BIMCraft via curtain_source
-    let mut out_proj = json!({ "types": {}, "library": {} }).as_object().unwrap().clone();
-    fn fake_mat(_p: &mut Map<String, Value>, _n: &mut u64, name: &str) -> String {
-        format!("mat:{name}")
-    }
-    fn fake_lib(lib: &mut Map<String, Value>, next: &mut u64, kind: &str, name: &str) -> String {
-        for entry in lib.values() {
-            if entry.get("kind").and_then(Value::as_str) == Some(kind)
-                && entry.get("name").and_then(Value::as_str) == Some(name)
+    // End-to-end round-trip through the real BIMCraft writer (`convert_ir_to_bimc_project`)
+    // and reader (`convert_bimc_project`): custom profiles, dual offsets, angle_deg, and orientation.
+    let ir_doc = json!({
+        "schema_version": "0.3",
+        "units": "mm",
+        "levels": [{ "sync_key": "lvl/1", "kind": "level", "name": "Level 1", "elevation": 0.0 }],
+        "materials": [
+            { "name": "Aluminum", "color_rgb": [180, 185, 190] },
+            { "name": "Glass", "color_rgb": [180, 210, 230], "transparency": 70 }
+        ],
+        "system_types": system_types,
+        "elements": [
             {
-                if let Some(g) = entry.get("guid").and_then(Value::as_str) {
-                    return g.to_string();
+                "sync_key": "lvl/1",
+                "kind": "level",
+                "name": "Level 1",
+                "elevation": 0.0
+            },
+            {
+                "sync_key": "cw/corner",
+                "kind": "wall",
+                "type_name": "CW_Corner",
+                "level": "Level 1",
+                "height": 3000.0,
+                "curve": { "type": "line", "start": [0.0, 0.0, 0.0], "end": [2400.0, 0.0, 0.0] },
+                "curtain": {
+                    "columns": [1200.0, 1200.0],
+                    "rows": [3000.0],
+                    "mullion_types": [
+                        {
+                            "column": 1,
+                            "row": 0,
+                            "side": "right",
+                            "type": "Mullion_L_Profile",
+                            "rotation_deg": 90.0,
+                            "mirrored": true
+                        },
+                        {
+                            "column": 0,
+                            "row": 0,
+                            "side": "left",
+                            "type": "Mullion_L_Profile",
+                            "rotation_deg": 0.0
+                        }
+                    ]
                 }
             }
-        }
-        *next += 1;
-        let guid = format!("g-{kind}-{name}");
-        lib.insert(next.to_string(), json!({ "guid": guid, "kind": kind, "name": name }));
-        guid
-    }
+        ]
+    });
 
-    let mut next_id = 1u64;
-    curtain_source::apply_mullion_system_types(
-        &mut out_proj,
-        &mut next_id,
-        &system_types,
-        fake_mat,
-        fake_lib,
-    );
-    let written_arc = &out_proj["types"]["mullion"]["Mullion_Bevel_Arc"];
+    let (written_proj, _, _) = crate::bimcraft::convert_ir_to_bimc_project(&ir_doc, None, None)
+        .expect("convert_ir_to_bimc_project must succeed");
+
+    // Verify Pass A in bimcraft.rs wrote custom profiles, dual offsets, and angle_deg directly
+    let written_l = &written_proj["types"]["mullion"]["Mullion_L_Profile"];
+    assert_eq!(written_l["offset_x"], json!(15.0));
+    assert_eq!(written_l["offset_y"], json!(10.0));
+    assert_eq!(written_l["angle"], json!(15.0));
+    assert_eq!(written_l["profile"]["kind"], json!("custom"));
+    assert_eq!(written_l["profile"]["curves"].as_array().unwrap().len(), 6);
+
+    let written_arc = &written_proj["types"]["mullion"]["Mullion_Bevel_Arc"];
     assert_eq!(written_arc["offset_x"], json!(-10.0));
     assert_eq!(written_arc["offset_y"], json!(20.0));
     assert_eq!(written_arc["profile"]["kind"], json!("custom"));
     assert_eq!(written_arc["profile"]["curves"][2]["type"], json!("arc"));
 
-    let ir_wall = json!({
-        "sync_key": "cw/corner",
-        "kind": "wall",
-        "type_name": "CW_Corner",
-        "curtain": plan.spec
-    });
-    let written_edits = curtain_source::restore_edits(
-        &mut out_proj,
-        &mut next_id,
-        &ir_wall,
-        fake_mat,
-        fake_lib,
-    )
-    .unwrap()
-    .expect("synthesized edits");
-    let written_parts = written_edits["parts"].as_array().unwrap();
+    // Read the written BIMCraft project back into IR and verify full round-trip fidelity
+    let roundtrip_ir = crate::bimcraft::convert_bimc_project(&written_proj, None, None, "internal", None, false)
+        .expect("convert_bimc_project must succeed");
+    let rt_st = roundtrip_ir["system_types"].as_array().unwrap();
+    let rt_arc = rt_st
+        .iter()
+        .find(|s| s["kind"] == "mullion" && s["name"] == "Mullion_Bevel_Arc")
+        .expect("round-tripped Mullion_Bevel_Arc");
+    assert_eq!(rt_arc["offset_x_mm"], json!(-10.0));
+    assert_eq!(rt_arc["offset_y_mm"], json!(20.0));
+    assert_eq!(rt_arc["profile_curves"][2]["type"], json!("arc"));
+
+    let rt_l = rt_st
+        .iter()
+        .find(|s| s["kind"] == "mullion" && s["name"] == "Mullion_L_Profile")
+        .expect("round-tripped Mullion_L_Profile");
+    assert_eq!(rt_l["offset_x_mm"], json!(15.0));
+    assert_eq!(rt_l["offset_y_mm"], json!(10.0));
+    assert_eq!(rt_l["angle_deg"], json!(15.0));
+
+    let rt_wall = roundtrip_ir["elements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["kind"] == "wall")
+        .expect("round-tripped curtain wall");
+    let rt_mt = rt_wall["curtain"]["mullion_types"].as_array().unwrap();
     assert!(
-        written_parts.contains(&json!({
-            "at": { "part": "vertical", "column": 2, "row": 0 },
-            "type": "g-type:mullion-Mullion_L_Profile",
+        rt_mt.contains(&json!({
+            "column": 1,
+            "row": 0,
+            "side": "right",
+            "type": "Mullion_L_Profile",
             "rotation_deg": 90.0,
             "mirrored": true
         })),
-        "expected rotation_deg & mirrored preserved on write: {written_parts:?}"
+        "expected mirrored + 90 deg corner mullion after real BIMCraft round-trip: {rt_mt:?}"
+    );
+    assert!(
+        rt_mt.contains(&json!({
+            "column": 0,
+            "row": 0,
+            "side": "left",
+            "type": "Mullion_L_Profile",
+            "rotation_deg": 0.0
+        })),
+        "expected explicit 0 deg override of type angle_deg=15 to survive round-trip: {rt_mt:?}"
     );
 }

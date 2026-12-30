@@ -180,7 +180,6 @@ fn is_custom_profile_def(def: &Value) -> bool {
 
 /// Converts an IR `system_types` entry (`kind: "mullion"`) into a BIMCraft `types.mullion[name]` definition,
 /// preserving custom `profile_curves` / `profile_polygon`, `offset_x_mm`, `offset_y_mm`, and `angle_deg`.
-#[allow(dead_code)]
 pub fn mullion_type_to_bimcraft(st: &Value, mat_ref: &str) -> Value {
     let width = st
         .get("width_mm")
@@ -243,41 +242,6 @@ pub fn mullion_type_to_bimcraft(st: &Value, mat_ref: &str) -> Value {
         out["angle"] = json!(ang);
     }
     out
-}
-
-/// Applies IR `system_types` entries with `kind == "mullion"` onto `project.types.mullion`,
-/// upgrading rectangular stubs with custom `profile_curves`/`profile_polygon`, dual-axis offsets, and `angle_deg`.
-#[allow(dead_code)]
-pub fn apply_mullion_system_types(
-    project: &mut Map<String, Value>,
-    next_id: &mut u64,
-    system_types: &[Value],
-    material: fn(&mut Map<String, Value>, &mut u64, &str) -> String,
-    library_entry: fn(&mut Map<String, Value>, &mut u64, &str, &str) -> String,
-) {
-    for st in system_types {
-        if st.get("kind").and_then(Value::as_str) != Some("mullion") {
-            continue;
-        }
-        let Some(name) = st.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
-            continue;
-        };
-        let mat_ref = st
-            .get("material")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(|m| material(project, next_id, m))
-            .unwrap_or_default();
-        let def = mullion_type_to_bimcraft(st, &mat_ref);
-        if let Some(lib) = ensure_child_map(project, "library") {
-            let _ = library_entry(lib, next_id, "type:mullion", name);
-        }
-        if let Some(types) = ensure_child_map(project, "types") {
-            if let Some(mullions) = ensure_child_map(types, "mullion") {
-                mullions.insert(name.to_string(), def);
-            }
-        }
-    }
 }
 
 /// `part` of a stored source with the GUIDs of the project being written; adds the types it needs.
@@ -437,7 +401,7 @@ fn synthesize_edits_from_ir(
         if let Some(rot) = item
             .get("rotation_deg")
             .and_then(Value::as_f64)
-            .filter(|v| v.is_finite() && v.abs() > 1e-3)
+            .filter(|v| v.is_finite())
         {
             entry["rotation_deg"] = json!(rot);
         }
