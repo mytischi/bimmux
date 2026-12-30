@@ -1093,7 +1093,13 @@ fn convert_ir_wall_profile_to_bimc(
     if ctx.arc_deg.abs() > 1e-4 {
         return Err("curved wall cannot carry a profile in BIMCraft".to_string());
     }
-    if ctx.slant_deg.abs() > 1e-6 {
+    let rec_slant = ctx
+        .rec
+        .get("slant")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.0);
+    if ctx.slant_deg.abs() > 1e-6 || rec_slant.abs() > 1e-6 {
         return Err("slanted wall cannot carry a profile in BIMCraft".to_string());
     }
     if ctx.rec.get("panel_of").is_some_and(|v| !v.is_null()) {
@@ -1254,6 +1260,30 @@ fn base_profile_fits_wall_length(raw_profile: &Value, wall_len: f64) -> bool {
         s_max = s_max.max(s);
     }
     s_min.is_finite() && s_max.is_finite() && s_min.abs() <= 1.0 && (s_max - wall_len).abs() <= 1.0
+}
+
+fn base_profile_incompatibility_reason(
+    base_prof: &Value,
+    arc_deg: f64,
+    slant_deg: f64,
+    is_curtain: bool,
+    bimc_len: f64,
+    rec: &Map<String, Value>,
+) -> Option<&'static str> {
+    if arc_deg.abs() > 1e-4 || slant_deg.abs() > 1e-6 {
+        Some("curved or slanted wall cannot retain --base profile")
+    } else if rec.get("panel_of").is_some_and(|v| !v.is_null()) {
+        Some("curtain panel wall cannot retain --base profile")
+    } else if !is_curtain
+        && (rec.get("attach_top").is_some_and(|v| !v.is_null())
+            || rec.get("attach_base").is_some_and(|v| !v.is_null()))
+    {
+        Some("attached non-curtain wall cannot retain --base profile")
+    } else if !base_profile_fits_wall_length(base_prof, bimc_len) {
+        Some("wall length changed and no longer matches --base profile span")
+    } else {
+        None
+    }
 }
 
 /// Resolve an element's vertical height (mm) from `top_level` + `top_offset` or explicit `height`.
@@ -12592,6 +12622,11 @@ pub fn convert_ir_to_bimc_project_with_options(
                 if slant_deg.abs() > 1e-6 {
                     rec.insert("slant".to_string(), json!(slant_deg));
                 }
+                let effective_slant_deg = rec
+                    .get("slant")
+                    .and_then(Value::as_f64)
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(0.0);
                 if let Some(raw_profile) = el
                     .get("profile")
                     .filter(|v| !v.is_null() && v.as_array().is_none_or(|a| !a.is_empty()))
@@ -12600,7 +12635,7 @@ pub fn convert_ir_to_bimc_project_with_options(
                         start: s,
                         end: e,
                         arc_deg,
-                        slant_deg,
+                        slant_deg: effective_slant_deg,
                         is_curtain,
                         base_z: lvl_elev + base_offset,
                         unit_scale,
@@ -12611,8 +12646,22 @@ pub fn convert_ir_to_bimc_project_with_options(
                             rec.insert("profile".to_string(), json!([loop_pts]));
                         }
                         Err(reason) => {
-                            if arc_deg.abs() > 1e-4 || slant_deg.abs() > 1e-6 {
-                                rec.remove("profile");
+                            if let Some(base_prof) = rec
+                                .get("profile")
+                                .filter(|v| v.as_array().is_some_and(|a| !a.is_empty()))
+                            {
+                                if base_profile_incompatibility_reason(
+                                    base_prof,
+                                    arc_deg,
+                                    effective_slant_deg,
+                                    is_curtain,
+                                    bimc_len,
+                                    &rec,
+                                )
+                                .is_some()
+                                {
+                                    rec.remove("profile");
+                                }
                             }
                             diagnostics.push(json!({
                                 "filter": "bimmux-bimcraft",
@@ -12634,14 +12683,14 @@ pub fn convert_ir_to_bimc_project_with_options(
                     .get("profile")
                     .filter(|v| v.as_array().is_some_and(|a| !a.is_empty()))
                 {
-                    let drop_reason = if arc_deg.abs() > 1e-4 || slant_deg.abs() > 1e-6 {
-                        Some("curved or slanted wall cannot retain --base profile")
-                    } else if !base_profile_fits_wall_length(base_prof, bimc_len) {
-                        Some("wall length changed and no longer matches --base profile span")
-                    } else {
-                        None
-                    };
-                    if let Some(reason) = drop_reason {
+                    if let Some(reason) = base_profile_incompatibility_reason(
+                        base_prof,
+                        arc_deg,
+                        effective_slant_deg,
+                        is_curtain,
+                        bimc_len,
+                        &rec,
+                    ) {
                         rec.remove("profile");
                         diagnostics.push(json!({
                             "filter": "bimmux-bimcraft",

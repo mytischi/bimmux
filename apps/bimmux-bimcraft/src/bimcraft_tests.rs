@@ -7092,3 +7092,148 @@ fn arc226_bimcraft_wall_profile_roundtrip_writeback_and_base_preserve() {
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }
+
+#[test]
+fn arc226_base_writeback_drops_stale_profile_on_resize_and_blocks_profile_on_inherited_slant() {
+    let lvl_guid = "11111111-1111-4111-8111-111111111111";
+    let w_resize_guid = "22222231-1111-4222-8222-222222222231";
+    let w_slanted_guid = "22222232-2222-4222-8222-222222222232";
+    let wt_guid = "33333333-3333-4333-8333-333333333331";
+
+    let base_project = json!({
+        "format": 22,
+        "name": "Wall Profile Base Edge Cases",
+        "uid": 22605,
+        "next_id": 100100,
+        "units": "mm",
+        "materials": {},
+        "families": {},
+        "parameters": {},
+        "types": { "wall": { "W200": { "thickness": 200.0 } } },
+        "library": { "100000": { "kind": "type:wall", "name": "W200", "guid": wt_guid } },
+        "elements": {
+            "100001": { "guid": lvl_guid, "category": "level", "name": "Level 1", "elevation": 0.0 },
+            "100002": {
+                "guid": w_resize_guid,
+                "category": "wall",
+                "type": wt_guid,
+                "level": lvl_guid,
+                "start": [0.0, 0.0],
+                "end": [6000.0, 0.0],
+                "height": 3000.0,
+                "profile": [[[0.0, 0.0], [6000.0, 0.0], [6000.0, 3000.0], [3000.0, 5000.0], [0.0, 3000.0]]]
+            },
+            "100003": {
+                "guid": w_slanted_guid,
+                "category": "wall",
+                "type": wt_guid,
+                "level": lvl_guid,
+                "start": [0.0, 4000.0],
+                "end": [6000.0, 4000.0],
+                "height": 3000.0,
+                "slant": 10.0
+            }
+        }
+    });
+
+    // Read base project into IR, then mutate:
+    // 1. Resize w_resize_guid's curve to 8000 mm while leaving its old [0, 6000] el.profile intact.
+    // 2. Strip bimcraft_slant from w_slanted_guid in IR while giving it a valid single-loop profile.
+    let mut ir = convert_bimc_project(&base_project, None, None, "internal", None, false).unwrap();
+    validate_and_enrich_ir(&mut ir).unwrap();
+
+    let mut resize_sk = String::new();
+    let mut slanted_sk = String::new();
+    for el in ir["elements"].as_array_mut().unwrap() {
+        let g = el
+            .get("extensions")
+            .and_then(|x| x.get("bimcraft_guid"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if g == w_resize_guid {
+            resize_sk = el["sync_key"].as_str().unwrap().to_string();
+            el["curve"]["end"] = json!([8000.0, 0.0, 0.0]);
+        } else if g == w_slanted_guid {
+            slanted_sk = el["sync_key"].as_str().unwrap().to_string();
+            if let Some(ext) = el.get_mut("extensions").and_then(Value::as_object_mut) {
+                ext.remove("bimcraft_slant");
+            }
+            el["profile"] = json!([
+                { "type": "line", "start": [0.0, 4000.0, 0.0], "end": [6000.0, 4000.0, 0.0] },
+                { "type": "line", "start": [6000.0, 4000.0, 0.0], "end": [3000.0, 4000.0, 4500.0] },
+                { "type": "line", "start": [3000.0, 4000.0, 4500.0], "end": [0.0, 4000.0, 0.0] }
+            ]);
+        }
+    }
+    validate_and_enrich_ir(&mut ir).unwrap();
+
+    let res =
+        convert_ir_to_bimc_project_with_diagnostics(&ir, Some(base_project), None).unwrap();
+    let elems = res.project["elements"].as_object().unwrap();
+
+    // Finding 1: stale [0, 6000] --base profile MUST be removed from the resized 8000 mm wall
+    let w_resized = elems.values().find(|e| e["guid"] == w_resize_guid).unwrap();
+    assert!(
+        w_resized.get("profile").is_none(),
+        "stale --base profile must be removed when wall is resized while el.profile fails conversion: {w_resized:#?}"
+    );
+    assert_eq!(w_resized["end"], json!([8000.0, 0.0]));
+
+    // Finding 2: wall with inherited --base slant MUST NOT receive a profile
+    let w_slanted = elems.values().find(|e| e["guid"] == w_slanted_guid).unwrap();
+    assert!(
+        (w_slanted["slant"].as_f64().unwrap() - 10.0).abs() < 1e-6,
+        "inherited --base slant should remain on wall"
+    );
+    assert!(
+        w_slanted.get("profile").is_none(),
+        "wall with inherited --base slant must not get a profile: {w_slanted:#?}"
+    );
+
+    // Both walls must emit structured warnings naming their sync_key
+    let warns: Vec<&Value> = res
+        .diagnostics
+        .iter()
+        .filter(|d| d["level"] == "warn" && d["code"] == "BIMCRAFT_WALL_PROFILE_UNSUPPORTED")
+        .collect();
+    assert_eq!(warns.len(), 2, "expected 2 profile warnings: {warns:#?}");
+    assert!(warns.iter().any(|d| d["metrics"]["sync_key"] == resize_sk));
+    assert!(warns.iter().any(|d| d["metrics"]["sync_key"] == slanted_sk));
+
+    // Verify BIMCraft Model::check accepts the written project cleanly when BIMCRAFT_CLI / PATH provides it
+    let cli = std::env::var_os("BIMCRAFT_CLI")
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_file())
+        .or_else(|| {
+            std::env::var_os("PATH").and_then(|paths| {
+                let names: &[&str] = if cfg!(windows) {
+                    &["bimcraft-cli.exe", "bimcraft-cli"]
+                } else {
+                    &["bimcraft-cli"]
+                };
+                std::env::split_paths(&paths).find_map(|dir| {
+                    names.iter().map(|n| dir.join(n)).find(|cand| cand.is_file())
+                })
+            })
+        });
+    if let Some(cli_path) = cli {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("bimmux_arc226_edge_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let p = tmp_dir.join("base_edge_cases.bimc");
+        std::fs::write(&p, serde_json::to_vec_pretty(&res.project).unwrap()).unwrap();
+        let out = std::process::Command::new(&cli_path)
+            .arg("info")
+            .arg(&p)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "bimcraft-cli info failed (rc={:?}):\nstdout: {}\nstderr: {}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+}
