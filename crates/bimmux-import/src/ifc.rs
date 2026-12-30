@@ -2103,6 +2103,14 @@ pub fn parse_ifc_full(
     //    (e.g. IfcWindow opaque white frame + transparent blue glass) & f64 survey-coordinate reconstruction.
     let mut eligible_products: Vec<(u32, String)> = Vec::with_capacity(product_ids.len());
     for (pid, cls_name) in product_ids {
+        // Openings actively linked via IfcRelVoidsElement are consumed as boolean void cuts
+        // on their host walls/slabs rather than skipped standalone entities.
+        if cls_name == "IfcOpeningElement" && opening_to_host.contains_key(&pid) {
+            if opts.class_filter.is_some_and(|cf| cf.contains(&cls_name)) {
+                eligible_products.push((pid, cls_name));
+            }
+            continue;
+        }
         let keep = if let Some(cf) = opts.class_filter {
             cf.contains(&cls_name)
         } else {
@@ -3401,5 +3409,87 @@ END-ISO-10303-21;
         let wall = els.iter().find(|e| e["name"] == "Wall-01").unwrap();
         assert_eq!(wall["category"], "OST_Walls");
         assert_eq!(wall["extensions"]["ifc_class"], "IfcWall");
+    }
+
+    #[test]
+    fn arc190_consumed_ifc_opening_element_void_is_not_reported_as_skipped() {
+        let ifc_step = r#"ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION(('ViewDefinition [CoordinationView]'),'2;1');
+FILE_NAME('wall_with_opening.ifc','2026-01-01T00:00:00',(''),(''),'bimmux','bimmux','');
+FILE_SCHEMA(('IFC4'));
+ENDSEC;
+DATA;
+#1=IFCPROJECT('0000000000000000000001',$,'OpeningProj',$,$,$,$,(#10),#2);
+#2=IFCUNITASSIGNMENT((#3));
+#3=IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.);
+#10=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-05,#11,$);
+#11=IFCAXIS2PLACEMENT3D(#12,$,$);
+#12=IFCCARTESIANPOINT((0.,0.,0.));
+#20=IFCBUILDINGSTOREY('0000000000000000000020',$,'Level 1',$,$,#21,$,$,.ELEMENT.,0.);
+#21=IFCLOCALPLACEMENT($,#11);
+#25=IFCDIRECTION((0.,0.,1.));
+#30=IFCRECTANGLEPROFILEDEF(.AREA.,$,#31,4000.,200.);
+#31=IFCAXIS2PLACEMENT2D(#32,$);
+#32=IFCCARTESIANPOINT((2000.,0.));
+#34=IFCEXTRUDEDAREASOLID(#30,#11,#25,3000.);
+#35=IFCSHAPEREPRESENTATION(#10,'Body','SweptSolid',(#34));
+#36=IFCPRODUCTDEFINITIONSHAPE($,$,(#35));
+#40=IFCWALL('0000000000000000000040',$,'Wall-With-Void',$,'Wall 200',#21,#36,'W-01',.STANDARD.);
+#41=IFCRELCONTAINEDINSPATIALSTRUCTURE('0000000000000000000041',$,$,$,(#40),#20);
+#50=IFCCARTESIANPOINT((1500.,0.,900.));
+#51=IFCAXIS2PLACEMENT3D(#50,$,$);
+#52=IFCLOCALPLACEMENT(#21,#51);
+#53=IFCRECTANGLEPROFILEDEF(.AREA.,$,#54,1000.,300.);
+#54=IFCAXIS2PLACEMENT2D(#55,$);
+#55=IFCCARTESIANPOINT((500.,0.));
+#56=IFCEXTRUDEDAREASOLID(#53,#11,#25,1200.);
+#57=IFCSHAPEREPRESENTATION(#10,'Body','SweptSolid',(#56));
+#58=IFCPRODUCTDEFINITIONSHAPE($,$,(#57));
+#60=IFCOPENINGELEMENT('0000000000000000000060',$,'Opening-01',$,$,#52,#58,.OPENING.);
+#61=IFCRELVOIDSELEMENT('0000000000000000000061',$,$,$,#40,#60);
+ENDSEC;
+END-ISO-10303-21;
+"#;
+        let tmp = std::env::temp_dir().join(format!(
+            "bimmux_arc190_opening_void_{}.ifc",
+            std::process::id()
+        ));
+        let blobs = std::env::temp_dir().join(format!(
+            "bimmux_arc190_opening_void_blobs_{}",
+            std::process::id()
+        ));
+        fs::write(&tmp, ifc_step).unwrap();
+
+        // 1. Default import (no --classes filter)
+        let res = crate::build_ir_from_file(&crate::ImportFileOptions::for_cockpit(
+            tmp.clone(),
+            blobs.clone(),
+        ))
+        .unwrap();
+        assert_eq!(
+            res.ifc_stats.skipped_count, 0,
+            "consumed IfcOpeningElement must not be counted as skipped: {:?}",
+            res.ifc_stats.skipped_classes
+        );
+        assert!(res.ifc_stats.skipped_classes.is_empty());
+        assert_eq!(res.extra_meta["skipped_count"], 0);
+        assert!(
+            res.ir_doc.get("diagnostics").is_none(),
+            "must not emit IFC_SKIPPED_CLASSES diagnostic for consumed opening: {:?}",
+            res.ir_doc.get("diagnostics")
+        );
+
+        // 2. With --classes IfcWall (consumed opening still not reported as skipped)
+        let mut opts_filtered = crate::ImportFileOptions::for_cockpit(tmp.clone(), blobs);
+        opts_filtered.classes = Some("IfcWall".to_string());
+        let res_filtered = crate::build_ir_from_file(&opts_filtered).unwrap();
+        let _ = fs::remove_file(&tmp);
+        assert_eq!(
+            res_filtered.ifc_stats.skipped_count, 0,
+            "consumed IfcOpeningElement must not be counted as skipped under --classes: {:?}",
+            res_filtered.ifc_stats.skipped_classes
+        );
+        assert!(res_filtered.ir_doc.get("diagnostics").is_none());
     }
 }

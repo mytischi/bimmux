@@ -301,10 +301,12 @@ fn map_category_to_role(cat: &str) -> Option<&'static str> {
 }
 
 /// Resolve a `ClashBody` to a canonical structural/architectural gap role across native IR `kind`s,
-/// IFC class names (`IfcWall`, `IfcSlab`, `IfcColumn`, `IfcRoof`, `IfcCovering`, `IfcDoor`,
-/// `IfcWindow`, `IfcCurtainWall`, `IfcPlate`, `IfcMember`, `IfcBeam`, ...), and Revit `OST_*`
-/// categories. Unrecognized generic/proxy elements (such as `IfcBuildingElementProxy` with
-/// `OST_GenericModel`) fall back to `body.kind.as_str()`.
+/// explicit `ifc_class` (`extensions.ifc_class` / `extensions.ifc.class`), IFC class tokens in
+/// `category`/`sync_key`, and Revit `OST_*` categories.
+///
+/// When `body.ifc_class` is explicitly populated, it takes precedence and an unmapped IFC class
+/// (such as `IfcBuildingElementProxy`) will NOT be overridden by free-text `name` or fallback
+/// categories.
 pub fn effective_gap_role(body: &ClashBody) -> &str {
     match body.kind.trim() {
         "wall" => return "wall",
@@ -328,17 +330,25 @@ pub fn effective_gap_role(body: &ClashBody) -> &str {
         }
     }
 
-    // Generic containers (`direct_shape`, `component_family`, `component`, `mesh`,
-    // `family_instance`, etc.): prefer explicit IFC class tokens (more specific than `OST_*`,
-    // e.g. `IfcCurtainWall` vs `OST_Walls`, `IfcPlate`/`IfcMember` vs `OST_StructuralFraming`),
-    // then fall back to Revit `OST_*` category mapping.
+    // Explicit `extensions.ifc_class` / `extensions.ifc.class` is authoritative when present:
+    // map known IFC classes directly and keep unmapped classes (e.g. `IfcBuildingElementProxy`)
+    // unrecognized so free-text names or generic categories cannot misclassify them.
+    let explicit_ifc = body.ifc_class.trim();
+    if !explicit_ifc.is_empty() {
+        if let Some(role) = map_ifc_class_to_role(explicit_ifc) {
+            return role;
+        }
+        return body.kind.as_str();
+    }
+
+    // Fallback when `ifc_class` metadata was not attached: prefer explicit IFC class tokens in
+    // `category` or `sync_key` (more specific than `OST_*`, e.g. `IfcCurtainWall` vs `OST_Walls`,
+    // `IfcPlate`/`IfcMember` vs `OST_StructuralFraming`), then Revit `OST_*` category mapping.
+    // Free-text `body.name` is intentionally not scanned to avoid false positives on proxies.
     if let Some(role) = map_ifc_class_to_role(&body.category) {
         return role;
     }
     if let Some(role) = extract_ifc_class_role(&body.sync_key) {
-        return role;
-    }
-    if let Some(role) = extract_ifc_class_role(&body.name) {
         return role;
     }
     if let Some(role) = map_category_to_role(&body.category) {
@@ -361,6 +371,10 @@ fn is_frame_or_insert(b: &ClashBody) -> bool {
         return true;
     }
     if matches!(role, "wall" | "column") || is_slab_kind(role) {
+        return false;
+    }
+    // An explicit unmapped IFC class (e.g. `IfcBuildingElementProxy`) must not be promoted by name.
+    if !b.ifc_class.trim().is_empty() {
         return false;
     }
     if b.host_sync_key.is_some() && b.kind == "family_instance" {
@@ -491,6 +505,37 @@ fn classify_default_pair(a: &ClashBody, b: &ClashBody) -> Option<(&'static str, 
     }
 
     None
+}
+
+fn rule_has_distinct_pair(rule: &ClashRule, bodies: &[ClashBody]) -> bool {
+    let mut first_a_id: Option<&str> = None;
+    let mut second_a_id: Option<&str> = None;
+    let mut first_b_id: Option<&str> = None;
+    let mut second_b_id: Option<&str> = None;
+
+    for b in bodies {
+        let id = b.id.as_str();
+        if rule.set_a.matches(b) {
+            match first_a_id {
+                None => first_a_id = Some(id),
+                Some(prev) if prev != id && second_a_id.is_none() => second_a_id = Some(id),
+                _ => {}
+            }
+        }
+        if rule.set_b.matches(b) {
+            match first_b_id {
+                None => first_b_id = Some(id),
+                Some(prev) if prev != id && second_b_id.is_none() => second_b_id = Some(id),
+                _ => {}
+            }
+        }
+        if let (Some(a1), Some(b1)) = (first_a_id, first_b_id) {
+            if a1 != b1 || second_a_id.is_some() || second_b_id.is_some() {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn has_eligible_default_roles(bodies: &[ClashBody]) -> bool {
@@ -928,10 +973,9 @@ pub fn run_gap_detection(
 
     let has_eligible_roles = if !gap_include_rules.is_empty() {
         bodies.len() >= 2
-            && gap_include_rules.iter().any(|r| {
-                bodies.iter().any(|b| r.set_a.matches(b))
-                    && bodies.iter().any(|b| r.set_b.matches(b))
-            })
+            && gap_include_rules
+                .iter()
+                .any(|r| rule_has_distinct_pair(r, bodies))
     } else {
         has_eligible_default_roles(bodies)
     };
@@ -1557,5 +1601,167 @@ mod tests {
             "human output must not claim 0 gaps found when not checked: {}",
             human
         );
+    }
+
+    #[test]
+    fn arc190_effective_gap_role_uses_extensions_ifc_class_and_ignores_proxy_free_text_name() {
+        // 1. Custom non-`ifc:*` sync_keys with normal names resolved via extensions.ifc_class / extensions.ifc.class:
+        //    - IfcWall with OST_GenericModel -> "wall"
+        //    - IfcSlab with OST_GenericModel -> "floor"
+        //    - IfcCurtainWall with OST_Walls -> "curtain_wall"
+        //    - IfcPlate with OST_StructuralFraming -> "curtain_panel"
+        let doc = json!({
+            "schema_version": "0.1",
+            "units": "mm",
+            "elements": [
+                {
+                    "kind": "direct_shape",
+                    "sync_key": "custom/slab_top",
+                    "name": "Deck-01",
+                    "category": "OST_GenericModel",
+                    "level": "Level 2",
+                    "extensions": { "ifc": { "class": "IfcSlab" } },
+                    "mesh": box_mesh_json([0.0, -500.0, 2800.0], [4000.0, 500.0, 3000.0])
+                },
+                {
+                    "kind": "direct_shape",
+                    "sync_key": "custom/wall_generic",
+                    "name": "Partition-01",
+                    "category": "OST_GenericModel",
+                    "level": "Level 1",
+                    "extensions": { "ifc_class": "IfcWall" },
+                    "mesh": box_mesh_json([0.0, -100.0, 0.0], [4000.0, 100.0, 2650.0])
+                },
+                {
+                    "kind": "direct_shape",
+                    "sync_key": "custom/cw_01",
+                    "name": "Glazing-01",
+                    "category": "OST_Walls",
+                    "level": "Level 1",
+                    "extensions": { "ifc_class": "IfcCurtainWall" },
+                    "mesh": box_mesh_json([6000.0, -50.0, 0.0], [8000.0, 50.0, 2650.0])
+                },
+                {
+                    "kind": "direct_shape",
+                    "sync_key": "custom/plate_01",
+                    "name": "Panel-01",
+                    "category": "OST_StructuralFraming",
+                    "level": "Level 1",
+                    "extensions": { "ifc_class": "IfcPlate" },
+                    "mesh": box_mesh_json([9000.0, -25.0, 0.0], [10000.0, 25.0, 2650.0])
+                }
+            ]
+        });
+
+        let bodies = bodies_from_ir(&doc, "test");
+        let role_of = |sk: &str| {
+            bodies
+                .iter()
+                .find(|b| b.sync_key == sk)
+                .map(effective_gap_role)
+                .unwrap()
+        };
+        assert_eq!(role_of("custom/slab_top"), "floor");
+        assert_eq!(role_of("custom/wall_generic"), "wall");
+        assert_eq!(role_of("custom/cw_01"), "curtain_wall");
+        assert_eq!(role_of("custom/plate_01"), "curtain_panel");
+
+        let rep = run_gap_detection(
+            &bodies,
+            &ClashMatrixConfig::default(),
+            &GapSearchOptions::default(),
+        );
+        assert!(rep.gaps_checked);
+        assert_eq!(rep.gaps_status, "checked");
+        assert_eq!(rep.gaps.len(), 1);
+        assert_eq!(rep.gaps[0].gap_kind, "top_to_slab");
+        assert!((rep.gaps[0].gap_mm - 150.0).abs() < 0.5);
+
+        // 2. IfcBuildingElementProxy with misleading free-text name ("Mockup IfcWall", "Mockup IfcSlab")
+        //    must remain unrecognized -> not_checked!
+        let proxy_doc = json!({
+            "schema_version": "0.1",
+            "units": "mm",
+            "elements": [
+                {
+                    "kind": "direct_shape",
+                    "sync_key": "custom/proxy_1",
+                    "name": "Mockup IfcWall",
+                    "category": "OST_GenericModel",
+                    "level": "Level 1",
+                    "extensions": { "ifc_class": "IfcBuildingElementProxy" },
+                    "mesh": box_mesh_json([0.0, -100.0, 0.0], [4000.0, 100.0, 2650.0])
+                },
+                {
+                    "kind": "direct_shape",
+                    "sync_key": "custom/proxy_2",
+                    "name": "Mockup IfcSlab",
+                    "category": "OST_GenericModel",
+                    "level": "Level 1",
+                    "extensions": { "ifc_class": "IfcBuildingElementProxy" },
+                    "mesh": box_mesh_json([0.0, -500.0, 2800.0], [4000.0, 500.0, 3000.0])
+                }
+            ]
+        });
+
+        let proxy_bodies = bodies_from_ir(&proxy_doc, "test");
+        assert_eq!(effective_gap_role(&proxy_bodies[0]), "direct_shape");
+        assert_eq!(effective_gap_role(&proxy_bodies[1]), "direct_shape");
+        let proxy_rep = run_gap_detection(
+            &proxy_bodies,
+            &ClashMatrixConfig::default(),
+            &GapSearchOptions::default(),
+        );
+        assert!(!proxy_rep.gaps_checked);
+        assert_eq!(proxy_rep.gaps_status, "not_checked");
+        assert_eq!(proxy_rep.gaps_checked_pairs, 0);
+        assert!(!proxy_rep.ok);
+    }
+
+    #[test]
+    fn arc190_custom_gap_rule_requires_two_distinct_bodies() {
+        let doc = json!({
+            "schema_version": "0.3",
+            "units": "mm",
+            "elements": [
+                { "kind": "level", "sync_key": "lvl/1", "name": "Level 1", "elevation": 0.0 },
+                {
+                    "kind": "wall", "sync_key": "wall/only_one", "level": "Level 1",
+                    "thickness_mm": 200.0, "height": 3000.0,
+                    "curve": { "type": "line", "start": [0.0, 0.0, 0.0], "end": [4000.0, 0.0, 0.0] }
+                },
+                {
+                    "kind": "direct_shape", "sync_key": "proxy/1", "name": "Proxy-1",
+                    "category": "OST_GenericModel", "level": "Level 1",
+                    "extensions": { "ifc_class": "IfcBuildingElementProxy" },
+                    "mesh": box_mesh_json([0.0, 150.0, 0.0], [1000.0, 350.0, 1000.0])
+                }
+            ]
+        });
+        let bodies = bodies_from_ir(&doc, "test");
+        let cfg = ClashMatrixConfig {
+            rules: vec![ClashRule {
+                name: "wall_vs_wall".into(),
+                mode: "gap".into(),
+                tolerance_mm: 2.0,
+                clearance_mm: 400.0,
+                severity: None,
+                set_a: SetFilter {
+                    kinds: vec!["wall".into()],
+                    ..Default::default()
+                },
+                set_b: SetFilter {
+                    kinds: vec!["wall".into()],
+                    ..Default::default()
+                },
+            }],
+            ..ClashMatrixConfig::default()
+        };
+
+        let rep = run_gap_detection(&bodies, &cfg, &GapSearchOptions::default());
+        assert!(!rep.gaps_checked);
+        assert_eq!(rep.gaps_status, "not_checked");
+        assert_eq!(rep.gaps_checked_pairs, 0);
+        assert!(!rep.ok);
     }
 }

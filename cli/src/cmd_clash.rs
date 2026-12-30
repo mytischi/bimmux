@@ -330,7 +330,7 @@ pub fn run_clash(cli: &Cli, c: &ClashArgs, json_mode: bool) -> Result<u8, CliErr
         } else {
             clash::print_gap_human(&report);
         }
-        if c.fail_on_clash && report.summary.total_gaps > 0 {
+        if c.fail_on_clash && !report.ok {
             return Ok(EXIT_VALIDATION_OR_DIFF);
         }
         return Ok(EXIT_OK);
@@ -582,5 +582,80 @@ END-ISO-10303-21;
         assert!(clash::gaps::format_gap_human(&rep_proxy)
             .to_ascii_lowercase()
             .contains("not checked"));
+    }
+
+    #[test]
+    fn arc190_cli_gaps_fail_on_clash_returns_exit_2_when_not_checked() {
+        use clap::Parser;
+
+        let ifc_proxy_only = r#"ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION(('ViewDefinition [CoordinationView]'),'2;1');
+FILE_NAME('proxy_exit.ifc','2026-01-01T00:00:00',(''),(''),'bimmux','bimmux','');
+FILE_SCHEMA(('IFC4'));
+ENDSEC;
+DATA;
+#1=IFCPROJECT('0000000000000000000001',$,'ProxyProj',$,$,$,$,(#10),#2);
+#2=IFCUNITASSIGNMENT((#3));
+#3=IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.);
+#10=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-05,#11,$);
+#11=IFCAXIS2PLACEMENT3D(#12,$,$);
+#12=IFCCARTESIANPOINT((0.,0.,0.));
+#20=IFCBUILDINGSTOREY('0000000000000000000020',$,'Level 1',$,$,#21,$,$,.ELEMENT.,0.);
+#21=IFCLOCALPLACEMENT($,#11);
+#25=IFCDIRECTION((0.,0.,1.));
+#30=IFCRECTANGLEPROFILEDEF(.AREA.,$,#31,1000.,1000.);
+#31=IFCAXIS2PLACEMENT2D(#32,$);
+#32=IFCCARTESIANPOINT((500.,500.));
+#34=IFCEXTRUDEDAREASOLID(#30,#11,#25,1000.);
+#35=IFCSHAPEREPRESENTATION(#10,'Body','SweptSolid',(#34));
+#36=IFCPRODUCTDEFINITIONSHAPE($,$,(#35));
+#40=IFCBUILDINGELEMENTPROXY('0000000000000000000040',$,'ProxyA',$,$,#21,#36,'P-1',.ELEMENT.);
+#50=IFCCARTESIANPOINT((0.,0.,1100.));
+#51=IFCAXIS2PLACEMENT3D(#50,$,$);
+#53=IFCEXTRUDEDAREASOLID(#30,#51,#25,1000.);
+#54=IFCSHAPEREPRESENTATION(#10,'Body','SweptSolid',(#53));
+#55=IFCPRODUCTDEFINITIONSHAPE($,$,(#54));
+#60=IFCBUILDINGELEMENTPROXY('0000000000000000000060',$,'ProxyB',$,$,#21,#55,'P-2',.ELEMENT.);
+#70=IFCRELCONTAINEDINSPATIALSTRUCTURE('0000000000000000000070',$,$,$,(#40,#60),#20);
+ENDSEC;
+END-ISO-10303-21;
+"#;
+        let tmp_proxy = std::env::temp_dir().join(format!(
+            "bimmux_arc190_proxy_exit_{}.ifc",
+            std::process::id()
+        ));
+        fs::write(&tmp_proxy, ifc_proxy_only).unwrap();
+        let path_str = tmp_proxy.to_string_lossy().to_string();
+
+        let cli_fail = Cli::try_parse_from([
+            "bimmux",
+            "--json",
+            "clash",
+            &path_str,
+            "--gaps",
+            "--fail-on-clash",
+        ])
+        .unwrap();
+        let code_fail = match &cli_fail.command {
+            crate::cli_args::Commands::Clash(args) => run_clash(&cli_fail, args, true).unwrap(),
+            _ => panic!("expected clash command"),
+        };
+        assert_eq!(
+            code_fail, EXIT_VALIDATION_OR_DIFF,
+            "--gaps --fail-on-clash must exit 2 when gaps_status is not_checked"
+        );
+
+        let cli_no_fail =
+            Cli::try_parse_from(["bimmux", "--json", "clash", &path_str, "--gaps"]).unwrap();
+        let code_no_fail = match &cli_no_fail.command {
+            crate::cli_args::Commands::Clash(args) => run_clash(&cli_no_fail, args, true).unwrap(),
+            _ => panic!("expected clash command"),
+        };
+        let _ = fs::remove_file(&tmp_proxy);
+        assert_eq!(
+            code_no_fail, EXIT_OK,
+            "--gaps without --fail-on-clash must still exit 0"
+        );
     }
 }
