@@ -102,6 +102,7 @@ fn detects_containment_clearance_and_respects_joined() {
                 element_id: None,
                 unique_id: id.into(),
                 ifc_guid: id.into(),
+                ifc_class: String::new(),
                 name: id.into(),
                 kind: kind.into(),
                 category: "OST_GenericModel".into(),

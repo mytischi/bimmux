@@ -63,16 +63,23 @@ pub fn decode_ifc_bytes(raw: Vec<u8>) -> String {
 
 fn ifc_category_for(cls_name: &str) -> &'static str {
     match cls_name {
-        "IfcWall" | "IfcWallStandardCase" | "IfcCurtainWall" => "OST_Walls",
-        "IfcSlab" => "OST_Floors",
+        "IfcWall" | "IfcWallStandardCase" | "IfcWallElementedCase" | "IfcCurtainWall" => {
+            "OST_Walls"
+        }
+        "IfcSlab" | "IfcSlabStandardCase" | "IfcSlabElementedCase" => "OST_Floors",
         "IfcRoof" => "OST_Roofs",
-        "IfcColumn" => "OST_Columns",
-        "IfcBeam" | "IfcMember" | "IfcPlate" => "OST_StructuralFraming",
+        "IfcColumn" | "IfcColumnStandardCase" => "OST_Columns",
+        "IfcBeam"
+        | "IfcBeamStandardCase"
+        | "IfcMember"
+        | "IfcMemberStandardCase"
+        | "IfcPlate"
+        | "IfcPlateStandardCase" => "OST_StructuralFraming",
         "IfcFooting" | "IfcPile" => "OST_StructuralFoundation",
-        "IfcWindow" => "OST_Windows",
-        "IfcDoor" => "OST_Doors",
+        "IfcWindow" | "IfcWindowStandardCase" => "OST_Windows",
+        "IfcDoor" | "IfcDoorStandardCase" => "OST_Doors",
         "IfcStair" | "IfcStairFlight" => "OST_Stairs",
-        "IfcRamp" => "OST_Ramps",
+        "IfcRamp" | "IfcRampFlight" => "OST_Ramps",
         "IfcRailing" => "OST_StairsRailing",
         "IfcCovering" => "OST_Ceilings",
         "IfcSpace" => "OST_Rooms",
@@ -1075,7 +1082,7 @@ fn xy_loop_to_ir_curve_loop(
     segs
 }
 
-/// Summary statistics from [`parse_ifc`], including counts of skipped elements without geometry.
+/// Summary statistics from [`parse_ifc`], including counts of skipped elements by IFC class.
 #[derive(Debug, Clone, Default)]
 pub struct IfcParseStats {
     pub total_products: usize,
@@ -1084,11 +1091,18 @@ pub struct IfcParseStats {
     pub exported_levels: usize,
     pub skipped_no_geometry: usize,
     pub skipped_mesh_failed: usize,
+    pub skipped_count: usize,
+    pub skipped_classes: BTreeMap<String, usize>,
 }
 
 impl IfcParseStats {
     pub fn skipped_without_geometry(&self) -> usize {
         self.skipped_no_geometry + self.skipped_mesh_failed
+    }
+
+    fn record_skipped(&mut self, cls_name: &str) {
+        *self.skipped_classes.entry(cls_name.to_string()).or_insert(0) += 1;
+        self.skipped_count += 1;
     }
 }
 
@@ -1240,6 +1254,7 @@ pub fn parse_ifc_full(
     let mut mat_rep_ids: Vec<u32> = Vec::new();
     let mut georef_candidates: Vec<(u32, IfcType)> = Vec::new();
     let mut product_ids: Vec<(u32, String)> = Vec::new();
+    let mut scan_skipped_classes: BTreeMap<String, usize> = BTreeMap::new();
 
     let mut scanner = EntityScanner::new(&content);
     while let Some((id, type_name, _, _)) = scanner.next_entity() {
@@ -1275,6 +1290,13 @@ pub fn parse_ifc_full(
             _ => {
                 if has_geometry_by_name(type_name) {
                     product_ids.push((id, ifc_type.name().to_string()));
+                } else if ifc_type.is_subtype_of(IfcType::IfcProduct) {
+                    // Non-meshed IFC product subtypes (e.g. IfcExternalSpatialElement,
+                    // IfcFacility, IfcFacilityPart, IfcSpatialElement) are not imported into IR;
+                    // record them explicitly instead of silently dropping them.
+                    *scan_skipped_classes
+                        .entry(ifc_type.name().to_string())
+                        .or_insert(0) += 1;
                 }
             }
         }
@@ -1698,6 +1720,10 @@ pub fn parse_ifc_full(
     };
 
     let mut ifc_stats = IfcParseStats::default();
+    for (cls, cnt) in scan_skipped_classes {
+        *ifc_stats.skipped_classes.entry(cls).or_insert(0) += cnt;
+        ifc_stats.skipped_count += cnt;
+    }
     let mut class_counts: BTreeMap<String, usize> = BTreeMap::new();
 
     // 1. Optional IR 'level' elements from IfcBuildingStorey
@@ -1712,6 +1738,7 @@ pub fn parse_ifc_full(
                     "ifc_guid": st.global_id,
                     "elevation": round4(st.elev_out),
                     "extensions": {
+                        "ifc_class": "IfcBuildingStorey",
                         "ifc": {
                             "global_id": st.global_id,
                             "class": "IfcBuildingStorey",
@@ -1797,9 +1824,15 @@ pub fn parse_ifc_full(
         .class_filter
         .map(|cf| cf.contains("IfcSpace"))
         .unwrap_or(true);
+    if !include_spaces {
+        for _ in &space_ids {
+            ifc_stats.record_skipped("IfcSpace");
+        }
+    }
     if include_spaces {
         for sp_id in space_ids {
             let Ok(ent) = decoder.decode_by_id(sp_id) else {
+                ifc_stats.record_skipped("IfcSpace");
                 continue;
             };
             let gid = ent
@@ -2052,7 +2085,13 @@ pub fn parse_ifc_full(
                 el.insert("volume_m3".into(), json!(round4(v)));
             }
             el.insert("parameters".into(), Value::Object(revit_params));
-            el.insert("extensions".into(), json!({ "ifc": Value::Object(ifc_ext) }));
+            el.insert(
+                "extensions".into(),
+                json!({
+                    "ifc_class": "IfcSpace",
+                    "ifc": Value::Object(ifc_ext),
+                }),
+            );
 
             *class_counts.entry("IfcSpace".to_string()).or_insert(0) += 1;
             ifc_stats.exported_spaces += 1;
@@ -2062,16 +2101,27 @@ pub fn parse_ifc_full(
 
     // 3. Geometric products -> parallel multi-core tessellation with per-submesh material preservation
     //    (e.g. IfcWindow opaque white frame + transparent blue glass) & f64 survey-coordinate reconstruction.
-    let eligible_products: Vec<(u32, String)> = product_ids
-        .into_iter()
-        .filter(|(_, cls_name)| {
-            if let Some(cf) = opts.class_filter {
-                cf.contains(cls_name)
-            } else {
-                !is_skipped_by_default(cls_name)
+    let mut eligible_products: Vec<(u32, String)> = Vec::with_capacity(product_ids.len());
+    for (pid, cls_name) in product_ids {
+        // Openings actively linked via IfcRelVoidsElement are consumed as boolean void cuts
+        // on their host walls/slabs rather than skipped standalone entities.
+        if cls_name == "IfcOpeningElement" && opening_to_host.contains_key(&pid) {
+            if opts.class_filter.is_some_and(|cf| cf.contains(&cls_name)) {
+                eligible_products.push((pid, cls_name));
             }
-        })
-        .collect();
+            continue;
+        }
+        let keep = if let Some(cf) = opts.class_filter {
+            cf.contains(&cls_name)
+        } else {
+            !is_skipped_by_default(&cls_name)
+        };
+        if keep {
+            eligible_products.push((pid, cls_name));
+        } else {
+            ifc_stats.record_skipped(&cls_name);
+        }
+    }
 
     struct TessellatedProduct {
         pid: u32,
@@ -2086,9 +2136,9 @@ pub fn parse_ifc_full(
     }
 
     enum ProductTaskOutcome {
-        DecodeFailed,
-        NoGeometry,
-        MeshFailed,
+        DecodeFailed(String),
+        NoGeometry(String),
+        MeshFailed(String),
         Built(Box<TessellatedProduct>),
     }
 
@@ -2107,11 +2157,11 @@ pub fn parse_ifc_full(
             |(w_decoder, w_router), (pid_ref, cls_name)| {
                 let pid = *pid_ref;
                 let Ok(ent) = w_decoder.decode_by_id(pid) else {
-                    return ProductTaskOutcome::DecodeFailed;
+                    return ProductTaskOutcome::DecodeFailed(cls_name.clone());
                 };
                 // Representation attribute is index 6 on IfcProduct
                 if ent.get_ref(6).is_none() {
-                    return ProductTaskOutcome::NoGeometry;
+                    return ProductTaskOutcome::NoGeometry(cls_name.clone());
                 }
 
                 let styled_res = if void_index.contains_key(&pid) {
@@ -2128,7 +2178,7 @@ pub fn parse_ifc_full(
                     )
                 };
                 let Ok(styled) = styled_res else {
-                    return ProductTaskOutcome::MeshFailed;
+                    return ProductTaskOutcome::MeshFailed(cls_name.clone());
                 };
                 let ids_are_materials = styled.ids_are_materials();
 
@@ -2257,7 +2307,7 @@ pub fn parse_ifc_full(
                 }
 
                 let Some(summary) = summarize_parts_mm(&parts) else {
-                    return ProductTaskOutcome::MeshFailed;
+                    return ProductTaskOutcome::MeshFailed(cls_name.clone());
                 };
 
                 // Keep element-level color_rgb unset on partially-styled windows so unstyled glass
@@ -2312,15 +2362,20 @@ pub fn parse_ifc_full(
 
     for outcome in outcomes {
         let built = match outcome {
-            ProductTaskOutcome::DecodeFailed => continue,
-            ProductTaskOutcome::NoGeometry => {
-                ifc_stats.total_products += 1;
-                ifc_stats.skipped_no_geometry += 1;
+            ProductTaskOutcome::DecodeFailed(cls_name) => {
+                ifc_stats.record_skipped(&cls_name);
                 continue;
             }
-            ProductTaskOutcome::MeshFailed => {
+            ProductTaskOutcome::NoGeometry(cls_name) => {
+                ifc_stats.total_products += 1;
+                ifc_stats.skipped_no_geometry += 1;
+                ifc_stats.record_skipped(&cls_name);
+                continue;
+            }
+            ProductTaskOutcome::MeshFailed(cls_name) => {
                 ifc_stats.total_products += 1;
                 ifc_stats.skipped_mesh_failed += 1;
+                ifc_stats.record_skipped(&cls_name);
                 continue;
             }
             ProductTaskOutcome::Built(b) => {
@@ -2432,7 +2487,13 @@ pub fn parse_ifc_full(
         }
 
         el.insert("parameters".into(), Value::Object(revit_params));
-        el.insert("extensions".into(), json!({ "ifc": Value::Object(ifc_ext) }));
+        el.insert(
+            "extensions".into(),
+            json!({
+                "ifc_class": cls_name,
+                "ifc": Value::Object(ifc_ext),
+            }),
+        );
 
         if let Some(ref mut pmap) = prebuilt_map {
             for p in &built.parts {
@@ -2545,6 +2606,8 @@ pub fn parse_ifc_full(
         "storeys": storeys_list.len(),
         "classes": class_counts,
         "skipped_without_geometry": ifc_stats.skipped_without_geometry(),
+        "skipped_count": ifc_stats.skipped_count,
+        "skipped_classes": &ifc_stats.skipped_classes,
         "basepoint": &basepoint,
     });
     Ok(IfcParseOutput {
@@ -3263,5 +3326,170 @@ END-ISO-10303-21;
             "IfcSpace compiled prism must contain triangles: {:?}",
             meshes
         );
+    }
+
+    #[test]
+    fn arc190_reports_skipped_ifc_external_spatial_element_and_unmeshed_products() {
+        let ifc_step = r#"ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION(('ViewDefinition [CoordinationView]'),'2;1');
+FILE_NAME('skipped_classes.ifc','2026-01-01T00:00:00',(''),(''),'bimmux','bimmux','');
+FILE_SCHEMA(('IFC4'));
+ENDSEC;
+DATA;
+#1=IFCPROJECT('0000000000000000000001',$,'SkipProj',$,$,$,$,(#10),#2);
+#2=IFCUNITASSIGNMENT((#3));
+#3=IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.);
+#10=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-05,#11,$);
+#11=IFCAXIS2PLACEMENT3D(#12,$,$);
+#12=IFCCARTESIANPOINT((0.,0.,0.));
+#20=IFCBUILDINGSTOREY('0000000000000000000020',$,'Level 1',$,$,#21,$,$,.ELEMENT.,0.);
+#21=IFCLOCALPLACEMENT($,#11);
+#30=IFCRECTANGLEPROFILEDEF(.AREA.,$,#31,4000.,200.);
+#31=IFCAXIS2PLACEMENT2D(#32,$);
+#32=IFCCARTESIANPOINT((2000.,0.));
+#33=IFCDIRECTION((0.,0.,1.));
+#34=IFCEXTRUDEDAREASOLID(#30,#11,#33,3000.);
+#35=IFCSHAPEREPRESENTATION(#10,'Body','SweptSolid',(#34));
+#36=IFCPRODUCTDEFINITIONSHAPE($,$,(#35));
+#40=IFCWALL('0000000000000000000040',$,'Wall-01',$,'Wall 200',#21,#36,'W-01',.STANDARD.);
+#41=IFCRELCONTAINEDINSPATIALSTRUCTURE('0000000000000000000041',$,$,$,(#40),#20);
+#50=IFCEXTERNALSPATIALELEMENT('0000000000000000000050',$,'ExtZone-01',$,$,#21,$,'External Zone',.EXTERNAL.);
+#60=IFCBEAM('0000000000000000000060',$,'UnmeshedBeam',$,$,#21,$,'B-01',.BEAM.);
+ENDSEC;
+END-ISO-10303-21;
+"#;
+        let tmp = std::env::temp_dir().join(format!(
+            "bimmux_arc190_skipped_{}.ifc",
+            std::process::id()
+        ));
+        fs::write(&tmp, ifc_step).unwrap();
+        let blobs = std::env::temp_dir().join(format!(
+            "bimmux_arc190_skipped_blobs_{}",
+            std::process::id()
+        ));
+        let mut stats = MeshStats::default();
+        let (els, meta, ifc_stats) = parse_ifc(
+            &tmp,
+            &IfcImportOptions {
+                out_units: "mm",
+                offset: [0.0, 0.0, 0.0],
+                default_level: "Level 1",
+                class_filter: None,
+                as_family: false,
+                include_levels: true,
+                psets_to_params: false,
+                blobs_dir: &blobs,
+                inline_face_limit: -1,
+                write_blobs: false,
+                prebuilt_meshes_only: false,
+            },
+            &mut stats,
+        )
+        .unwrap();
+        let _ = fs::remove_file(&tmp);
+
+        assert_eq!(
+            ifc_stats.skipped_classes.get("IfcExternalSpatialElement").copied(),
+            Some(1),
+            "expected IfcExternalSpatialElement=1 in skipped_classes: {:?}",
+            ifc_stats.skipped_classes
+        );
+        assert_eq!(
+            ifc_stats.skipped_classes.get("IfcBeam").copied(),
+            Some(1),
+            "expected unmeshed IfcBeam=1 in skipped_classes: {:?}",
+            ifc_stats.skipped_classes
+        );
+        assert_eq!(ifc_stats.skipped_count, 2);
+        assert_eq!(meta["skipped_count"], 2);
+        assert_eq!(meta["skipped_classes"]["IfcExternalSpatialElement"], 1);
+        assert_eq!(meta["skipped_classes"]["IfcBeam"], 1);
+
+        let wall = els.iter().find(|e| e["name"] == "Wall-01").unwrap();
+        assert_eq!(wall["category"], "OST_Walls");
+        assert_eq!(wall["extensions"]["ifc_class"], "IfcWall");
+    }
+
+    #[test]
+    fn arc190_consumed_ifc_opening_element_void_is_not_reported_as_skipped() {
+        let ifc_step = r#"ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION(('ViewDefinition [CoordinationView]'),'2;1');
+FILE_NAME('wall_with_opening.ifc','2026-01-01T00:00:00',(''),(''),'bimmux','bimmux','');
+FILE_SCHEMA(('IFC4'));
+ENDSEC;
+DATA;
+#1=IFCPROJECT('0000000000000000000001',$,'OpeningProj',$,$,$,$,(#10),#2);
+#2=IFCUNITASSIGNMENT((#3));
+#3=IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.);
+#10=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-05,#11,$);
+#11=IFCAXIS2PLACEMENT3D(#12,$,$);
+#12=IFCCARTESIANPOINT((0.,0.,0.));
+#20=IFCBUILDINGSTOREY('0000000000000000000020',$,'Level 1',$,$,#21,$,$,.ELEMENT.,0.);
+#21=IFCLOCALPLACEMENT($,#11);
+#25=IFCDIRECTION((0.,0.,1.));
+#30=IFCRECTANGLEPROFILEDEF(.AREA.,$,#31,4000.,200.);
+#31=IFCAXIS2PLACEMENT2D(#32,$);
+#32=IFCCARTESIANPOINT((2000.,0.));
+#34=IFCEXTRUDEDAREASOLID(#30,#11,#25,3000.);
+#35=IFCSHAPEREPRESENTATION(#10,'Body','SweptSolid',(#34));
+#36=IFCPRODUCTDEFINITIONSHAPE($,$,(#35));
+#40=IFCWALL('0000000000000000000040',$,'Wall-With-Void',$,'Wall 200',#21,#36,'W-01',.STANDARD.);
+#41=IFCRELCONTAINEDINSPATIALSTRUCTURE('0000000000000000000041',$,$,$,(#40),#20);
+#50=IFCCARTESIANPOINT((1500.,0.,900.));
+#51=IFCAXIS2PLACEMENT3D(#50,$,$);
+#52=IFCLOCALPLACEMENT(#21,#51);
+#53=IFCRECTANGLEPROFILEDEF(.AREA.,$,#54,1000.,300.);
+#54=IFCAXIS2PLACEMENT2D(#55,$);
+#55=IFCCARTESIANPOINT((500.,0.));
+#56=IFCEXTRUDEDAREASOLID(#53,#11,#25,1200.);
+#57=IFCSHAPEREPRESENTATION(#10,'Body','SweptSolid',(#56));
+#58=IFCPRODUCTDEFINITIONSHAPE($,$,(#57));
+#60=IFCOPENINGELEMENT('0000000000000000000060',$,'Opening-01',$,$,#52,#58,.OPENING.);
+#61=IFCRELVOIDSELEMENT('0000000000000000000061',$,$,$,#40,#60);
+ENDSEC;
+END-ISO-10303-21;
+"#;
+        let tmp = std::env::temp_dir().join(format!(
+            "bimmux_arc190_opening_void_{}.ifc",
+            std::process::id()
+        ));
+        let blobs = std::env::temp_dir().join(format!(
+            "bimmux_arc190_opening_void_blobs_{}",
+            std::process::id()
+        ));
+        fs::write(&tmp, ifc_step).unwrap();
+
+        // 1. Default import (no --classes filter)
+        let res = crate::build_ir_from_file(&crate::ImportFileOptions::for_cockpit(
+            tmp.clone(),
+            blobs.clone(),
+        ))
+        .unwrap();
+        assert_eq!(
+            res.ifc_stats.skipped_count, 0,
+            "consumed IfcOpeningElement must not be counted as skipped: {:?}",
+            res.ifc_stats.skipped_classes
+        );
+        assert!(res.ifc_stats.skipped_classes.is_empty());
+        assert_eq!(res.extra_meta["skipped_count"], 0);
+        assert!(
+            res.ir_doc.get("diagnostics").is_none(),
+            "must not emit IFC_SKIPPED_CLASSES diagnostic for consumed opening: {:?}",
+            res.ir_doc.get("diagnostics")
+        );
+
+        // 2. With --classes IfcWall (consumed opening still not reported as skipped)
+        let mut opts_filtered = crate::ImportFileOptions::for_cockpit(tmp.clone(), blobs);
+        opts_filtered.classes = Some("IfcWall".to_string());
+        let res_filtered = crate::build_ir_from_file(&opts_filtered).unwrap();
+        let _ = fs::remove_file(&tmp);
+        assert_eq!(
+            res_filtered.ifc_stats.skipped_count, 0,
+            "consumed IfcOpeningElement must not be counted as skipped under --classes: {:?}",
+            res_filtered.ifc_stats.skipped_classes
+        );
+        assert!(res_filtered.ir_doc.get("diagnostics").is_none());
     }
 }

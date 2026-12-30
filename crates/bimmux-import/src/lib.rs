@@ -278,7 +278,7 @@ pub fn build_ir_from_file(opts: &ImportFileOptions) -> Result<ImportFileResult, 
         (elements, meta)
     };
 
-    let ir_doc = json!({
+    let mut ir_doc = json!({
         "schema_version": "0.1",
         "units": opts.units,
         "coord_system": { "origin": "project_base" },
@@ -290,6 +290,32 @@ pub fn build_ir_from_file(opts: &ImportFileOptions) -> Result<ImportFileResult, 
         },
         "elements": elements,
     });
+    if ifc_stats.skipped_count > 0 {
+        let class_summary: Vec<String> = ifc_stats
+            .skipped_classes
+            .iter()
+            .map(|(cls, cnt)| format!("{}={}", cls, cnt))
+            .collect();
+        if let Some(root) = ir_doc.as_object_mut() {
+            root.insert(
+                "diagnostics".into(),
+                json!([{
+                    "filter": "bimmux-import",
+                    "level": "warn",
+                    "code": "IFC_SKIPPED_CLASSES",
+                    "message": format!(
+                        "Skipped {} IFC entity(ies): {}",
+                        ifc_stats.skipped_count,
+                        class_summary.join(", ")
+                    ),
+                    "metrics": {
+                        "skipped_count": ifc_stats.skipped_count,
+                        "skipped_classes": &ifc_stats.skipped_classes,
+                    }
+                }]),
+            );
+        }
+    }
     Ok(ImportFileResult {
         ir_doc,
         extra_meta,
@@ -315,5 +341,50 @@ mod tests {
         let _ = std::fs::remove_file(&tmp);
         assert_eq!(res.ir_doc["source"]["tool"], "bimmux-import (obj)");
         assert_eq!(res.ir_doc["source"]["version"], env!("CARGO_PKG_VERSION"));
+    }
+
+    #[test]
+    fn arc190_build_ir_from_ifc_surfaces_skipped_classes_in_extra_meta_and_diagnostics() {
+        let ifc_step = r#"ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION(('ViewDefinition'),'2;1');
+FILE_NAME('ext_spatial.ifc','2026-01-01T00:00:00',(''),(''),'bimmux','bimmux','');
+FILE_SCHEMA(('IFC4'));
+ENDSEC;
+DATA;
+#1=IFCPROJECT('0000000000000000000001',$,'Proj',$,$,$,$,(#10),#2);
+#2=IFCUNITASSIGNMENT((#3));
+#3=IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.);
+#10=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-05,#11,$);
+#11=IFCAXIS2PLACEMENT3D(#12,$,$);
+#12=IFCCARTESIANPOINT((0.,0.,0.));
+#21=IFCLOCALPLACEMENT($,#11);
+#50=IFCEXTERNALSPATIALELEMENT('0000000000000000000050',$,'ExtSpace',$,$,#21,$,'Ext',.EXTERNAL.);
+ENDSEC;
+END-ISO-10303-21;
+"#;
+        let tmp = std::env::temp_dir().join(format!(
+            "bimmux_import_lib_skip_{}.ifc",
+            std::process::id()
+        ));
+        let blobs = std::env::temp_dir().join(format!(
+            "bimmux_import_lib_skip_blobs_{}",
+            std::process::id()
+        ));
+        std::fs::write(&tmp, ifc_step).unwrap();
+        let res = build_ir_from_file(&ImportFileOptions::for_cockpit(tmp.clone(), blobs)).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+
+        assert_eq!(res.ifc_stats.skipped_count, 1);
+        assert_eq!(
+            res.ifc_stats.skipped_classes.get("IfcExternalSpatialElement").copied(),
+            Some(1)
+        );
+        assert_eq!(res.extra_meta["skipped_count"], 1);
+        assert_eq!(res.extra_meta["skipped_classes"]["IfcExternalSpatialElement"], 1);
+        let diags = res.ir_doc["diagnostics"].as_array().unwrap();
+        assert_eq!(diags.len(), 1);
+        assert_eq!(diags[0]["code"], "IFC_SKIPPED_CLASSES");
+        assert_eq!(diags[0]["metrics"]["skipped_count"], 1);
     }
 }

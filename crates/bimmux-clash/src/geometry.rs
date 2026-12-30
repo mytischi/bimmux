@@ -262,6 +262,16 @@ pub fn bodies_from_ir_with_diagnostics(
             .and_then(Value::as_str)
             .unwrap_or(&unique_id)
             .to_string();
+        let ifc_class = el
+            .get("extensions")
+            .and_then(|x| {
+                x.get("ifc_class")
+                    .and_then(Value::as_str)
+                    .or_else(|| x.get("ifc").and_then(|i| i.get("class")).and_then(Value::as_str))
+            })
+            .unwrap_or("")
+            .trim()
+            .to_string();
         let link_name = el
             .get("link_source")
             .and_then(|ls| ls.get("link_name"))
@@ -663,6 +673,7 @@ pub fn bodies_from_ir_with_diagnostics(
                     element_id,
                     unique_id,
                     ifc_guid,
+                    ifc_class,
                     name,
                     kind,
                     category,
@@ -705,6 +716,8 @@ struct RevitClashElem {
     unique_id: String,
     #[serde(default)]
     ifc_guid: String,
+    #[serde(default)]
+    ifc_class: String,
     #[serde(default)]
     name: String,
     #[serde(default)]
@@ -758,6 +771,7 @@ pub fn bodies_from_revit_cache(path: &Path) -> Result<Vec<ClashBody>, CliError> 
                 element_id: el.element_id,
                 unique_id: el.unique_id,
                 ifc_guid: el.ifc_guid,
+                ifc_class: el.ifc_class,
                 name: el.name,
                 kind: el.kind,
                 category: el.category,

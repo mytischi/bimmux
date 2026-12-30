@@ -14,6 +14,7 @@ pub struct ClashBody {
     pub element_id: Option<i64>,
     pub unique_id: String,
     pub ifc_guid: String,
+    pub ifc_class: String,
     pub name: String,
     pub kind: String,
     pub category: String,
