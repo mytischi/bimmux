@@ -788,13 +788,10 @@ pub(crate) fn build_element_meshes(
                 .mm;
                 let mesh_opt = if kind == "toposolid" {
                     crate::toposolid::build_toposolid_mesh(&pts_xy, &holes_xy, el, scale, z_top, thick)
+                } else if kind == "roof" {
+                    crate::roof::build_roof_mesh_from_ir(el, &holes_xy, scale, z_top, thick)
                 } else {
-                    let (z0, z1) = if kind == "roof" {
-                        (z_top, z_top + thick)
-                    } else {
-                        (z_top - thick, z_top)
-                    };
-                    extruded_polygon_prism_with_holes(&pts_xy, &holes_xy, z0, z1)
+                    extruded_polygon_prism_with_holes(&pts_xy, &holes_xy, z_top - thick, z_top)
                 };
                 if let Some(m) = mesh_opt {
                     parts.push((m, ROLE_SOLID, solid_rgba));
