@@ -509,6 +509,8 @@ namespace Bimmux.RevitDaemon
         {
             int matsCreated = 0;
             int sysTypesCreated = 0;
+            int sysTypesUpdated = 0;
+            var updatedOwnedTypes = new List<object>();
             var familyResults = new List<object>();
 
             // 1. Materials
@@ -524,15 +526,45 @@ namespace Bimmux.RevitDaemon
                 }
             }
 
-            // 2. Compound System Family Types (WallType, FloorType, RoofType, CeilingType)
+            // 2. Compound & Curtain System Family Types (WallType, FloorType, RoofType, CeilingType, ToposolidType, MullionType, PanelType)
             if (ir.TryGetValue("system_types", out var sysObj) && sysObj is IList<object> sysList)
             {
-                foreach (var item in sysList.OfType<Dictionary<string, object>>().OrderBy(SystemTypeOrder))
+                var sysDefs = sysList.OfType<Dictionary<string, object>>().ToList();
+                var irPanelThicknessByName = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+                foreach (var sd in sysDefs)
                 {
-                    if (item is Dictionary<string, object> sysDef)
+                    string sdKind = (JsonCodec.GetString(sd, "kind", string.Empty) ?? string.Empty).Trim().ToLowerInvariant();
+                    string sdName = JsonCodec.GetString(sd, "name")?.Trim();
+                    if (sdKind == "curtain_panel" && !string.IsNullOrEmpty(sdName))
                     {
-                        if (EnsureSystemFamilyType(b, sysDef))
-                            sysTypesCreated++;
+                        double? th = CurtainTypeDiffHelper.TryReadOptionalDouble(sd, "thickness_mm");
+                        if (th.HasValue)
+                            irPanelThicknessByName[sdName] = th.Value;
+                    }
+                }
+
+                foreach (var sysDef in sysDefs.OrderBy(SystemTypeOrder))
+                {
+                    var outcome = EnsureSystemFamilyType(b, sysDef, irPanelThicknessByName, out var updatedChanges);
+                    if (outcome == SystemTypeEnsureOutcome.Created)
+                    {
+                        sysTypesCreated++;
+                    }
+                    else if (outcome == SystemTypeEnsureOutcome.Updated)
+                    {
+                        sysTypesUpdated++;
+                        string kind = (JsonCodec.GetString(sysDef, "kind", string.Empty) ?? string.Empty).Trim().ToLowerInvariant();
+                        string name = JsonCodec.GetString(sysDef, "name")?.Trim() ?? string.Empty;
+                        var changes = updatedChanges ?? new List<string>();
+                        System.Diagnostics.Debug.WriteLine(
+                            $"[bimmux] updated_owned_type {kind} '{name}': {string.Join("; ", changes)}");
+                        updatedOwnedTypes.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                        {
+                            ["action"] = "updated_owned_type",
+                            ["kind"] = kind,
+                            ["name"] = name,
+                            ["changes"] = changes.Cast<object>().ToList()
+                        });
                     }
                 }
             }
@@ -569,12 +601,18 @@ namespace Bimmux.RevitDaemon
                 }
             }
 
-            return new Dictionary<string, object>(StringComparer.Ordinal)
+            var summary = new Dictionary<string, object>(StringComparer.Ordinal)
             {
                 ["materials_created"] = matsCreated,
                 ["system_types_created"] = sysTypesCreated,
                 ["families"] = familyResults
             };
+            if (sysTypesUpdated > 0)
+            {
+                summary["system_types_updated"] = sysTypesUpdated;
+                summary["updated_owned_types"] = updatedOwnedTypes;
+            }
+            return summary;
         }
 
         internal const string FamilyTrackKeyPrefix = "family_def:";
@@ -632,56 +670,160 @@ namespace Bimmux.RevitDaemon
             return false;
         }
 
-        private static bool EnsureSystemFamilyType(BimBuildContext b, Dictionary<string, object> sysDef)
+        private static CompoundSystemTypeSnapshot ReadCompoundSystemTypeSnapshot(
+            Document doc,
+            string kind,
+            HostObjAttributes existingType)
         {
+            var snap = new CompoundSystemTypeSnapshot
+            {
+                Kind = kind,
+                TypeName = existingType.Name
+            };
+            if (existingType is WallType wt && wt.Kind != WallKind.Basic)
+            {
+                snap.IsIncompatibleWallKind = true;
+                return snap;
+            }
+
+            var cs = existingType.GetCompoundStructure();
+            if (cs != null)
+            {
+                snap.TotalThicknessMm = cs.GetWidth() * 304.8;
+                snap.LayerCount = cs.LayerCount;
+                var layers = cs.GetLayers();
+                if (layers != null)
+                {
+                    foreach (var layer in layers)
+                    {
+                        snap.LayerThicknessesMm.Add(layer.Width * 304.8);
+                        string matName = null;
+                        try
+                        {
+                            if (layer.MaterialId != null && layer.MaterialId != ElementId.InvalidElementId)
+                                matName = (doc.GetElement(layer.MaterialId) as Material)?.Name;
+                        }
+                        catch { }
+                        snap.LayerMaterials.Add(matName);
+                    }
+                }
+            }
+            else if (existingType is WallType basicWt && basicWt.Width > 1e-6)
+            {
+                snap.TotalThicknessMm = basicWt.Width * 304.8;
+            }
+
+            return snap;
+        }
+
+        private static List<Dictionary<string, object>> ExtractDesiredCompoundLayers(Dictionary<string, object> sysDef)
+        {
+            var layersList = new List<Dictionary<string, object>>();
+            if (sysDef.TryGetValue("layers", out var lObj) && lObj is IList<object> rawLayers)
+            {
+                foreach (var item in rawLayers)
+                {
+                    if (item is Dictionary<string, object> ld)
+                        layersList.Add(ld);
+                }
+            }
+
+            if (layersList.Count == 0 && sysDef.TryGetValue("thickness_mm", out var thObj) && thObj != null)
+            {
+                double thMm = Convert.ToDouble(thObj);
+                if (thMm > 0.1)
+                {
+                    var singleLayer = new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["function"] = "structure",
+                        ["thickness_mm"] = thMm,
+                        ["is_core"] = true
+                    };
+                    string matName = JsonCodec.GetString(sysDef, "material");
+                    if (!string.IsNullOrWhiteSpace(matName))
+                        singleLayer["material"] = matName.Trim();
+                    layersList.Add(singleLayer);
+                }
+            }
+
+            return layersList;
+        }
+
+        private static SystemTypeEnsureOutcome EnsureSystemFamilyType(
+            BimBuildContext b,
+            Dictionary<string, object> sysDef,
+            Dictionary<string, double> irPanelThicknessByName,
+            out List<string> updatedChanges)
+        {
+            updatedChanges = null;
             string kind = (JsonCodec.GetString(sysDef, "kind", string.Empty) ?? string.Empty).Trim().ToLowerInvariant();
             string name = JsonCodec.GetString(sysDef, "name")?.Trim();
             if (string.IsNullOrEmpty(kind) || string.IsNullOrEmpty(name))
-                return false;
+                return SystemTypeEnsureOutcome.Unchanged;
 
             if (kind == "mullion")
-                return EnsureMullionType(b, sysDef, name);
+                return EnsureMullionType(b, sysDef, name, out updatedChanges);
             if (kind == "curtain_panel")
-                return EnsureCurtainPanelType(b, sysDef, name);
+                return EnsureCurtainPanelType(b, sysDef, name, out updatedChanges);
             if (kind == "railing")
-                return EnsureRailingSystemType(b, sysDef, name);
+                return EnsureRailingSystemType(b, sysDef, name)
+                    ? SystemTypeEnsureOutcome.Created
+                    : SystemTypeEnsureOutcome.Unchanged;
             if (kind == "wall" && JsonCodec.FindObject(sysDef, "curtain") is Dictionary<string, object> curtainDef)
-                return EnsureCurtainWallType(b, curtainDef, name);
+                return EnsureCurtainWallType(b, curtainDef, name, irPanelThicknessByName, out updatedChanges);
 
+            HostObjAttributes existingType = null;
             HostObjAttributes baseType = null;
             if (kind == "wall")
             {
-                if (b.WallTypes.Any(t => string.Equals(t.Name, name, StringComparison.OrdinalIgnoreCase)))
-                    return false;
+                existingType = b.WallTypes.FirstOrDefault(t => string.Equals(t.Name, name, StringComparison.OrdinalIgnoreCase));
                 baseType = b.WallTypes.FirstOrDefault(t => t.Kind == WallKind.Basic);
             }
             else if (kind == "floor")
             {
-                if (b.FloorTypes.Any(t => string.Equals(t.Name, name, StringComparison.OrdinalIgnoreCase)))
-                    return false;
+                existingType = b.FloorTypes.FirstOrDefault(t => string.Equals(t.Name, name, StringComparison.OrdinalIgnoreCase));
                 baseType = b.FloorTypes.FirstOrDefault(t => t.GetCompoundStructure() != null);
             }
             else if (kind == "roof")
             {
-                if (b.RoofTypes.Any(t => string.Equals(t.Name, name, StringComparison.OrdinalIgnoreCase)))
-                    return false;
+                existingType = b.RoofTypes.FirstOrDefault(t => string.Equals(t.Name, name, StringComparison.OrdinalIgnoreCase));
                 baseType = b.RoofTypes.FirstOrDefault(t => t.GetCompoundStructure() != null);
             }
             else if (kind == "ceiling")
             {
-                if (b.CeilingTypes.Any(t => string.Equals(t.Name, name, StringComparison.OrdinalIgnoreCase)))
-                    return false;
+                existingType = b.CeilingTypes.FirstOrDefault(t => string.Equals(t.Name, name, StringComparison.OrdinalIgnoreCase));
                 baseType = b.CeilingTypes.FirstOrDefault(t => t.GetCompoundStructure() != null);
             }
             else if (kind == "toposolid")
             {
-                if (b.ToposolidTypes.Any(t => string.Equals(t.Name, name, StringComparison.OrdinalIgnoreCase)))
-                    return false;
+                existingType = b.ToposolidTypes.FirstOrDefault(t => string.Equals(t.Name, name, StringComparison.OrdinalIgnoreCase));
                 baseType = b.ToposolidTypes.FirstOrDefault(t => t.GetCompoundStructure() != null);
             }
             else
             {
-                return false;
+                return SystemTypeEnsureOutcome.Unchanged;
+            }
+
+            if (existingType != null)
+            {
+                bool isOwned = IsBimmuxOwnedElementType(existingType);
+                var actual = ReadCompoundSystemTypeSnapshot(b.Doc, kind, existingType);
+                var eval = CurtainTypeDiffHelper.EvaluateCompoundSystemType(kind, name, actual, sysDef, isOwned);
+                if (eval.Action == ExistingTypeAction.WarnUnownedDiffers && eval.Warning != null)
+                {
+                    b.Warnings.Add(eval.Warning);
+                    return SystemTypeEnsureOutcome.Unchanged;
+                }
+                if (eval.Action == ExistingTypeAction.UpdateOwnedInPlace)
+                {
+                    var desiredLayers = ExtractDesiredCompoundLayers(sysDef);
+                    if (desiredLayers.Count > 0 && ApplyCompoundStructureLayers(b, existingType, desiredLayers, name))
+                    {
+                        updatedChanges = eval.Differences;
+                        return SystemTypeEnsureOutcome.Updated;
+                    }
+                }
+                return SystemTypeEnsureOutcome.Unchanged;
             }
 
             if (baseType == null)
@@ -692,46 +834,20 @@ namespace Bimmux.RevitDaemon
                     ["severity"] = "warning",
                     ["message"] = $"No compound base {kind} type found in template to duplicate '{name}'."
                 });
-                return false;
+                return SystemTypeEnsureOutcome.Unchanged;
             }
 
             try
             {
                 var dupElem = baseType.Duplicate(name) as HostObjAttributes;
                 if (dupElem == null)
-                    return false;
+                    return SystemTypeEnsureOutcome.Unchanged;
 
-                var layersList = new List<Dictionary<string, object>>();
-                if (sysDef.TryGetValue("layers", out var lObj) && lObj is IList<object> rawLayers)
-                {
-                    foreach (var item in rawLayers)
-                    {
-                        if (item is Dictionary<string, object> ld)
-                            layersList.Add(ld);
-                    }
-                }
-
+                var layersList = ExtractDesiredCompoundLayers(sysDef);
                 if (layersList.Count > 0)
-                {
                     ApplyCompoundStructureLayers(b, dupElem, layersList, name);
-                }
-                else if (sysDef.TryGetValue("thickness_mm", out var thObj) && thObj != null)
-                {
-                    double thMm = Convert.ToDouble(thObj);
-                    if (thMm > 0.1)
-                    {
-                        var singleLayer = new Dictionary<string, object>(StringComparer.Ordinal)
-                        {
-                            ["function"] = "structure",
-                            ["thickness_mm"] = thMm,
-                            ["is_core"] = true
-                        };
-                        string matName = JsonCodec.GetString(sysDef, "material");
-                        if (!string.IsNullOrWhiteSpace(matName))
-                            singleLayer["material"] = matName.Trim();
-                        ApplyCompoundStructureLayers(b, dupElem, new List<Dictionary<string, object>> { singleLayer }, name);
-                    }
-                }
+
+                MarkBimmuxOwnedElementType(dupElem);
 
                 if (dupElem is WallType wt) b.WallTypes.Add(wt);
                 else if (dupElem is FloorType ft) b.FloorTypes.Add(ft);
@@ -739,7 +855,7 @@ namespace Bimmux.RevitDaemon
                 else if (dupElem is CeilingType ct) b.CeilingTypes.Add(ct);
                 else if (dupElem is ToposolidType tt) b.ToposolidTypes.Add(tt);
 
-                return true;
+                return SystemTypeEnsureOutcome.Created;
             }
             catch (Exception ex)
             {
@@ -749,7 +865,7 @@ namespace Bimmux.RevitDaemon
                     ["severity"] = "warning",
                     ["message"] = $"Failed creating {kind} system type '{name}': {ex.Message}"
                 });
-                return false;
+                return SystemTypeEnsureOutcome.Unchanged;
             }
         }
 

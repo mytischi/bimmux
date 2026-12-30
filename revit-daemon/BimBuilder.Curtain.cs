@@ -252,32 +252,247 @@ namespace Bimmux.RevitDaemon
                 ?? symbols.FirstOrDefault(t => string.Equals(t.FamilyName + ": " + t.Name, wanted, StringComparison.OrdinalIgnoreCase));
         }
 
-        private static bool EnsureMullionType(BimBuildContext b, Dictionary<string, object> def, string name)
+        internal static bool IsBimmuxOwnedElementType(ElementType type)
         {
-            if (FindMullionType(b, name) != null)
+            if (type == null || !type.IsValidObject)
                 return false;
+            string originOwner = null;
+            try { originOwner = ElementTracker.TryReadOriginOwner(type); } catch { }
+            string typeComments = null;
+            try { typeComments = type.get_Parameter(BuiltInParameter.ALL_MODEL_TYPE_COMMENTS)?.AsString(); } catch { }
+            return CurtainTypeDiffHelper.IsBimmuxOwnedType(originOwner, typeComments);
+        }
+
+        internal static void MarkBimmuxOwnedElementType(ElementType type)
+        {
+            if (type == null || !type.IsValidObject)
+                return;
+            try
+            {
+                ElementTracker.WriteOriginOwner(type, ElementTracker.OriginOwnerBimmuxCreated);
+                return;
+            }
+            catch { }
+
+            try
+            {
+                var p = type.get_Parameter(BuiltInParameter.ALL_MODEL_TYPE_COMMENTS);
+                if (p != null && !p.IsReadOnly)
+                    p.Set(CurtainTypeDiffHelper.AppendOwnedTypeCommentToken(p.AsString()));
+            }
+            catch { }
+        }
+
+        private static string ReadElementTypeNameFromParam(Document doc, ElementType type, BuiltInParameter bip)
+        {
+            if (doc == null || type == null)
+                return null;
+            try
+            {
+                var id = type.get_Parameter(bip)?.AsElementId();
+                if (id == null || id == ElementId.InvalidElementId)
+                    return null;
+                return (doc.GetElement(id) as ElementType)?.Name;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static string ReadTypeMaterialName(Document doc, ElementType type)
+        {
+            if (doc == null || type == null)
+                return null;
+            try
+            {
+                var id = type.get_Parameter(BuiltInParameter.MATERIAL_ID_PARAM)?.AsElementId();
+                if (id == null || id == ElementId.InvalidElementId)
+                    return null;
+                return (doc.GetElement(id) as Material)?.Name;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        internal static double? ReadCurtainPanelTypeThicknessMm(ElementType panelType)
+        {
+            if (panelType == null || !panelType.IsValidObject)
+                return null;
+            try
+            {
+                var p = panelType.get_Parameter(BuiltInParameter.CURTAIN_WALL_SYSPANEL_THICKNESS);
+                if (p != null && p.HasValue && p.StorageType == StorageType.Double)
+                    return p.AsDouble() * 304.8;
+            }
+            catch { }
+            if (panelType is WallType wt && wt.Width > 1e-6)
+                return wt.Width * 304.8;
+            try
+            {
+                var p = panelType.GetParameters("Thickness")
+                    .FirstOrDefault(x => x != null && x.HasValue && x.StorageType == StorageType.Double);
+                if (p != null && p.AsDouble() > 1e-6)
+                    return p.AsDouble() * 304.8;
+            }
+            catch { }
+            return null;
+        }
+
+        private static MullionTypeSnapshot ReadMullionTypeSnapshot(Document doc, MullionType type)
+        {
+            var snap = new MullionTypeSnapshot
+            {
+                TypeName = type.Name,
+                MaterialName = ReadTypeMaterialName(doc, type)
+            };
+            var w1 = type.get_Parameter(BuiltInParameter.RECT_MULLION_WIDTH1);
+            var w2 = type.get_Parameter(BuiltInParameter.RECT_MULLION_WIDTH2);
+            if (w1 != null && w1.HasValue && w2 != null && w2.HasValue)
+                snap.WidthMm = (w1.AsDouble() + w2.AsDouble()) * 304.8;
+            var depth = type.get_Parameter(BuiltInParameter.RECT_MULLION_THICK);
+            if (depth != null && depth.HasValue)
+                snap.DepthMm = depth.AsDouble() * 304.8;
+            var offset = type.get_Parameter(BuiltInParameter.MULLION_OFFSET);
+            if (offset != null && offset.HasValue)
+                snap.OffsetMm = offset.AsDouble() * 304.8;
+            return snap;
+        }
+
+        private static void ApplyMullionTypeSpec(BimBuildContext b, MullionType type, Dictionary<string, object> def, string name, bool isNew)
+        {
+            double? widthMm = CurtainTypeDiffHelper.TryReadOptionalDouble(def, "width_mm");
+            if (widthMm.HasValue || isNew)
+            {
+                double half = (widthMm ?? 50.0) / 2.0 / 304.8;
+                var p1 = type.get_Parameter(BuiltInParameter.RECT_MULLION_WIDTH1);
+                var p2 = type.get_Parameter(BuiltInParameter.RECT_MULLION_WIDTH2);
+                if (p1 != null && !p1.IsReadOnly) p1.Set(half);
+                if (p2 != null && !p2.IsReadOnly) p2.Set(half);
+            }
+
+            double? depthMm = CurtainTypeDiffHelper.TryReadOptionalDouble(def, "depth_mm");
+            if (depthMm.HasValue || isNew)
+            {
+                var p = type.get_Parameter(BuiltInParameter.RECT_MULLION_THICK);
+                if (p != null && !p.IsReadOnly) p.Set((depthMm ?? 100.0) / 304.8);
+            }
+
+            double? offsetMm = CurtainTypeDiffHelper.TryReadOptionalDouble(def, "offset_mm");
+            if (offsetMm.HasValue || isNew)
+            {
+                var p = type.get_Parameter(BuiltInParameter.MULLION_OFFSET);
+                if (p != null && !p.IsReadOnly) p.Set((offsetMm ?? 0.0) / 304.8);
+            }
+
+            SetTypeMaterial(b, type, JsonCodec.GetString(def, "material"), name);
+        }
+
+        private static SystemTypeEnsureOutcome EnsureMullionType(
+            BimBuildContext b,
+            Dictionary<string, object> def,
+            string name,
+            out List<string> updatedChanges)
+        {
+            updatedChanges = null;
+            var existing = FindMullionType(b, name);
+            if (existing != null)
+            {
+                bool isOwned = IsBimmuxOwnedElementType(existing);
+                var actual = ReadMullionTypeSnapshot(b.Doc, existing);
+                var eval = CurtainTypeDiffHelper.EvaluateMullionType(name, actual, def, isOwned);
+                if (eval.Action == ExistingTypeAction.WarnUnownedDiffers && eval.Warning != null)
+                {
+                    b.Warnings.Add(eval.Warning);
+                    return SystemTypeEnsureOutcome.Unchanged;
+                }
+                if (eval.Action == ExistingTypeAction.UpdateOwnedInPlace)
+                {
+                    ApplyMullionTypeSpec(b, existing, def, name, isNew: false);
+                    updatedChanges = eval.Differences;
+                    return SystemTypeEnsureOutcome.Updated;
+                }
+                return SystemTypeEnsureOutcome.Unchanged;
+            }
+
             var seed = new FilteredElementCollector(b.Doc).OfClass(typeof(MullionType)).Cast<MullionType>()
                 .FirstOrDefault(t => t.get_Parameter(BuiltInParameter.RECT_MULLION_WIDTH1) is Parameter p && !p.IsReadOnly);
             if (seed == null)
             {
                 AddCurtainWarning(b, "CURTAIN_TYPE_NOT_CREATED", name, $"No rectangular mullion type in the project to duplicate '{name}' from.");
-                return false;
+                return SystemTypeEnsureOutcome.Unchanged;
             }
 
             var type = (MullionType)seed.Duplicate(name);
-            double half = GetDouble(def, "width_mm", 50.0) / 2.0 / 304.8;
-            type.get_Parameter(BuiltInParameter.RECT_MULLION_WIDTH1)?.Set(half);
-            type.get_Parameter(BuiltInParameter.RECT_MULLION_WIDTH2)?.Set(half);
-            type.get_Parameter(BuiltInParameter.RECT_MULLION_THICK)?.Set(GetDouble(def, "depth_mm", 100.0) / 304.8);
-            type.get_Parameter(BuiltInParameter.MULLION_OFFSET)?.Set(GetDouble(def, "offset_mm", 0.0) / 304.8);
-            SetTypeMaterial(b, type, JsonCodec.GetString(def, "material"), name);
-            return true;
+            ApplyMullionTypeSpec(b, type, def, name, isNew: true);
+            MarkBimmuxOwnedElementType(type);
+            return SystemTypeEnsureOutcome.Created;
         }
 
-        private static bool EnsureCurtainPanelType(BimBuildContext b, Dictionary<string, object> def, string name)
+        private static CurtainPanelTypeSnapshot ReadCurtainPanelTypeSnapshot(Document doc, ElementType type)
         {
-            if (FindPanelType(b, name) != null)
-                return false;
+            var snap = new CurtainPanelTypeSnapshot
+            {
+                TypeName = type.Name,
+                ThicknessMm = ReadCurtainPanelTypeThicknessMm(type),
+                MaterialName = ReadTypeMaterialName(doc, type)
+            };
+            var offset = type.get_Parameter(BuiltInParameter.CURTAIN_WALL_SYSPANEL_OFFSET);
+            if (offset != null && offset.HasValue && offset.StorageType == StorageType.Double)
+                snap.OffsetMm = offset.AsDouble() * 304.8;
+            return snap;
+        }
+
+        private static void ApplyCurtainPanelTypeSpec(BimBuildContext b, ElementType type, Dictionary<string, object> def, string name, bool isNew)
+        {
+            double? thickMm = CurtainTypeDiffHelper.TryReadOptionalDouble(def, "thickness_mm");
+            if (thickMm.HasValue || isNew)
+            {
+                var p = type.get_Parameter(BuiltInParameter.CURTAIN_WALL_SYSPANEL_THICKNESS);
+                if (p != null && !p.IsReadOnly)
+                    p.Set((thickMm ?? 25.0) / 304.8);
+            }
+
+            double? offsetMm = CurtainTypeDiffHelper.TryReadOptionalDouble(def, "offset_mm");
+            if (offsetMm.HasValue || isNew)
+            {
+                var p = type.get_Parameter(BuiltInParameter.CURTAIN_WALL_SYSPANEL_OFFSET);
+                if (p != null && !p.IsReadOnly)
+                    p.Set((offsetMm ?? 0.0) / 304.8);
+            }
+
+            SetTypeMaterial(b, type, JsonCodec.GetString(def, "material"), name);
+        }
+
+        private static SystemTypeEnsureOutcome EnsureCurtainPanelType(
+            BimBuildContext b,
+            Dictionary<string, object> def,
+            string name,
+            out List<string> updatedChanges)
+        {
+            updatedChanges = null;
+            var existing = FindPanelType(b, name);
+            if (existing != null)
+            {
+                bool isOwned = IsBimmuxOwnedElementType(existing);
+                var actual = ReadCurtainPanelTypeSnapshot(b.Doc, existing);
+                var eval = CurtainTypeDiffHelper.EvaluateCurtainPanelType(name, actual, def, isOwned);
+                if (eval.Action == ExistingTypeAction.WarnUnownedDiffers && eval.Warning != null)
+                {
+                    b.Warnings.Add(eval.Warning);
+                    return SystemTypeEnsureOutcome.Unchanged;
+                }
+                if (eval.Action == ExistingTypeAction.UpdateOwnedInPlace)
+                {
+                    ApplyCurtainPanelTypeSpec(b, existing, def, name, isNew: false);
+                    updatedChanges = eval.Differences;
+                    return SystemTypeEnsureOutcome.Updated;
+                }
+                return SystemTypeEnsureOutcome.Unchanged;
+            }
+
             var seed = FindSystemPanelType(b.Doc);
             if (seed == null && b.WallTypes.FirstOrDefault(t => t.Kind == WallKind.Curtain) is WallType curtainType)
             {
@@ -291,14 +506,13 @@ namespace Bimmux.RevitDaemon
             if (seed == null)
             {
                 AddCurtainWarning(b, "CURTAIN_TYPE_NOT_CREATED", name, $"No system panel type in the project to duplicate '{name}' from.");
-                return false;
+                return SystemTypeEnsureOutcome.Unchanged;
             }
 
             var type = (ElementType)seed.Duplicate(name);
-            type.get_Parameter(BuiltInParameter.CURTAIN_WALL_SYSPANEL_THICKNESS)?.Set(GetDouble(def, "thickness_mm", 25.0) / 304.8);
-            type.get_Parameter(BuiltInParameter.CURTAIN_WALL_SYSPANEL_OFFSET)?.Set(GetDouble(def, "offset_mm", 0.0) / 304.8);
-            SetTypeMaterial(b, type, JsonCodec.GetString(def, "material"), name);
-            return true;
+            ApplyCurtainPanelTypeSpec(b, type, def, name, isNew: true);
+            MarkBimmuxOwnedElementType(type);
+            return SystemTypeEnsureOutcome.Created;
         }
 
         /// <summary>A solid or glazed system panel type; the empty one and the one that stands for walls take no size.</summary>
@@ -318,59 +532,138 @@ namespace Bimmux.RevitDaemon
                 p.Set(id);
         }
 
-        /// <summary>
-        /// Creates a curtain wall type with mullions and panels set on the type, as a modeller would do it:
-        /// Revit then keeps them on every grid line, including lines added later by hand.
-        /// An existing type of that name belongs to the project and stays as it is.
-        /// </summary>
-        private static bool EnsureCurtainWallType(BimBuildContext b, Dictionary<string, object> curtain, string name)
+        private static CurtainWallTypeSnapshot ReadCurtainWallTypeSnapshot(Document doc, WallType type)
         {
-            var present = b.WallTypes.FirstOrDefault(t => string.Equals(t.Name, name, StringComparison.OrdinalIgnoreCase));
-            if (present != null)
+            var snap = new CurtainWallTypeSnapshot
             {
-                if (present.Kind != WallKind.Curtain)
-                    throw CurtainEx("CURTAIN_TYPE_CONFLICT", $"Wall type '{name}' already exists in the project and is not a curtain wall type.", name);
-                return false;
-            }
+                TypeName = type.Name,
+                VerticalInteriorMullion = ReadElementTypeNameFromParam(doc, type, BuiltInParameter.AUTO_MULLION_INTERIOR_VERT),
+                VerticalBorder1Mullion = ReadElementTypeNameFromParam(doc, type, BuiltInParameter.AUTO_MULLION_BORDER1_VERT),
+                VerticalBorder2Mullion = ReadElementTypeNameFromParam(doc, type, BuiltInParameter.AUTO_MULLION_BORDER2_VERT),
+                HorizontalInteriorMullion = ReadElementTypeNameFromParam(doc, type, BuiltInParameter.AUTO_MULLION_INTERIOR_HORIZ),
+                HorizontalBorder1Mullion = ReadElementTypeNameFromParam(doc, type, BuiltInParameter.AUTO_MULLION_BORDER1_HORIZ),
+                HorizontalBorder2Mullion = ReadElementTypeNameFromParam(doc, type, BuiltInParameter.AUTO_MULLION_BORDER2_HORIZ)
+            };
 
-            var seed = b.WallTypes.FirstOrDefault(t => t.Kind == WallKind.Curtain);
-            if (seed == null)
+            try
             {
-                AddCurtainWarning(b, "CURTAIN_TYPE_NOT_CREATED", name, $"No curtain wall type in the project to duplicate '{name}' from.");
-                return false;
-            }
-
-            var type = (WallType)seed.Duplicate(name);
-            // The IR gives every grid line, so the type must not add its own.
-            type.get_Parameter(BuiltInParameter.SPACING_LAYOUT_VERT)?.Set(0);
-            type.get_Parameter(BuiltInParameter.SPACING_LAYOUT_HORIZ)?.Set(0);
-            type.get_Parameter(BuiltInParameter.AUTO_JOIN_CONDITION_WALL)?.Set(
-                string.Equals(JsonCodec.GetString(curtain, "continuous"), "horizontal", StringComparison.OrdinalIgnoreCase) ? 4 : 3);
-
-            var mullions = JsonCodec.GetObject(curtain, "mullions");
-            foreach (var slot in new[]
-            {
-                (Side: "vertical", Param: BuiltInParameter.AUTO_MULLION_INTERIOR_VERT),
-                (Side: "horizontal", Param: BuiltInParameter.AUTO_MULLION_INTERIOR_HORIZ),
-                (Side: "left", Param: BuiltInParameter.AUTO_MULLION_BORDER1_VERT),
-                (Side: "right", Param: BuiltInParameter.AUTO_MULLION_BORDER2_VERT),
-                (Side: "bottom", Param: BuiltInParameter.AUTO_MULLION_BORDER1_HORIZ),
-                (Side: "top", Param: BuiltInParameter.AUTO_MULLION_BORDER2_HORIZ)
-            })
-            {
-                string wanted = JsonCodec.GetString(mullions, slot.Side);
-                ElementId id = ElementId.InvalidElementId;
-                if (!string.IsNullOrWhiteSpace(wanted))
+                var panelId = type.get_Parameter(BuiltInParameter.AUTO_PANEL_WALL)?.AsElementId();
+                if (panelId != null && panelId != ElementId.InvalidElementId && doc.GetElement(panelId) is ElementType pt)
                 {
-                    var mt = FindMullionType(b, wanted);
-                    if (mt == null)
-                        AddCurtainWarning(b, "CURTAIN_MULLION_TYPE_MISSING", name, $"Mullion type '{wanted}' ({slot.Side}) of wall type '{name}' is not in the project; that side has no mullion.");
-                    else
-                        id = mt.Id;
+                    snap.DefaultPanelName = pt.Name;
+                    if (!string.IsNullOrWhiteSpace(pt.FamilyName))
+                        snap.DefaultPanelFullName = pt.FamilyName + ": " + pt.Name;
+                    snap.DefaultPanelThicknessMm = ReadCurtainPanelTypeThicknessMm(pt);
                 }
-                var p = type.get_Parameter(slot.Param);
+            }
+            catch { }
+
+            try
+            {
+                var vLayout = type.get_Parameter(BuiltInParameter.SPACING_LAYOUT_VERT);
+                if (vLayout != null && vLayout.HasValue)
+                    snap.VerticalGridLayout = vLayout.AsInteger();
+                var hLayout = type.get_Parameter(BuiltInParameter.SPACING_LAYOUT_HORIZ);
+                if (hLayout != null && hLayout.HasValue)
+                    snap.HorizontalGridLayout = hLayout.AsInteger();
+                var vSpace = type.get_Parameter(BuiltInParameter.SPACING_LENGTH_VERT);
+                if (vSpace != null && vSpace.HasValue)
+                    snap.VerticalGridSpacingMm = vSpace.AsDouble() * 304.8;
+                var hSpace = type.get_Parameter(BuiltInParameter.SPACING_LENGTH_HORIZ);
+                if (hSpace != null && hSpace.HasValue)
+                    snap.HorizontalGridSpacingMm = hSpace.AsDouble() * 304.8;
+                var joinCond = type.get_Parameter(BuiltInParameter.AUTO_JOIN_CONDITION_WALL);
+                if (joinCond != null && joinCond.HasValue)
+                {
+                    int jc = joinCond.AsInteger();
+                    if (jc == 3) snap.ContinuousJoinCondition = "vertical";
+                    else if (jc == 4) snap.ContinuousJoinCondition = "horizontal";
+                }
+            }
+            catch { }
+
+            return snap;
+        }
+
+        private static void ApplyCurtainWallTypeSpec(
+            BimBuildContext b,
+            WallType type,
+            Dictionary<string, object> curtain,
+            string name,
+            bool isNew)
+        {
+            if (CurtainTypeDiffHelper.TryReadOptionalGridLayout(curtain, "vertical_layout", "v_layout", out int vLayout))
+            {
+                var p = type.get_Parameter(BuiltInParameter.SPACING_LAYOUT_VERT);
+                if (p != null && !p.IsReadOnly) p.Set(vLayout);
+            }
+            else if (isNew)
+            {
+                // The IR gives every grid line, so the type must not add its own.
+                var p = type.get_Parameter(BuiltInParameter.SPACING_LAYOUT_VERT);
+                if (p != null && !p.IsReadOnly) p.Set(0);
+            }
+
+            if (CurtainTypeDiffHelper.TryReadOptionalGridLayout(curtain, "horizontal_layout", "h_layout", out int hLayout))
+            {
+                var p = type.get_Parameter(BuiltInParameter.SPACING_LAYOUT_HORIZ);
+                if (p != null && !p.IsReadOnly) p.Set(hLayout);
+            }
+            else if (isNew)
+            {
+                var p = type.get_Parameter(BuiltInParameter.SPACING_LAYOUT_HORIZ);
+                if (p != null && !p.IsReadOnly) p.Set(0);
+            }
+
+            double? vSpacing = CurtainTypeDiffHelper.TryReadOptionalDouble(curtain, "vertical_spacing_mm", "v_spacing_mm");
+            if (vSpacing.HasValue)
+            {
+                var p = type.get_Parameter(BuiltInParameter.SPACING_LENGTH_VERT);
+                if (p != null && !p.IsReadOnly) p.Set(vSpacing.Value / 304.8);
+            }
+
+            double? hSpacing = CurtainTypeDiffHelper.TryReadOptionalDouble(curtain, "horizontal_spacing_mm", "h_spacing_mm");
+            if (hSpacing.HasValue)
+            {
+                var p = type.get_Parameter(BuiltInParameter.SPACING_LENGTH_HORIZ);
+                if (p != null && !p.IsReadOnly) p.Set(hSpacing.Value / 304.8);
+            }
+
+            string continuous = JsonCodec.GetString(curtain, "continuous");
+            if (!string.IsNullOrWhiteSpace(continuous) || isNew)
+            {
+                var p = type.get_Parameter(BuiltInParameter.AUTO_JOIN_CONDITION_WALL);
                 if (p != null && !p.IsReadOnly)
-                    p.Set(id);
+                    p.Set(string.Equals(continuous, "horizontal", StringComparison.OrdinalIgnoreCase) ? 4 : 3);
+            }
+
+            var mullions = JsonCodec.FindObject(curtain, "mullions");
+            if (mullions != null || isNew)
+            {
+                foreach (var slot in new[]
+                {
+                    (Side: "vertical", Param: BuiltInParameter.AUTO_MULLION_INTERIOR_VERT),
+                    (Side: "horizontal", Param: BuiltInParameter.AUTO_MULLION_INTERIOR_HORIZ),
+                    (Side: "left", Param: BuiltInParameter.AUTO_MULLION_BORDER1_VERT),
+                    (Side: "right", Param: BuiltInParameter.AUTO_MULLION_BORDER2_VERT),
+                    (Side: "bottom", Param: BuiltInParameter.AUTO_MULLION_BORDER1_HORIZ),
+                    (Side: "top", Param: BuiltInParameter.AUTO_MULLION_BORDER2_HORIZ)
+                })
+                {
+                    string wanted = JsonCodec.GetString(mullions, slot.Side);
+                    ElementId id = ElementId.InvalidElementId;
+                    if (!string.IsNullOrWhiteSpace(wanted))
+                    {
+                        var mt = FindMullionType(b, wanted);
+                        if (mt == null)
+                            AddCurtainWarning(b, "CURTAIN_MULLION_TYPE_MISSING", name, $"Mullion type '{wanted}' ({slot.Side}) of wall type '{name}' is not in the project; that side has no mullion.");
+                        else
+                            id = mt.Id;
+                    }
+                    var p = type.get_Parameter(slot.Param);
+                    if (p != null && !p.IsReadOnly)
+                        p.Set(id);
+                }
             }
 
             string panel = JsonCodec.GetString(curtain, "panel");
@@ -380,11 +673,72 @@ namespace Bimmux.RevitDaemon
                 if (pt == null)
                     AddCurtainWarning(b, "CURTAIN_PANEL_TYPE_MISSING", name, $"Panel type '{panel}' of wall type '{name}' is not in the project; the default panel stays.");
                 else
-                    type.get_Parameter(BuiltInParameter.AUTO_PANEL_WALL)?.Set(pt.Id);
+                {
+                    var p = type.get_Parameter(BuiltInParameter.AUTO_PANEL_WALL);
+                    if (p != null && !p.IsReadOnly)
+                        p.Set(pt.Id);
+                }
+            }
+        }
+
+        /// <summary>
+        /// Creates a curtain wall type with mullions and panels set on the type, as a modeller would do it:
+        /// Revit then keeps them on every grid line, including lines added later by hand.
+        /// Existing types created by bimmux are updated in place when the IR changes; pre-existing project
+        /// types are never mutated and emit CURTAIN_TYPE_DIFFERS if their composition differs from IR.
+        /// </summary>
+        private static SystemTypeEnsureOutcome EnsureCurtainWallType(
+            BimBuildContext b,
+            Dictionary<string, object> curtain,
+            string name,
+            Dictionary<string, double> irPanelThicknessByName,
+            out List<string> updatedChanges)
+        {
+            updatedChanges = null;
+            var present = b.WallTypes.FirstOrDefault(t => string.Equals(t.Name, name, StringComparison.OrdinalIgnoreCase));
+            if (present != null)
+            {
+                if (present.Kind != WallKind.Curtain)
+                    throw CurtainEx("CURTAIN_TYPE_CONFLICT", $"Wall type '{name}' already exists in the project and is not a curtain wall type.", name);
+
+                bool isOwned = IsBimmuxOwnedElementType(present);
+                var actual = ReadCurtainWallTypeSnapshot(b.Doc, present);
+                double? expectedPanelThicknessMm = null;
+                string panelName = JsonCodec.GetString(curtain, "panel")?.Trim();
+                if (!string.IsNullOrEmpty(panelName) &&
+                    irPanelThicknessByName != null &&
+                    irPanelThicknessByName.TryGetValue(panelName, out double panelTh))
+                {
+                    expectedPanelThicknessMm = panelTh;
+                }
+
+                var eval = CurtainTypeDiffHelper.EvaluateCurtainWallType(name, actual, curtain, expectedPanelThicknessMm, isOwned);
+                if (eval.Action == ExistingTypeAction.WarnUnownedDiffers && eval.Warning != null)
+                {
+                    b.Warnings.Add(eval.Warning);
+                    return SystemTypeEnsureOutcome.Unchanged;
+                }
+                if (eval.Action == ExistingTypeAction.UpdateOwnedInPlace)
+                {
+                    ApplyCurtainWallTypeSpec(b, present, curtain, name, isNew: false);
+                    updatedChanges = eval.Differences;
+                    return SystemTypeEnsureOutcome.Updated;
+                }
+                return SystemTypeEnsureOutcome.Unchanged;
             }
 
+            var seed = b.WallTypes.FirstOrDefault(t => t.Kind == WallKind.Curtain);
+            if (seed == null)
+            {
+                AddCurtainWarning(b, "CURTAIN_TYPE_NOT_CREATED", name, $"No curtain wall type in the project to duplicate '{name}' from.");
+                return SystemTypeEnsureOutcome.Unchanged;
+            }
+
+            var type = (WallType)seed.Duplicate(name);
+            ApplyCurtainWallTypeSpec(b, type, curtain, name, isNew: true);
+            MarkBimmuxOwnedElementType(type);
             b.WallTypes.Add(type);
-            return true;
+            return SystemTypeEnsureOutcome.Created;
         }
 
         /// <summary>
