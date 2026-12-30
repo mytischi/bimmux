@@ -189,9 +189,12 @@ pub struct CurtainType {
     horizontal: Option<Bar>,
     /// left, right, bottom, top
     borders: [Option<Bar>; 4],
+    /// BIMCraft mullion type name -> IR bar of this wall type.
+    mullion_bars: HashMap<String, Bar>,
     panel: Option<String>,
     /// BIMCraft panel type -> IR panel type of this wall type.
     panel_names: HashMap<String, String>,
+    continuous: String,
     min_panel: f64,
 }
 
@@ -291,7 +294,6 @@ impl CurtainTypes {
             (name.to_string(), false)
         };
         let mut shifted: BTreeSet<String> = BTreeSet::new();
-        let mut mixed: BTreeSet<String> = BTreeSet::new();
         let mut wall_types = Vec::new();
 
         for (type_name, val) in &table("wall") {
@@ -317,11 +319,6 @@ impl CurtainTypes {
             let default_panel = layout.get("default_panel").and_then(Value::as_str).map(|n| out.resolve(n));
             let (vertical, horizontal) =
                 (most_used(v_all.iter().flatten().cloned()), most_used(h_all.iter().flatten().cloned()));
-            for (all, one) in [(&v_all, &vertical), (&h_all, &horizontal)] {
-                if all.iter().flatten().any(|n| Some(n) != one.as_ref()) {
-                    mixed.insert(type_name.clone());
-                }
-            }
 
             // How far the pattern's parts reach either side of BIMCraft's grid plane (its `envelope`).
             // The IR wall curve follows the grid plane, where curtain doors/windows and Revit's curtain grid stand.
@@ -342,8 +339,12 @@ impl CurtainTypes {
             }
             let (front, back) = reach.unwrap_or((0.0, 0.0));
 
+            let mut mullion_bars: HashMap<String, Bar> = HashMap::new();
             let mut bar = |name: Option<String>, out: &mut Vec<Value>| -> Option<Bar> {
                 let name = name?;
+                if let Some(existing) = mullion_bars.get(&name) {
+                    return Some(existing.clone());
+                }
                 let m = mullions.get(&name)?;
                 let profile = m.get("profile").unwrap_or(&Value::Null);
                 if num(m.get("offset_x")).abs() > SAME {
@@ -362,11 +363,26 @@ impl CurtainTypes {
                     }
                     out.push(def);
                 }
-                Some(Bar { name: ir_name, width })
+                let b = Bar { name: ir_name, width };
+                mullion_bars.insert(name, b.clone());
+                Some(b)
             };
             let vertical = bar(vertical, system_types);
             let horizontal = bar(horizontal, system_types);
             let borders = sides.map(|s| bar(s, system_types));
+            // Register all remaining project mullion types so mixed patterns and per-segment overrides resolve to IR system types.
+            let mut extra_mullions: Vec<String> = v_all
+                .iter()
+                .chain(&h_all)
+                .flatten()
+                .cloned()
+                .chain(mullions.keys().cloned())
+                .collect();
+            extra_mullions.sort();
+            extra_mullions.dedup();
+            for m_name in extra_mullions {
+                let _ = bar(Some(m_name), system_types);
+            }
 
             let panel = default_panel.clone().or_else(|| most_used(panel_list.iter().cloned()));
             panel_list.extend(default_panel);
@@ -408,9 +424,12 @@ impl CurtainTypes {
             if let Some(p) = &panel {
                 curtain.insert("panel".into(), json!(p));
             }
-            if layout.get("continuous").and_then(Value::as_str) == Some("horizontal") {
+            let continuous = if layout.get("continuous").and_then(Value::as_str) == Some("horizontal") {
                 curtain.insert("continuous".into(), json!("horizontal"));
-            }
+                "horizontal".to_string()
+            } else {
+                "vertical".to_string()
+            };
             wall_types.push(json!({ "kind": "wall", "name": type_name, "curtain": curtain }));
 
             let min_panel = layout.get("min_panel").and_then(Value::as_f64).unwrap_or(50.0);
@@ -424,8 +443,10 @@ impl CurtainTypes {
                     vertical,
                     horizontal,
                     borders,
+                    mullion_bars,
                     panel,
                     panel_names,
+                    continuous,
                     min_panel,
                 },
             );
@@ -439,16 +460,6 @@ impl CurtainTypes {
                     shifted.iter().cloned().collect::<Vec<_>>().join(", ")
                 ),
                 json!({ "types": shifted }),
-            );
-        }
-        if !mixed.is_empty() {
-            out.warn(
-                "BIMCRAFT_CURTAIN_MIXED_MULLIONS",
-                format!(
-                    "Curtain wall types with several mullion types in one direction get the most used one: {}.",
-                    mixed.iter().cloned().collect::<Vec<_>>().join(", ")
-                ),
-                json!({ "types": mixed }),
             );
         }
         out
@@ -516,71 +527,208 @@ impl CurtainTypes {
             .flatten()
             .filter_map(address)
             .collect();
-        if !gone.is_empty() {
-            notes.push("cells merged by removed grid segments stay separate panels without a mullion between them".to_string());
-        }
 
         let (nc, nr) = (columns.len(), rows.len());
         let past = |spans: &[Span]| spans.iter().filter(|s| !s.manual).map(|s| s.index + 1).max().unwrap_or(0);
         let index = |spans: &[Span], i: usize| spans.get(i).map_or_else(|| past(spans), |s| s.index);
-        let picked = |grid: &str, r: usize, c: usize| {
-            t.layout.get(grid).and_then(|g| g.get(r)).and_then(|x| x.get(c)).is_some_and(|p| p.is_object())
-        };
-        let mut other_type = false;
-        // Whether a mullion stands at an address, by its exception or else by the pattern.
-        let mut stands = |part: &str, column: i64, row: i64, pattern: bool| {
-            let at = (part.to_string(), column, row);
-            if gone.contains(&at) {
-                return false;
-            }
-            match parts.get(&at) {
-                Some(None) => false,
-                Some(Some(_)) => {
-                    other_type = true;
-                    true
-                }
-                None => pattern,
+        let pattern_bar = |grid: &str, r: usize, c: usize, fallback: &Option<Bar>| -> Option<Bar> {
+            let entry = t.layout.get(grid).and_then(|g| g.get(r)).and_then(|x| x.get(c))?;
+            let obj = entry.as_object()?;
+            if let Some(raw_name) = obj.get("type").and_then(Value::as_str) {
+                let resolved = self.resolve(raw_name);
+                t.mullion_bars.get(&resolved).cloned().or_else(|| fallback.clone())
+            } else {
+                fallback.clone()
             }
         };
+
+        let mut unresolved_mullions = false;
         let mut missing: Vec<Value> = Vec::new();
+        let mut mullion_types: Vec<Value> = Vec::new();
+        let mut removed_grid_segments: Vec<Value> = Vec::new();
+
         let mut vertical = vec![vec![0.0; nr]; nc + 1];
         for (i, line) in vertical.iter_mut().enumerate() {
             for (r, cell) in line.iter_mut().enumerate() {
-                let (bar, pattern) = match i {
-                    0 => (&t.borders[0], t.borders[0].is_some()),
-                    _ if i == nc => (&t.borders[1], t.borders[1].is_some()),
-                    _ => (&t.vertical, columns[i].manual || picked("vertical", rows[r].seg, columns[i].seg)),
+                let default_bar = match i {
+                    0 => &t.borders[0],
+                    _ if i == nc => &t.borders[1],
+                    _ => &t.vertical,
                 };
-                if stands("vertical", index(&columns, i), rows[r].index, pattern) {
-                    *cell = width(bar);
-                } else if bar.is_some() {
-                    let (column, side) = if i == nc { (nc - 1, "right") } else { (i, "left") };
-                    missing.push(json!({ "column": column, "row": r, "side": side }));
+                let at = ("vertical".to_string(), index(&columns, i), rows[r].index);
+                if gone.contains(&at) {
+                    if i > 0 && i < nc {
+                        removed_grid_segments.push(json!({
+                            "axis": "v",
+                            "line_index": i - 1,
+                            "segment_index": r
+                        }));
+                    } else if default_bar.is_some() {
+                        let (column, side) = if i == nc { (nc - 1, "right") } else { (i, "left") };
+                        missing.push(json!({ "column": column, "row": r, "side": side }));
+                    }
+                    continue;
+                }
+                let actual: Option<Bar> = match parts.get(&at) {
+                    Some(None) => None,
+                    Some(Some(raw_type)) => match t.mullion_bars.get(raw_type) {
+                        Some(bar) => Some(bar.clone()),
+                        None => {
+                            unresolved_mullions = true;
+                            default_bar.clone()
+                        }
+                    },
+                    None => match i {
+                        0 => t.borders[0].clone(),
+                        _ if i == nc => t.borders[1].clone(),
+                        _ if columns[i].manual => t.vertical.clone(),
+                        _ => pattern_bar("vertical", rows[r].seg, columns[i].seg, &t.vertical),
+                    },
+                };
+                match actual {
+                    Some(bar) => {
+                        *cell = bar.width;
+                        if default_bar.as_ref().map(|d| d.name.as_str()) != Some(bar.name.as_str()) {
+                            let (column, side) = if i == nc { (nc - 1, "right") } else { (i, "left") };
+                            mullion_types.push(json!({
+                                "column": column,
+                                "row": r,
+                                "side": side,
+                                "type": bar.name
+                            }));
+                        }
+                    }
+                    None => {
+                        if default_bar.is_some() {
+                            let (column, side) = if i == nc { (nc - 1, "right") } else { (i, "left") };
+                            missing.push(json!({ "column": column, "row": r, "side": side }));
+                        }
+                    }
                 }
             }
         }
         let mut horizontal = vec![vec![0.0; nc]; nr + 1];
         for (j, line) in horizontal.iter_mut().enumerate() {
             for (c, cell) in line.iter_mut().enumerate() {
-                let (bar, pattern) = match j {
-                    0 => (&t.borders[2], t.borders[2].is_some()),
-                    _ if j == nr => (&t.borders[3], t.borders[3].is_some()),
-                    _ => (&t.horizontal, rows[j].manual || picked("horizontal", rows[j].seg, columns[c].seg)),
+                let default_bar = match j {
+                    0 => &t.borders[2],
+                    _ if j == nr => &t.borders[3],
+                    _ => &t.horizontal,
                 };
-                if stands("horizontal", columns[c].index, index(&rows, j), pattern) {
-                    *cell = width(bar);
-                } else if bar.is_some() {
-                    let (row, side) = if j == nr { (nr - 1, "top") } else { (j, "bottom") };
-                    missing.push(json!({ "column": c, "row": row, "side": side }));
+                let at = ("horizontal".to_string(), columns[c].index, index(&rows, j));
+                if gone.contains(&at) {
+                    if j > 0 && j < nr {
+                        removed_grid_segments.push(json!({
+                            "axis": "u",
+                            "line_index": j - 1,
+                            "segment_index": c
+                        }));
+                    } else if default_bar.is_some() {
+                        let (row, side) = if j == nr { (nr - 1, "top") } else { (j, "bottom") };
+                        missing.push(json!({ "column": c, "row": row, "side": side }));
+                    }
+                    continue;
+                }
+                let actual: Option<Bar> = match parts.get(&at) {
+                    Some(None) => None,
+                    Some(Some(raw_type)) => match t.mullion_bars.get(raw_type) {
+                        Some(bar) => Some(bar.clone()),
+                        None => {
+                            unresolved_mullions = true;
+                            default_bar.clone()
+                        }
+                    },
+                    None => match j {
+                        0 => t.borders[2].clone(),
+                        _ if j == nr => t.borders[3].clone(),
+                        _ if rows[j].manual => t.horizontal.clone(),
+                        _ => pattern_bar("horizontal", rows[j].seg, columns[c].seg, &t.horizontal),
+                    },
+                };
+                match actual {
+                    Some(bar) => {
+                        *cell = bar.width;
+                        if default_bar.as_ref().map(|d| d.name.as_str()) != Some(bar.name.as_str()) {
+                            let (row, side) = if j == nr { (nr - 1, "top") } else { (j, "bottom") };
+                            mullion_types.push(json!({
+                                "column": c,
+                                "row": row,
+                                "side": side,
+                                "type": bar.name
+                            }));
+                        }
+                    }
+                    None => {
+                        if default_bar.is_some() {
+                            let (row, side) = if j == nr { (nr - 1, "top") } else { (j, "bottom") };
+                            missing.push(json!({ "column": c, "row": row, "side": side }));
+                        }
+                    }
                 }
             }
         }
-        if other_type {
-            notes.push("mullions given another type by hand keep the type's own mullion".to_string());
+        if unresolved_mullions {
+            notes.push("mullions with an unknown type keep the type's own mullion".to_string());
         }
 
+        // Per-node join order overrides (from BIMCraft `joins` or `mullion_joins`).
+        let mut join_map: BTreeMap<(usize, usize), String> = BTreeMap::new();
+        let line_pos = |spans: &[Span], target_idx: i64| -> Option<usize> {
+            if let Some(pos) = spans.iter().position(|s| s.index == target_idx) {
+                Some(pos)
+            } else if target_idx == past(spans) {
+                Some(spans.len())
+            } else {
+                None
+            }
+        };
+        let raw_joins = edits
+            .and_then(|e| e.get("joins").or_else(|| e.get("mullion_joins")))
+            .and_then(Value::as_array);
+        for item in raw_joins.into_iter().flatten() {
+            let cont_raw = item
+                .get("continuous")
+                .or_else(|| item.get("join"))
+                .and_then(Value::as_str);
+            let Some(cont) = cont_raw.filter(|s| *s == "vertical" || *s == "horizontal") else {
+                continue;
+            };
+            let coords = if let (Some(u), Some(v)) = (
+                item.get("u_index").and_then(Value::as_u64),
+                item.get("v_index").and_then(Value::as_u64),
+            ) {
+                let (u, v) = (u as usize, v as usize);
+                (u <= nr && v <= nc).then_some((u, v))
+            } else {
+                let at_obj = item.get("at").unwrap_or(item);
+                match (
+                    at_obj.get("column").and_then(Value::as_i64),
+                    at_obj.get("row").and_then(Value::as_i64),
+                ) {
+                    (Some(col_idx), Some(row_idx)) => {
+                        match (line_pos(&rows, row_idx), line_pos(&columns, col_idx)) {
+                            (Some(u), Some(v)) => Some((u, v)),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                }
+            };
+            if let Some((u, v)) = coords {
+                if cont != t.continuous {
+                    join_map.insert((u, v), cont.to_string());
+                } else {
+                    join_map.remove(&(u, v));
+                }
+            }
+        }
+        let mullion_joins: Vec<Value> = join_map
+            .into_iter()
+            .map(|((u, v), cont)| json!({ "u_index": u, "v_index": v, "continuous": cont }))
+            .collect();
+
         let mut panels: Vec<Value> = Vec::new();
-        let mut empty = 0usize;
+        let mut unresolved_panels = 0usize;
         for (r, row) in rows.iter().enumerate() {
             for (c, column) in columns.iter().enumerate() {
                 let filled = |k: &str| {
@@ -602,15 +750,24 @@ impl CurtainTypes {
                         .or_else(|| t.layout.get("default_panel").and_then(Value::as_str))
                         .map(|n| self.resolve(n)),
                 };
-                match name.and_then(|n| t.panel_names.get(&n)) {
-                    None => empty += 1,
-                    Some(n) if Some(n) != t.panel.as_ref() => panels.push(json!({ "column": c, "row": r, "type": n })),
-                    _ => {}
+                match name {
+                    None => {
+                        if t.panel.is_some() {
+                            panels.push(json!({ "column": c, "row": r, "type": "Empty" }));
+                        }
+                    }
+                    Some(raw_n) => match t.panel_names.get(&raw_n) {
+                        None => unresolved_panels += 1,
+                        Some(n) if Some(n) != t.panel.as_ref() => {
+                            panels.push(json!({ "column": c, "row": r, "type": n }));
+                        }
+                        _ => {}
+                    },
                 }
             }
         }
-        if empty > 0 && t.panel.is_some() {
-            notes.push(format!("{empty} empty cell(s) get the type's panel"));
+        if unresolved_panels > 0 && t.panel.is_some() {
+            notes.push(format!("{unresolved_panels} cell(s) with an unknown panel type get the type's panel"));
         }
         if edits.and_then(|e| e.get("walled")).and_then(Value::as_array).is_some_and(|a| !a.is_empty()) {
             notes.push("cells filled by a wall get the type's panel behind it".to_string());
@@ -623,6 +780,23 @@ impl CurtainTypes {
         }
         if !missing.is_empty() {
             spec["remove_mullions"] = Value::Array(missing);
+        }
+        if !mullion_types.is_empty() {
+            spec["mullion_types"] = Value::Array(mullion_types);
+        }
+        if !removed_grid_segments.is_empty() {
+            fn seg_sort_key(v: &Value) -> (&str, u64, u64) {
+                (
+                    v.get("axis").and_then(Value::as_str).unwrap_or(""),
+                    v.get("line_index").and_then(Value::as_u64).unwrap_or(0),
+                    v.get("segment_index").and_then(Value::as_u64).unwrap_or(0),
+                )
+            }
+            removed_grid_segments.sort_by(|a, b| seg_sort_key(a).cmp(&seg_sort_key(b)));
+            spec["removed_grid_segments"] = Value::Array(removed_grid_segments);
+        }
+        if !mullion_joins.is_empty() {
+            spec["mullion_joins"] = Value::Array(mullion_joins);
         }
         Some(CurtainPlan { spec, thickness: t.thickness, notes, columns, rows, vertical, horizontal })
     }
@@ -884,3 +1058,7 @@ mod tests {
         assert_eq!(offsets.get("Glazed_Off"), Some(&15.0));
     }
 }
+
+#[cfg(test)]
+#[path = "curtain_tests.rs"]
+mod curtain_tests;

@@ -145,10 +145,12 @@ namespace Bimmux.RevitDaemon
             var outDiagnostics = new List<object>();
             var outSystemTypes = new List<object>();
             var seenSystemTypeNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var outMaterials = new List<object>();
+            var seenMaterialNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var pulledHostElementSyncKeys = new Dictionary<long, string>();
             bool pulledAnyMep = false;
 
-            PullFromDocument(doc, ctx, null, null, cats, trackedOnly, includeInserts, insertsAsInstances, includeQuantities, extraParams, outElements, outDiagnostics, outSystemTypes, seenSystemTypeNames, ref pulledAnyMep, pulledHostElementSyncKeys);
+            PullFromDocument(doc, ctx, null, null, cats, trackedOnly, includeInserts, insertsAsInstances, includeQuantities, extraParams, outElements, outDiagnostics, outSystemTypes, seenSystemTypeNames, ref pulledAnyMep, pulledHostElementSyncKeys, outMaterials, seenMaterialNames);
 
             int linksIncluded = 0;
             if (includeLinks)
@@ -165,7 +167,7 @@ namespace Bimmux.RevitDaemon
                         ["link_instance_id"] = linkInst.Id.Value
                     };
                     // Linked elements are usually untracked in host ES, so always pull all requested categories from links
-                    PullFromDocument(linkDoc, ctx, xf, linkMeta, cats, trackedOnly: false, includeInserts: includeInserts, insertsAsInstances: insertsAsInstances, includeQuantities: includeQuantities, extraParams: extraParams, outElements: outElements, outDiagnostics: outDiagnostics, outSystemTypes: outSystemTypes, seenSystemTypeNames: seenSystemTypeNames, ref pulledAnyMep);
+                    PullFromDocument(linkDoc, ctx, xf, linkMeta, cats, trackedOnly: false, includeInserts: includeInserts, insertsAsInstances: insertsAsInstances, includeQuantities: includeQuantities, extraParams: extraParams, outElements: outElements, outDiagnostics: outDiagnostics, outSystemTypes: outSystemTypes, seenSystemTypeNames: seenSystemTypeNames, ref pulledAnyMep, outMaterials: outMaterials, seenMaterialNames: seenMaterialNames);
                     linksIncluded++;
                 }
             }
@@ -191,7 +193,7 @@ namespace Bimmux.RevitDaemon
 
             var resultDoc = new Dictionary<string, object>(StringComparer.Ordinal)
             {
-                ["schema_version"] = includeDrawings ? "0.4" : (outSystemTypes.Count > 0 ? "0.3" : (pulledAnyMep ? "0.2" : "0.1")),
+                ["schema_version"] = includeDrawings ? "0.4" : ((outSystemTypes.Count > 0 || outMaterials.Count > 0) ? "0.3" : (pulledAnyMep ? "0.2" : "0.1")),
                 ["units"] = units,
                 ["coord_system"] = new Dictionary<string, object>(StringComparer.Ordinal)
                 {
@@ -214,6 +216,8 @@ namespace Bimmux.RevitDaemon
                 },
                 ["elements"] = outElements
             };
+            if (outMaterials.Count > 0)
+                resultDoc["materials"] = outMaterials;
             if (outSystemTypes.Count > 0)
                 resultDoc["system_types"] = outSystemTypes;
             if (includeDrawings && outAnnotationTypes != null && outAnnotationTypes.Count > 0)
@@ -296,6 +300,45 @@ namespace Bimmux.RevitDaemon
             };
         }
 
+        private static bool TryGetPulledInstanceLocation(FamilyInstance fi, out XYZ pt, out LocationPoint lp)
+        {
+            pt = null;
+            lp = null;
+            if (fi == null)
+                return false;
+            if (fi.Location is LocationPoint locPt && locPt.Point != null)
+            {
+                pt = locPt.Point;
+                lp = locPt;
+                return true;
+            }
+            // Doors and windows hosted in curtain wall cells often have a bare Location instead of LocationPoint.
+            if (BimBuilder.IsCurtainInsert(fi) && fi.Host is Wall hw && hw.CurtainGrid != null)
+            {
+                try
+                {
+                    var xf = fi.GetTransform();
+                    if (xf?.Origin != null)
+                    {
+                        pt = xf.Origin;
+                        return true;
+                    }
+                }
+                catch { }
+                try
+                {
+                    var bb = fi.get_BoundingBox(null);
+                    if (bb != null && bb.Min != null && bb.Max != null)
+                    {
+                        pt = (bb.Min + bb.Max) * 0.5;
+                        return true;
+                    }
+                }
+                catch { }
+            }
+            return false;
+        }
+
         private static void PullFromDocument(
             Document targetDoc,
             CoordContext ctx,
@@ -312,7 +355,9 @@ namespace Bimmux.RevitDaemon
             List<object> outSystemTypes,
             HashSet<string> seenSystemTypeNames,
             ref bool pulledAnyMep,
-            Dictionary<long, string> outElementSyncKeys = null)
+            Dictionary<long, string> outElementSyncKeys = null,
+            List<object> outMaterials = null,
+            HashSet<string> seenMaterialNames = null)
         {
             bool Want(string name) => cats.Contains("all") || cats.Contains(name);
             bool isLink = linkMeta != null;
@@ -394,8 +439,15 @@ namespace Bimmux.RevitDaemon
                         TryGetCompoundStructureWidthFt(w.WallType),
                         new[] { wallWidthFt });
                     double thicknessMm = wallThicknessMm ?? Math.Round(UnitUtils.ConvertFromInternalUnits(w.Width, UnitTypeId.Millimeters), 2);
-                    if (w.WallType != null && w.WallType.Kind != WallKind.Curtain && wallThicknessMm.HasValue)
+                    if (w.WallType != null && w.WallType.Kind == WallKind.Curtain)
+                    {
+                        BimBuilder.RegisterPulledCurtainSystemTypesAndMaterials(
+                            targetDoc, w, outSystemTypes, seenSystemTypeNames, outMaterials, seenMaterialNames);
+                    }
+                    else if (w.WallType != null && wallThicknessMm.HasValue)
+                    {
                         TryRegisterPulledSystemType("wall", w.WallType.Name, wallThicknessMm, outSystemTypes, seenSystemTypeNames);
+                    }
 
                     var fields = new Dictionary<string, object>(StringComparer.Ordinal)
                     {
@@ -429,14 +481,37 @@ namespace Bimmux.RevitDaemon
 
                     if (insertsAsInstances)
                     {
-                        IList<ElementId> insIds = null;
-                        try { insIds = w.FindInserts(true, false, true, true); } catch { }
-                        if (insIds != null && insIds.Count > 0)
+                        var candidateInsIds = new List<ElementId>();
+                        try
                         {
-                            foreach (var insId in insIds)
+                            var found = w.FindInserts(true, false, true, true);
+                            if (found != null) candidateInsIds.AddRange(found);
+                        }
+                        catch { }
+                        if (w.CurtainGrid != null)
+                        {
+                            try
+                            {
+                                var panelIds = w.CurtainGrid.GetPanelIds();
+                                if (panelIds != null)
+                                {
+                                    foreach (var pid in panelIds)
+                                    {
+                                        var pEl = targetDoc.GetElement(pid);
+                                        if (pEl is FamilyInstance pfi && BimBuilder.IsCurtainInsert(pfi))
+                                            candidateInsIds.Add(pid);
+                                    }
+                                }
+                            }
+                            catch { }
+                        }
+
+                        if (candidateInsIds.Count > 0)
+                        {
+                            foreach (var insId in candidateInsIds)
                             {
                                 var insEl = targetDoc.GetElement(insId);
-                                if (!(insEl is FamilyInstance fi) || !(fi.Location is LocationPoint flp))
+                                if (!(insEl is FamilyInstance fi) || !TryGetPulledInstanceLocation(fi, out XYZ insPt, out LocationPoint flp))
                                     continue;
 
                                 var fiTrack = ElementTracker.TryRead(fi);
@@ -452,7 +527,7 @@ namespace Bimmux.RevitDaemon
                                         ["family_name"] = fi.Symbol?.FamilyName ?? string.Empty,
                                         ["type_name"] = fi.Symbol?.Name ?? string.Empty,
                                         ["level"] = fiLvl?.Name ?? string.Empty,
-                                        ["location"] = ctx.FromRevitXyz(XfPt(flp.Point))
+                                        ["location"] = ctx.FromRevitXyz(XfPt(insPt))
                                     };
 
                                     if (TryExtractFamilyInstanceRotationRad(fi, flp, out double insRotRad, out _))
@@ -1449,8 +1524,8 @@ namespace Bimmux.RevitDaemon
                 {
                     if (emittedInsertElementIds.Contains(fi.Id.Value)) continue;
                     if (emittedMepEquipmentIds.Contains(fi.Id.Value)) continue;
-                    // Mullions and panels come back with their curtain wall, not as loose instances.
-                    if ((fi is Mullion || fi is Panel) && fi.Host is Wall) continue;
+                    // Mullions and non-insert panels come back with their curtain wall, not as loose instances.
+                    if ((fi is Mullion || (fi is Panel && !BimBuilder.IsCurtainInsert(fi))) && fi.Host is Wall) continue;
 
                     var track = ElementTracker.TryRead(fi);
                     // Only pull 3D model/component family instances that aren't already exported as Columns/Beams
@@ -1471,14 +1546,16 @@ namespace Bimmux.RevitDaemon
                         catIdVal == (long)BuiltInCategory.OST_StructuralFraming)
                         continue;
 
-                    if (!(fi.Location is LocationPoint lp)) continue;
+                    if (!TryGetPulledInstanceLocation(fi, out XYZ fiPt, out LocationPoint lp)) continue;
                     try
                     {
                         var lvl = targetDoc.GetElement(fi.LevelId) as Level;
+                        if (lvl == null && fi.Host is Wall hostWallLvl)
+                            lvl = targetDoc.GetElement(hostWallLvl.LevelId) as Level;
                         var fields = new Dictionary<string, object>(StringComparer.Ordinal)
                         {
                             ["level"] = lvl?.Name ?? string.Empty,
-                            ["location"] = ctx.FromRevitXyz(XfPt(lp.Point)),
+                            ["location"] = ctx.FromRevitXyz(XfPt(fiPt)),
                             ["category"] = fi.Category != null ? ((BuiltInCategory)fi.Category.Id.Value).ToString() : string.Empty,
                             ["family_name"] = fi.Symbol?.FamilyName ?? string.Empty,
                             ["type_name"] = fi.Symbol?.Name ?? string.Empty

@@ -248,8 +248,19 @@ namespace Bimmux.RevitDaemon
             string wanted = name.Trim();
             var symbols = new FilteredElementCollector(b.Doc).OfClass(typeof(FamilySymbol))
                 .OfCategory(BuiltInCategory.OST_CurtainWallPanels).Cast<FamilySymbol>().ToList();
-            return symbols.FirstOrDefault(t => string.Equals(t.Name, wanted, StringComparison.OrdinalIgnoreCase))
+            var direct = symbols.FirstOrDefault(t => string.Equals(t.Name, wanted, StringComparison.OrdinalIgnoreCase))
                 ?? symbols.FirstOrDefault(t => string.Equals(t.FamilyName + ": " + t.Name, wanted, StringComparison.OrdinalIgnoreCase));
+            if (direct != null)
+                return direct;
+
+            if (CurtainFidelityHelper.IsEmptyPanelTypeName(wanted))
+            {
+                return symbols.FirstOrDefault(t =>
+                    CurtainFidelityHelper.IsEmptyPanelTypeName(t.Name) ||
+                    CurtainFidelityHelper.IsEmptyPanelTypeName(t.FamilyName) ||
+                    CurtainFidelityHelper.IsEmptyPanelTypeName(t.FamilyName + ": " + t.Name));
+            }
+            return null;
         }
 
         internal static bool IsBimmuxOwnedElementType(ElementType type)
@@ -1286,8 +1297,12 @@ namespace Bimmux.RevitDaemon
 
             bool hasColumns = spec.TryGetValue("columns", out var colRaw) && colRaw != null;
             bool hasRows = spec.TryGetValue("rows", out var rowRaw) && rowRaw != null;
-            bool hasPanels = spec.TryGetValue("panels", out var panRaw) && panRaw != null;
+            bool hasPanels = CurtainFidelityHelper.ShouldSyncCellPanels(spec);
             bool hasRemoved = spec.TryGetValue("remove_mullions", out var remRaw) && remRaw != null;
+            bool hasMullionTypes = spec.TryGetValue("mullion_types", out var mtRaw) && mtRaw != null;
+            bool hasRemovedGrid = (spec.TryGetValue("removed_grid_segments", out var rgsRaw) && rgsRaw != null)
+                || (spec.TryGetValue("merged_cells", out var mcRaw) && mcRaw != null);
+            bool hasMullionJoins = spec.TryGetValue("mullion_joins", out var mjRaw) && mjRaw != null;
 
             List<double> Lines(string axis, double totalFt) =>
                 CurtainLinePositionsMm(ReadNumberList(spec, axis).Select(x => b.Ctx.ToFeet(x) * 304.8).ToList(), totalFt * 304.8, axis, syncKey)
@@ -1297,10 +1312,19 @@ namespace Bimmux.RevitDaemon
             if (hasRows)
                 SyncGridLines(b, f, true, Lines("rows", f.Height), true, syncKey);
 
-            if (hasColumns || hasRows || hasPanels)
+            // Remove/restore interior grid segments BEFORE panels and mullions so merged cells form first.
+            if (hasColumns || hasRows || hasRemovedGrid)
+                SyncRemovedGridSegments(b, f, spec, syncKey);
+
+            // Only override cell panels when `curtain.panels` is explicitly supplied; omitting it preserves existing panels on update.
+            if (hasPanels)
                 SyncCellPanels(b, f, spec, syncKey);
-            if (hasColumns || hasRows || hasRemoved)
+            if (hasColumns || hasRows || hasRemoved || hasRemovedGrid)
                 SyncRemovedMullions(b, f, spec, syncKey);
+            if (hasColumns || hasRows || hasMullionTypes)
+                SyncMullionTypes(b, f, spec, hasMullionTypes, syncKey);
+            if (hasMullionJoins)
+                SyncMullionJoins(b, f, spec, syncKey);
         }
 
         // ------------------------------------------------------------------
@@ -1501,13 +1525,52 @@ namespace Bimmux.RevitDaemon
             {
                 if (!(f.Wall.Document.GetElement(id) is FamilyInstance panel))
                     continue;
-                var o = panel.GetTransform().Origin;
-                int col = CurtainCellAt(v, f.Length, f.Along(o), 1e-4);
-                // The origin is at the bottom of the cell, on or just above its grid line.
-                int row = CurtainCellAt(u, f.Height, o.Z - f.BaseZ + 0.01, 1e-4);
-                var cell = cells.FirstOrDefault(x => x.Column == col && x.Row == row);
-                if (cell != null)
-                    cell.Filling = panel;
+                bool matchedAny = false;
+                try
+                {
+                    var bb = panel.get_BoundingBox(null);
+                    if (bb != null && bb.Min != null && bb.Max != null)
+                    {
+                        var corners = new[]
+                        {
+                            new XYZ(bb.Min.X, bb.Min.Y, bb.Min.Z),
+                            new XYZ(bb.Max.X, bb.Min.Y, bb.Min.Z),
+                            new XYZ(bb.Min.X, bb.Max.Y, bb.Min.Z),
+                            new XYZ(bb.Max.X, bb.Max.Y, bb.Min.Z)
+                        };
+                        double minAlong = corners.Min(p => f.Along(p));
+                        double maxAlong = corners.Max(p => f.Along(p));
+                        double minZ = bb.Min.Z - f.BaseZ;
+                        double maxZ = bb.Max.Z - f.BaseZ;
+                        if (maxAlong - minAlong > 1e-4 && maxZ - minZ > 1e-4)
+                        {
+                            foreach (var cell in cells)
+                            {
+                                double cMid = (cell.Left + cell.Right) / 2.0;
+                                double rMid = (cell.Bottom + cell.Top) / 2.0;
+                                if (cMid >= minAlong - 1e-3 && cMid <= maxAlong + 1e-3 &&
+                                    rMid >= minZ - 1e-3 && rMid <= maxZ + 1e-3)
+                                {
+                                    if (cell.Filling == null)
+                                        cell.Filling = panel;
+                                    matchedAny = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                catch { }
+
+                if (!matchedAny)
+                {
+                    var o = panel.GetTransform().Origin;
+                    int col = CurtainCellAt(v, f.Length, f.Along(o), 1e-4);
+                    // The origin is at the bottom of the cell, on or just above its grid line.
+                    int row = CurtainCellAt(u, f.Height, o.Z - f.BaseZ + 0.01, 1e-4);
+                    var cell = cells.FirstOrDefault(x => x.Column == col && x.Row == row);
+                    if (cell != null && cell.Filling == null)
+                        cell.Filling = panel;
+                }
             }
             return cells;
         }
@@ -1526,7 +1589,7 @@ namespace Bimmux.RevitDaemon
             return cell;
         }
 
-        private static bool IsCurtainInsert(Element e)
+        internal static bool IsCurtainInsert(Element e)
         {
             long cat = e?.Category?.Id.Value ?? 0L;
             return cat == (long)BuiltInCategory.OST_Doors || cat == (long)BuiltInCategory.OST_Windows;
@@ -1561,6 +1624,7 @@ namespace Bimmux.RevitDaemon
             }
 
             var typical = f.Wall.WallType.get_Parameter(BuiltInParameter.AUTO_PANEL_WALL)?.AsElementId() ?? ElementId.InvalidElementId;
+            var processedPanels = new HashSet<long>();
             foreach (var cell in ReadCells(f))
             {
                 // Doors and windows are elements of their own: they are placed, changed and removed by their own IR element.
@@ -1570,13 +1634,382 @@ namespace Bimmux.RevitDaemon
                     continue;
                 }
                 if (wanted.TryGetValue((cell.Column, cell.Row), out var typeId))
+                {
                     SetCellFilling(b.Doc, f, cell.Filling, typeId);
-                else if (typical != ElementId.InvalidElementId)
+                    processedPanels.Add(cell.Filling.Id.Value);
+                }
+                else if (typical != ElementId.InvalidElementId && !processedPanels.Contains(cell.Filling.Id.Value))
+                {
                     SetCellFilling(b.Doc, f, cell.Filling, typical);
+                    processedPanels.Add(cell.Filling.Id.Value);
+                }
                 wanted.Remove((cell.Column, cell.Row));
             }
             foreach (var left in wanted.Keys)
                 AddCurtainWarning(b, "CURTAIN_CELL_NOT_FOUND", syncKey, $"No cell column {left.Item1}, row {left.Item2} for the panel in 'curtain.panels'.");
+        }
+
+        // ------------------------------------------------------------------
+        // Removed interior grid segments / merged cells, per-segment mullions, per-node joins
+        // ------------------------------------------------------------------
+
+        private static void SyncRemovedGridSegments(BimBuildContext b, CurtainFrame f, Dictionary<string, object> spec, string syncKey)
+        {
+            b.Doc.Regenerate();
+            var vLines = GridLines(f, false);
+            var uLines = GridLines(f, true);
+            int colCount = vLines.Count + 1;
+            int rowCount = uLines.Count + 1;
+
+            var invalid = new List<string>();
+            var wantedList = CurtainFidelityHelper.ResolveRemovedGridSegments(spec, colCount, rowCount, invalid);
+            foreach (var bad in invalid)
+                AddCurtainWarning(b, "CURTAIN_GRID_SEGMENT_NOT_FOUND", syncKey, $"Invalid removed grid segment '{bad}' on curtain wall '{syncKey}'.");
+
+            var wantedSet = new HashSet<(bool Horizontal, int LineIndex, int SegmentIndex)>(wantedList);
+
+            var vBounds = new List<double> { 0.0 };
+            vBounds.AddRange(vLines.Select(x => x.At));
+            vBounds.Add(f.Length);
+
+            var uBounds = new List<double> { 0.0 };
+            uBounds.AddRange(uLines.Select(x => x.At));
+            uBounds.Add(f.Height);
+
+            bool changed = false;
+            foreach (bool horizontal in new[] { false, true })
+            {
+                var lines = horizontal ? uLines : vLines;
+                var crossBounds = horizontal ? vBounds : uBounds;
+                int segCount = crossBounds.Count - 1;
+
+                for (int lineIdx = 0; lineIdx < lines.Count; lineIdx++)
+                {
+                    var line = lines[lineIdx].Line;
+                    double lineAt = lines[lineIdx].At;
+
+                    // 1. Restore any previously skipped segment that is no longer in wantedSet.
+                    try
+                    {
+                        var toRestore = new List<Curve>();
+                        foreach (Curve seg in line.SkippedSegmentCurves)
+                        {
+                            bool stillWanted = false;
+                            for (int s = 0; s < segCount; s++)
+                            {
+                                double segMid = (crossBounds[s] + crossBounds[s + 1]) / 2.0;
+                                if (InSegment(f, horizontal, seg, segMid) && wantedSet.Contains((horizontal, lineIdx, s)))
+                                {
+                                    stillWanted = true;
+                                    break;
+                                }
+                            }
+                            if (!stillWanted)
+                                toRestore.Add(seg);
+                        }
+                        foreach (var seg in toRestore)
+                        {
+                            try
+                            {
+                                line.AddSegment(seg);
+                                changed = true;
+                            }
+                            catch (Exception ex)
+                            {
+                                AddCurtainWarning(b, "CURTAIN_GRID_SEGMENT_RESTORE_FAILED", syncKey,
+                                    $"Could not restore {(horizontal ? "horizontal" : "vertical")} grid segment on line {lineIdx}: {ex.Message}");
+                            }
+                        }
+                    }
+                    catch { }
+
+                    // 2. Remove wanted interior segments from ExistingSegmentCurves.
+                    var targetSegIndices = wantedSet
+                        .Where(x => x.Horizontal == horizontal && x.LineIndex == lineIdx)
+                        .Select(x => x.SegmentIndex)
+                        .OrderBy(x => x)
+                        .ToList();
+                    if (targetSegIndices.Count == 0)
+                        continue;
+
+                    foreach (int segIdx in targetSegIndices)
+                    {
+                        double segMid = (crossBounds[segIdx] + crossBounds[segIdx + 1]) / 2.0;
+                        Curve matchCurve = null;
+                        foreach (Curve seg in line.ExistingSegmentCurves)
+                        {
+                            if (InSegment(f, horizontal, seg, segMid))
+                            {
+                                matchCurve = seg;
+                                break;
+                            }
+                        }
+                        if (matchCurve == null)
+                            continue;
+
+                        try
+                        {
+                            // Remove any locked mullion sitting on this segment first so RemoveSegment never fails.
+                            var m = FindMullionAt(f, horizontal, lineAt, segMid);
+                            if (m != null)
+                            {
+                                if (m.Lock) m.Lock = false;
+                                b.Doc.Delete(m.Id);
+                            }
+                            line.RemoveSegment(matchCurve);
+                            changed = true;
+                        }
+                        catch (Exception ex)
+                        {
+                            AddCurtainWarning(b, "CURTAIN_GRID_SEGMENT_REMOVE_FAILED", syncKey,
+                                $"Could not remove {(horizontal ? "horizontal" : "vertical")} grid line {lineIdx} segment {segIdx}: {ex.Message}");
+                        }
+                    }
+                }
+            }
+
+            if (changed)
+                b.Doc.Regenerate();
+        }
+
+        private static void SyncMullionTypes(
+            BimBuildContext b,
+            CurtainFrame f,
+            Dictionary<string, object> spec,
+            bool hasExplicitMullionTypes,
+            string syncKey)
+        {
+            var vLines = GridLines(f, false);
+            var uLines = GridLines(f, true);
+            int colCount = vLines.Count + 1;
+            int rowCount = uLines.Count + 1;
+
+            var invalid = new List<string>();
+            var overrides = CurtainFidelityHelper.ResolveMullionTypeOverrides(spec, colCount, rowCount, invalid);
+            foreach (var bad in invalid)
+                AddCurtainWarning(b, "CURTAIN_MULLION_OVERRIDE_INVALID", syncKey, $"Invalid 'curtain.mullion_types' entry '{bad}'.");
+
+            if (overrides.Count == 0 && !hasExplicitMullionTypes)
+                return;
+
+            var vBounds = new List<double> { 0.0 };
+            vBounds.AddRange(vLines.Select(x => x.At));
+            vBounds.Add(f.Length);
+
+            var uBounds = new List<double> { 0.0 };
+            uBounds.AddRange(uLines.Select(x => x.At));
+            uBounds.Add(f.Height);
+
+            MullionType ResolveOrEnsureMullionType(string typeName)
+            {
+                var mt = FindMullionType(b, typeName);
+                if (mt != null)
+                    return mt;
+                var stubDef = new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["kind"] = "mullion",
+                    ["name"] = typeName
+                };
+                EnsureMullionType(b, stubDef, typeName, out _);
+                return FindMullionType(b, typeName);
+            }
+
+            bool changed = false;
+            foreach (var kv in overrides)
+            {
+                bool horizontal = kv.Key.Horizontal;
+                int lineIdx = kv.Key.LineIndex;
+                int segIdx = kv.Key.SegmentIndex;
+                string wantedTypeName = kv.Value;
+
+                var targetMt = ResolveOrEnsureMullionType(wantedTypeName);
+                if (targetMt == null)
+                {
+                    AddCurtainWarning(b, "CURTAIN_MULLION_TYPE_MISSING", syncKey,
+                        $"Mullion type '{wantedTypeName}' in 'curtain.mullion_types' could not be found or created.");
+                    continue;
+                }
+
+                var axisBounds = horizontal ? uBounds : vBounds;
+                var crossBounds = horizontal ? vBounds : uBounds;
+                double at = axisBounds[lineIdx];
+                double mid = (crossBounds[segIdx] + crossBounds[segIdx + 1]) / 2.0;
+
+                var m = FindMullionAt(f, horizontal, at, mid);
+                if (m != null)
+                {
+                    if (m.GetTypeId() != targetMt.Id)
+                    {
+                        try
+                        {
+                            if (m.Lock) m.Lock = false;
+                            m.ChangeTypeId(targetMt.Id);
+                            changed = true;
+                        }
+                        catch (Exception ex)
+                        {
+                            AddCurtainWarning(b, "CURTAIN_MULLION_TYPE_CHANGE_FAILED", syncKey,
+                                $"Failed changing mullion at {(horizontal ? "u" : "v")}[{lineIdx}][{segIdx}] to '{wantedTypeName}': {ex.Message}");
+                        }
+                    }
+                }
+                else if (lineIdx > 0 && lineIdx < axisBounds.Count - 1)
+                {
+                    // Interior line where the wall type had no default mullion: add it with the requested type.
+                    var gridLine = (horizontal ? uLines : vLines)[lineIdx - 1].Line;
+                    foreach (Curve seg in gridLine.ExistingSegmentCurves)
+                    {
+                        if (InSegment(f, horizontal, seg, mid))
+                        {
+                            try
+                            {
+                                gridLine.AddMullions(seg, targetMt, true);
+                                changed = true;
+                            }
+                            catch (Exception ex)
+                            {
+                                AddCurtainWarning(b, "CURTAIN_MULLION_TYPE_CHANGE_FAILED", syncKey,
+                                    $"Failed adding mullion '{wantedTypeName}' at {(horizontal ? "u" : "v")}[{lineIdx}][{segIdx}]: {ex.Message}");
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // When mullion_types is explicitly provided, revert non-overridden mullions whose type drifted back to the wall type default.
+            if (hasExplicitMullionTypes)
+            {
+                var defaultIdBySlot = new Dictionary<string, ElementId>(StringComparer.Ordinal)
+                {
+                    ["left"] = f.Wall.WallType.get_Parameter(BuiltInParameter.AUTO_MULLION_BORDER1_VERT)?.AsElementId() ?? ElementId.InvalidElementId,
+                    ["right"] = f.Wall.WallType.get_Parameter(BuiltInParameter.AUTO_MULLION_BORDER2_VERT)?.AsElementId() ?? ElementId.InvalidElementId,
+                    ["vertical"] = f.Wall.WallType.get_Parameter(BuiltInParameter.AUTO_MULLION_INTERIOR_VERT)?.AsElementId() ?? ElementId.InvalidElementId,
+                    ["bottom"] = f.Wall.WallType.get_Parameter(BuiltInParameter.AUTO_MULLION_BORDER1_HORIZ)?.AsElementId() ?? ElementId.InvalidElementId,
+                    ["top"] = f.Wall.WallType.get_Parameter(BuiltInParameter.AUTO_MULLION_BORDER2_HORIZ)?.AsElementId() ?? ElementId.InvalidElementId,
+                    ["horizontal"] = f.Wall.WallType.get_Parameter(BuiltInParameter.AUTO_MULLION_INTERIOR_HORIZ)?.AsElementId() ?? ElementId.InvalidElementId
+                };
+
+                foreach (bool horizontal in new[] { false, true })
+                {
+                    var axisBounds = horizontal ? uBounds : vBounds;
+                    var crossBounds = horizontal ? vBounds : uBounds;
+                    for (int lineIdx = 0; lineIdx < axisBounds.Count; lineIdx++)
+                    {
+                        string slot = CurtainFidelityHelper.SlotNameForLine(horizontal, lineIdx, colCount, rowCount);
+                        var defId = defaultIdBySlot[slot];
+                        if (defId == ElementId.InvalidElementId)
+                            continue;
+                        double at = axisBounds[lineIdx];
+                        for (int segIdx = 0; segIdx < crossBounds.Count - 1; segIdx++)
+                        {
+                            if (overrides.ContainsKey((horizontal, lineIdx, segIdx)))
+                                continue;
+                            double mid = (crossBounds[segIdx] + crossBounds[segIdx + 1]) / 2.0;
+                            var m = FindMullionAt(f, horizontal, at, mid);
+                            if (m != null && m.GetTypeId() != defId)
+                            {
+                                try
+                                {
+                                    if (m.Lock) m.Lock = false;
+                                    m.ChangeTypeId(defId);
+                                    changed = true;
+                                }
+                                catch { }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (changed)
+                b.Doc.Regenerate();
+        }
+
+        private static void SyncMullionJoins(BimBuildContext b, CurtainFrame f, Dictionary<string, object> spec, string syncKey)
+        {
+            var vLines = GridLines(f, false);
+            var uLines = GridLines(f, true);
+            int colCount = vLines.Count + 1;
+            int rowCount = uLines.Count + 1;
+
+            var invalid = new List<string>();
+            var joins = CurtainFidelityHelper.ResolveMullionJoinOverrides(spec, colCount, rowCount, invalid);
+            foreach (var bad in invalid)
+                AddCurtainWarning(b, "CURTAIN_MULLION_JOIN_INVALID", syncKey, $"Invalid 'curtain.mullion_joins' entry '{bad}'.");
+
+            if (joins.Count == 0)
+                return;
+
+            var vBounds = new List<double> { 0.0 };
+            vBounds.AddRange(vLines.Select(x => x.At));
+            vBounds.Add(f.Length);
+
+            var uBounds = new List<double> { 0.0 };
+            uBounds.AddRange(uLines.Select(x => x.At));
+            uBounds.Add(f.Height);
+
+            bool changed = false;
+            foreach (var kv in joins.OrderBy(x => x.Key.UIndex).ThenBy(x => x.Key.VIndex))
+            {
+                int uIdx = kv.Key.UIndex;
+                int vIdx = kv.Key.VIndex;
+                bool verticalContinuous = kv.Value == "vertical";
+
+                double nodeAlong = vBounds[vIdx];
+                double nodeZ = uBounds[uIdx];
+
+                var vertMullions = new List<Mullion>();
+                if (uIdx > 0)
+                {
+                    var m = FindMullionAt(f, false, nodeAlong, (uBounds[uIdx - 1] + uBounds[uIdx]) / 2.0);
+                    if (m != null) vertMullions.Add(m);
+                }
+                if (uIdx < rowCount)
+                {
+                    var m = FindMullionAt(f, false, nodeAlong, (uBounds[uIdx] + uBounds[uIdx + 1]) / 2.0);
+                    if (m != null) vertMullions.Add(m);
+                }
+
+                var horizMullions = new List<Mullion>();
+                if (vIdx > 0)
+                {
+                    var m = FindMullionAt(f, true, nodeZ, (vBounds[vIdx - 1] + vBounds[vIdx]) / 2.0);
+                    if (m != null) horizMullions.Add(m);
+                }
+                if (vIdx < colCount)
+                {
+                    var m = FindMullionAt(f, true, nodeZ, (vBounds[vIdx] + vBounds[vIdx + 1]) / 2.0);
+                    if (m != null) horizMullions.Add(m);
+                }
+
+                var toBreak = verticalContinuous ? horizMullions : vertMullions;
+                var toJoin = verticalContinuous ? vertMullions : horizMullions;
+
+                foreach (var m in toBreak)
+                {
+                    try
+                    {
+                        if (m.Lock) m.Lock = false;
+                        m.BreakMullion();
+                        changed = true;
+                    }
+                    catch { }
+                }
+                foreach (var m in toJoin)
+                {
+                    try
+                    {
+                        if (m.Lock) m.Lock = false;
+                        m.JoinMullion();
+                        changed = true;
+                    }
+                    catch { }
+                }
+            }
+
+            if (changed)
+                b.Doc.Regenerate();
         }
 
         // ------------------------------------------------------------------
@@ -1838,7 +2271,11 @@ namespace Bimmux.RevitDaemon
         // Pull
         // ------------------------------------------------------------------
 
-        /// <summary>Grid of a pulled curtain wall as IR cell sizes, plus uniform mullion/panel parameters; null for other walls.</summary>
+        /// <summary>
+        /// Grid, per-segment mullion overrides, removed mullions, removed interior grid segments,
+        /// per-cell panel overrides (including Empty panels), per-node mullion joins, and uniform
+        /// mullion/panel parameters of a pulled curtain wall; null for non-curtain walls.
+        /// </summary>
         internal static Dictionary<string, object> ReadCurtainForPull(
             Wall wall,
             CoordContext ctx,
@@ -1848,41 +2285,298 @@ namespace Bimmux.RevitDaemon
             var f = ReadCurtainFrame(wall);
             if (f == null || f.Height <= 0)
                 return null;
-            List<object> Sizes(bool horizontal, double total)
+
+            var vLines = GridLines(f, false);
+            var uLines = GridLines(f, true);
+            int colCount = vLines.Count + 1;
+            int rowCount = uLines.Count + 1;
+
+            var vBounds = new List<double> { 0.0 };
+            vBounds.AddRange(vLines.Select(x => x.At));
+            vBounds.Add(f.Length);
+
+            var uBounds = new List<double> { 0.0 };
+            uBounds.AddRange(uLines.Select(x => x.At));
+            uBounds.Add(f.Height);
+
+            var colSizes = vBounds.Zip(vBounds.Skip(1), (p, q) => Math.Round(ctx.FromFeet(q - p), 4)).ToList();
+            var rowSizes = uBounds.Zip(uBounds.Skip(1), (p, q) => Math.Round(ctx.FromFeet(q - p), 4)).ToList();
+
+            var wallTypeSnap = ReadCurtainWallTypeSnapshot(wall.Document, wall.WallType);
+            var defaultMullionBySlot = new Dictionary<string, string>(StringComparer.Ordinal)
             {
-                var at = new List<double> { 0.0 };
-                at.AddRange(GridLines(f, horizontal).Select(x => x.At));
-                at.Add(total);
-                return at.Zip(at.Skip(1), (p, q) => (object)Math.Round(ctx.FromFeet(q - p), 4)).ToList();
-            }
-            var res = new Dictionary<string, object>(StringComparer.Ordinal)
-            {
-                ["columns"] = Sizes(false, f.Length),
-                ["rows"] = Sizes(true, f.Height)
+                ["left"] = wallTypeSnap.VerticalBorder1Mullion,
+                ["right"] = wallTypeSnap.VerticalBorder2Mullion,
+                ["bottom"] = wallTypeSnap.HorizontalBorder1Mullion,
+                ["top"] = wallTypeSnap.HorizontalBorder2Mullion,
+                ["vertical"] = wallTypeSnap.VerticalInteriorMullion,
+                ["horizontal"] = wallTypeSnap.HorizontalInteriorMullion
             };
 
+            // 1. Removed interior grid segments from CurtainGridLine.SkippedSegmentCurves
+            var skippedSegments = new List<(bool Horizontal, int LineIndex, int SegmentIndex)>();
+            foreach (bool horizontal in new[] { false, true })
+            {
+                var lines = horizontal ? uLines : vLines;
+                var crossBounds = horizontal ? vBounds : uBounds;
+                for (int lineIdx = 0; lineIdx < lines.Count; lineIdx++)
+                {
+                    try
+                    {
+                        foreach (Curve seg in lines[lineIdx].Line.SkippedSegmentCurves)
+                        {
+                            for (int s = 0; s < crossBounds.Count - 1; s++)
+                            {
+                                double mid = (crossBounds[s] + crossBounds[s + 1]) / 2.0;
+                                if (InSegment(f, horizontal, seg, mid))
+                                    skippedSegments.Add((horizontal, lineIdx, s));
+                            }
+                        }
+                    }
+                    catch { }
+                }
+            }
+
+            // 2. Present mullions by segment (including border lines)
+            var presentMullions = new List<(bool Horizontal, int LineIndex, int SegmentIndex, string MullionTypeName)>();
+            var mullionLookup = new Dictionary<(bool Horizontal, int LineIndex, int SegmentIndex), Mullion>();
+            foreach (bool horizontal in new[] { false, true })
+            {
+                var axisBounds = horizontal ? uBounds : vBounds;
+                var crossBounds = horizontal ? vBounds : uBounds;
+                for (int lineIdx = 0; lineIdx < axisBounds.Count; lineIdx++)
+                {
+                    double at = axisBounds[lineIdx];
+                    for (int segIdx = 0; segIdx < crossBounds.Count - 1; segIdx++)
+                    {
+                        double mid = (crossBounds[segIdx] + crossBounds[segIdx + 1]) / 2.0;
+                        var m = FindMullionAt(f, horizontal, at, mid);
+                        if (m != null && m.MullionType != null && !string.IsNullOrWhiteSpace(m.MullionType.Name))
+                        {
+                            presentMullions.Add((horizontal, lineIdx, segIdx, m.MullionType.Name));
+                            mullionLookup[(horizontal, lineIdx, segIdx)] = m;
+                        }
+                    }
+                }
+            }
+
+            // 3. Per-cell panels (anchor cell for merged panels, excluding curtain doors/windows)
+            var panelEntriesForPull = new List<(int Column, int Row, string PanelTypeName, string PanelFullName)>();
+            var seenPanelIds = new HashSet<long>();
+            foreach (var cell in ReadCells(f).OrderBy(c => c.Column).ThenBy(c => c.Row))
+            {
+                if (cell.Filling == null || IsCurtainInsert(cell.Filling))
+                    continue;
+                var resolved = ResolveCurtainPanelElement(wall.Document, cell.Filling);
+                if (resolved == null || IsCurtainInsert(resolved) || IsOwnTrackedCurtainPart(resolved, wallSyncKey))
+                    continue;
+                if (!seenPanelIds.Add(resolved.Id.Value))
+                    continue;
+                string typeName = GetCurtainPanelTypeName(resolved);
+                string fullName = typeName;
+                if (resolved is FamilyInstance pfi && pfi.Symbol != null && !string.IsNullOrWhiteSpace(pfi.Symbol.FamilyName))
+                    fullName = pfi.Symbol.FamilyName + ": " + pfi.Symbol.Name;
+                panelEntriesForPull.Add((cell.Column, cell.Row, typeName, fullName));
+            }
+
+            // 4. Per-node mullion joins inferred from mullion curve endpoints at grid intersections
+            var nodeJoins = new List<(int UIndex, int VIndex, string Continuous)>();
+            for (int uIdx = 0; uIdx <= rowCount; uIdx++)
+            {
+                for (int vIdx = 0; vIdx <= colCount; vIdx++)
+                {
+                    var vSpans = new List<(double Z0, double Z1, double WidthFt)>();
+                    var hSpans = new List<(double U0, double U1, double WidthFt)>();
+
+                    void AddVert(int rSeg)
+                    {
+                        if (rSeg < 0 || rSeg >= rowCount) return;
+                        if (mullionLookup.TryGetValue((false, vIdx, rSeg), out var m) && m.LocationCurve != null)
+                        {
+                            double z0 = m.LocationCurve.GetEndPoint(0).Z - f.BaseZ;
+                            double z1 = m.LocationCurve.GetEndPoint(1).Z - f.BaseZ;
+                            double w = (m.MullionType?.get_Parameter(BuiltInParameter.RECT_MULLION_WIDTH1)?.AsDouble() ?? 0.08)
+                                     + (m.MullionType?.get_Parameter(BuiltInParameter.RECT_MULLION_WIDTH2)?.AsDouble() ?? 0.08);
+                            vSpans.Add((z0, z1, w));
+                        }
+                    }
+                    void AddHoriz(int cSeg)
+                    {
+                        if (cSeg < 0 || cSeg >= colCount) return;
+                        if (mullionLookup.TryGetValue((true, uIdx, cSeg), out var m) && m.LocationCurve != null)
+                        {
+                            double u0 = f.Along(m.LocationCurve.GetEndPoint(0));
+                            double u1 = f.Along(m.LocationCurve.GetEndPoint(1));
+                            double w = (m.MullionType?.get_Parameter(BuiltInParameter.RECT_MULLION_WIDTH1)?.AsDouble() ?? 0.08)
+                                     + (m.MullionType?.get_Parameter(BuiltInParameter.RECT_MULLION_WIDTH2)?.AsDouble() ?? 0.08);
+                            hSpans.Add((u0, u1, w));
+                        }
+                    }
+
+                    AddVert(uIdx - 1);
+                    AddVert(uIdx);
+                    AddHoriz(vIdx - 1);
+                    AddHoriz(vIdx);
+
+                    string detected = CurtainFidelityHelper.DetectNodeContinuousDirection(vBounds[vIdx], uBounds[uIdx], vSpans, hSpans);
+                    if (detected != null)
+                        nodeJoins.Add((uIdx, vIdx, detected));
+                }
+            }
+
+            // 5. Uniform part parameters
             var mullionParamSets = GetCurtainWallMullionElements(wall)
                 .Select(m => SyncEngine.ReadPulledElementParameters(m, extraParams))
                 .ToList();
             var uniformMullions = IntersectUniformParameters(mullionParamSets);
-            if (uniformMullions != null && uniformMullions.Count > 0)
-                res["mullion_parameters"] = uniformMullions;
 
-            var panelEntries = GetCurtainWallPanelsExcludingOwn(wall, wallSyncKey, claimedCells: null)
+            var panelParamEntries = GetCurtainWallPanelsExcludingOwn(wall, wallSyncKey, claimedCells: null)
                 .Select(p => (GetCurtainPanelTypeName(p), SyncEngine.ReadPulledElementParameters(p, extraParams)))
                 .ToList();
-            var (uniformPanels, byTypePanels) = SplitUniformCurtainPanelParameters(panelEntries);
-            if (uniformPanels != null && uniformPanels.Count > 0)
-                res["panel_parameters"] = uniformPanels;
-            if (byTypePanels != null && byTypePanels.Count > 0)
+            var (uniformPanels, byTypePanels) = SplitUniformCurtainPanelParameters(panelParamEntries);
+
+            return CurtainFidelityHelper.BuildCanonicalPulledCurtainSpec(
+                colSizes,
+                rowSizes,
+                wallTypeSnap.DefaultPanelName,
+                wallTypeSnap.DefaultPanelFullName,
+                wallTypeSnap.ContinuousJoinCondition,
+                defaultMullionBySlot,
+                skippedSegments,
+                presentMullions,
+                panelEntriesForPull,
+                nodeJoins,
+                uniformMullions,
+                uniformPanels,
+                byTypePanels);
+        }
+
+        private static PulledCurtainMaterialSpec ReadPulledMaterialSpec(Document doc, ElementType type)
+        {
+            if (doc == null || type == null || !type.IsValidObject)
+                return null;
+            try
             {
-                res["panel_parameters_by_type"] = byTypePanels.ToDictionary(
-                    kv => kv.Key,
-                    kv => (object)kv.Value,
-                    StringComparer.Ordinal);
+                var matId = type.get_Parameter(BuiltInParameter.MATERIAL_ID_PARAM)?.AsElementId();
+                if (matId == null || matId == ElementId.InvalidElementId)
+                    return null;
+                if (!(doc.GetElement(matId) is Material mat) || string.IsNullOrWhiteSpace(mat.Name))
+                    return null;
+                var spec = new PulledCurtainMaterialSpec
+                {
+                    Name = mat.Name.Trim(),
+                    Transparency = mat.Transparency
+                };
+                if (mat.Color != null && mat.Color.IsValid)
+                    spec.ColorRgb = new[] { (int)mat.Color.Red, (int)mat.Color.Green, (int)mat.Color.Blue };
+                return spec;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        /// <summary>
+        /// Registers referenced curtain wall type, mullion types, panel types, and materials into pull output lists.
+        /// </summary>
+        internal static void RegisterPulledCurtainSystemTypesAndMaterials(
+            Document doc,
+            Wall wall,
+            List<object> outSystemTypes,
+            HashSet<string> seenSystemTypeKeys,
+            List<object> outMaterials,
+            HashSet<string> seenMaterialKeys)
+        {
+            if (doc == null || wall?.WallType == null || wall.WallType.Kind != WallKind.Curtain)
+                return;
+
+            var mullionTypes = new List<MullionType>();
+            var seenMullionTypeIds = new HashSet<long>();
+            void CollectMullionType(MullionType mt)
+            {
+                if (mt != null && mt.IsValidObject && seenMullionTypeIds.Add(mt.Id.Value))
+                    mullionTypes.Add(mt);
             }
 
-            return res;
+            foreach (var bip in new[]
+            {
+                BuiltInParameter.AUTO_MULLION_INTERIOR_VERT,
+                BuiltInParameter.AUTO_MULLION_BORDER1_VERT,
+                BuiltInParameter.AUTO_MULLION_BORDER2_VERT,
+                BuiltInParameter.AUTO_MULLION_INTERIOR_HORIZ,
+                BuiltInParameter.AUTO_MULLION_BORDER1_HORIZ,
+                BuiltInParameter.AUTO_MULLION_BORDER2_HORIZ
+            })
+            {
+                try
+                {
+                    var id = wall.WallType.get_Parameter(bip)?.AsElementId();
+                    if (id != null && id != ElementId.InvalidElementId)
+                        CollectMullionType(doc.GetElement(id) as MullionType);
+                }
+                catch { }
+            }
+
+            if (wall.CurtainGrid != null)
+            {
+                foreach (var mid in wall.CurtainGrid.GetMullionIds())
+                {
+                    if (doc.GetElement(mid) is Mullion m)
+                        CollectMullionType(m.MullionType);
+                }
+            }
+
+            foreach (var mt in mullionTypes.OrderBy(t => t.Name, StringComparer.OrdinalIgnoreCase))
+            {
+                var snap = ReadMullionTypeSnapshot(doc, mt);
+                CurtainFidelityHelper.TryRegisterPulledMullionSystemType(snap, outSystemTypes, seenSystemTypeKeys);
+                var matSpec = ReadPulledMaterialSpec(doc, mt);
+                CurtainFidelityHelper.TryRegisterPulledMaterial(matSpec, outMaterials, seenMaterialKeys);
+            }
+
+            var panelTypes = new List<ElementType>();
+            var seenPanelTypeIds = new HashSet<long>();
+            void CollectPanelType(ElementType pt)
+            {
+                if (pt != null && pt.IsValidObject && seenPanelTypeIds.Add(pt.Id.Value))
+                    panelTypes.Add(pt);
+            }
+
+            try
+            {
+                var autoPanelId = wall.WallType.get_Parameter(BuiltInParameter.AUTO_PANEL_WALL)?.AsElementId();
+                if (autoPanelId != null && autoPanelId != ElementId.InvalidElementId)
+                    CollectPanelType(doc.GetElement(autoPanelId) as ElementType);
+            }
+            catch { }
+
+            if (wall.CurtainGrid != null)
+            {
+                foreach (var pid in wall.CurtainGrid.GetPanelIds())
+                {
+                    var raw = doc.GetElement(pid);
+                    var resolved = ResolveCurtainPanelElement(doc, raw);
+                    if (resolved == null || IsCurtainInsert(resolved))
+                        continue;
+                    if (resolved is Wall)
+                        continue;
+                    var tid = resolved.GetTypeId();
+                    if (tid != null && tid != ElementId.InvalidElementId)
+                        CollectPanelType(doc.GetElement(tid) as ElementType);
+                }
+            }
+
+            foreach (var pt in panelTypes.OrderBy(t => t.Name, StringComparer.OrdinalIgnoreCase))
+            {
+                var snap = ReadCurtainPanelTypeSnapshot(doc, pt);
+                CurtainFidelityHelper.TryRegisterPulledPanelSystemType(snap, outSystemTypes, seenSystemTypeKeys);
+                var matSpec = ReadPulledMaterialSpec(doc, pt);
+                CurtainFidelityHelper.TryRegisterPulledMaterial(matSpec, outMaterials, seenMaterialKeys);
+            }
+
+            var wtSnap = ReadCurtainWallTypeSnapshot(doc, wall.WallType);
+            CurtainFidelityHelper.TryRegisterPulledCurtainWallSystemType(wtSnap, outSystemTypes, seenSystemTypeKeys);
         }
 
         /// <summary>Cell of a pulled curtain wall door or window; null when it is not in a curtain wall.</summary>
@@ -1891,7 +2585,7 @@ namespace Bimmux.RevitDaemon
             if (!IsCurtainInsert(fi) || !(fi.Host is Wall w))
                 return null;
             var f = ReadCurtainFrame(w);
-            var cell = f == null ? null : ReadCells(f).FirstOrDefault(c => c.Filling?.Id == fi.Id);
+            var cell = f == null ? null : ReadCells(f).OrderBy(c => c.Column).ThenBy(c => c.Row).FirstOrDefault(c => c.Filling?.Id == fi.Id);
             return cell == null
                 ? null
                 : new Dictionary<string, object>(StringComparer.Ordinal) { ["column"] = cell.Column, ["row"] = cell.Row };

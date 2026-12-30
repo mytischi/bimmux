@@ -745,4 +745,684 @@ namespace Bimmux.RevitDaemon
             };
         }
     }
+
+    internal sealed class PulledCurtainMaterialSpec
+    {
+        public string Name { get; set; }
+        public int[] ColorRgb { get; set; }
+        public int? Transparency { get; set; }
+    }
+
+    /// <summary>
+    /// Pure-managed helpers for curtain wall per-segment mullion overrides, removed grid segments / merged cells,
+    /// per-node mullion joins, non-destructive panel updates, and deterministic canonical pull output.
+    /// Zero RevitAPI runtime dependency so all logic executes directly in headless xUnit tests.
+    /// </summary>
+    internal static class CurtainFidelityHelper
+    {
+        internal static bool IsEmptyPanelTypeName(string name)
+        {
+            if (string.IsNullOrWhiteSpace(name))
+                return false;
+            string t = name.Trim();
+            if (string.Equals(t, "Empty", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(t, "Empty System Panel: Empty", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(t, "Empty Panel", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+            return t.IndexOf("Empty System Panel", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   t.IndexOf("Пустая", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   t.IndexOf("Пустой", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        /// <summary>
+        /// Returns true only when <c>curtain.panels</c> is explicitly provided in the IR spec.
+        /// Omitting <c>curtain.panels</c> on an update must NOT revert existing custom panels to default.
+        /// </summary>
+        internal static bool ShouldSyncCellPanels(Dictionary<string, object> spec)
+        {
+            return spec != null && spec.TryGetValue("panels", out var raw) && raw != null;
+        }
+
+        internal static bool TryParseSideToSegment(
+            int column,
+            int row,
+            string sideRaw,
+            int colCount,
+            int rowCount,
+            out bool horizontal,
+            out int lineIndex,
+            out int segmentIndex)
+        {
+            horizontal = false;
+            lineIndex = -1;
+            segmentIndex = -1;
+            if (column < 0 || row < 0 || column >= colCount || row >= rowCount || string.IsNullOrWhiteSpace(sideRaw))
+                return false;
+            switch (sideRaw.Trim().ToLowerInvariant())
+            {
+                case "left":
+                    horizontal = false;
+                    lineIndex = column;
+                    segmentIndex = row;
+                    return true;
+                case "right":
+                    horizontal = false;
+                    lineIndex = column + 1;
+                    segmentIndex = row;
+                    return true;
+                case "bottom":
+                    horizontal = true;
+                    lineIndex = row;
+                    segmentIndex = column;
+                    return true;
+                case "top":
+                    horizontal = true;
+                    lineIndex = row + 1;
+                    segmentIndex = column;
+                    return true;
+                default:
+                    return false;
+            }
+        }
+
+        internal static (int Column, int Row, string Side) CanonicalSideForLine(
+            bool horizontal,
+            int lineIndex,
+            int segmentIndex,
+            int colCount,
+            int rowCount)
+        {
+            if (!horizontal)
+            {
+                bool isRight = lineIndex == colCount;
+                return (isRight ? colCount - 1 : lineIndex, segmentIndex, isRight ? "right" : "left");
+            }
+            else
+            {
+                bool isTop = lineIndex == rowCount;
+                return (segmentIndex, isTop ? rowCount - 1 : lineIndex, isTop ? "top" : "bottom");
+            }
+        }
+
+        internal static string SlotNameForLine(bool horizontal, int lineIndex, int colCount, int rowCount)
+        {
+            if (!horizontal)
+            {
+                if (lineIndex == 0) return "left";
+                if (lineIndex == colCount) return "right";
+                return "vertical";
+            }
+            else
+            {
+                if (lineIndex == 0) return "bottom";
+                if (lineIndex == rowCount) return "top";
+                return "horizontal";
+            }
+        }
+
+        /// <summary>
+        /// Parses both <c>removed_grid_segments</c> and <c>merged_cells</c> into canonical interior segments:
+        /// <c>(Horizontal: u=true/v=false, LineIndex: 0..interiorCount-1, SegmentIndex: 0..crossCount-1)</c>.
+        /// </summary>
+        internal static List<(bool Horizontal, int LineIndex, int SegmentIndex)> ResolveRemovedGridSegments(
+            Dictionary<string, object> spec,
+            int colCount,
+            int rowCount,
+            List<string> invalidEntries = null)
+        {
+            var set = new HashSet<(bool Horizontal, int LineIndex, int SegmentIndex)>();
+            if (spec == null || colCount <= 0 || rowCount <= 0)
+                return new List<(bool, int, int)>();
+
+            if (spec.TryGetValue("removed_grid_segments", out var rawSegs) && rawSegs is IList<object> segList)
+            {
+                foreach (var item in segList.OfType<Dictionary<string, object>>())
+                {
+                    string axis = (JsonCodec.GetString(item, "axis", string.Empty) ?? string.Empty).Trim().ToLowerInvariant();
+                    if (!TryReadNonNegInt(item, "line_index", out int lineIdx) ||
+                        !TryReadNonNegInt(item, "segment_index", out int segIdx))
+                    {
+                        invalidEntries?.Add($"axis='{axis}' (missing line_index/segment_index)");
+                        continue;
+                    }
+                    if (axis == "u")
+                    {
+                        if (lineIdx >= rowCount - 1 || segIdx >= colCount)
+                        {
+                            invalidEntries?.Add($"u line {lineIdx} seg {segIdx}");
+                            continue;
+                        }
+                        set.Add((true, lineIdx, segIdx));
+                    }
+                    else if (axis == "v")
+                    {
+                        if (lineIdx >= colCount - 1 || segIdx >= rowCount)
+                        {
+                            invalidEntries?.Add($"v line {lineIdx} seg {segIdx}");
+                            continue;
+                        }
+                        set.Add((false, lineIdx, segIdx));
+                    }
+                    else
+                    {
+                        invalidEntries?.Add($"axis='{axis}' line {lineIdx} seg {segIdx}");
+                    }
+                }
+            }
+
+            if (spec.TryGetValue("merged_cells", out var rawMerged) && rawMerged is IList<object> mergedList)
+            {
+                foreach (var item in mergedList.OfType<Dictionary<string, object>>())
+                {
+                    int col = -1, row = -1, colSpan = 0, rowSpan = 0;
+                    if (!TryReadNonNegInt(item, "column", out col) ||
+                        !TryReadNonNegInt(item, "row", out row) ||
+                        !TryReadNonNegInt(item, "col_span", out colSpan) ||
+                        !TryReadNonNegInt(item, "row_span", out rowSpan) ||
+                        colSpan < 1 || rowSpan < 1 ||
+                        col + colSpan > colCount || row + rowSpan > rowCount)
+                    {
+                        invalidEntries?.Add($"merged_cell {col}/{row} {colSpan}x{rowSpan}");
+                        continue;
+                    }
+                    for (int dc = 0; dc < colSpan - 1; dc++)
+                    {
+                        for (int dr = 0; dr < rowSpan; dr++)
+                            set.Add((false, col + dc, row + dr));
+                    }
+                    for (int dr = 0; dr < rowSpan - 1; dr++)
+                    {
+                        for (int dc = 0; dc < colSpan; dc++)
+                            set.Add((true, row + dr, col + dc));
+                    }
+                }
+            }
+
+            return set
+                .OrderBy(x => x.Horizontal ? 0 : 1) // "u" before "v"
+                .ThenBy(x => x.LineIndex)
+                .ThenBy(x => x.SegmentIndex)
+                .ToList();
+        }
+
+        internal static Dictionary<(bool Horizontal, int LineIndex, int SegmentIndex), string> ResolveMullionTypeOverrides(
+            Dictionary<string, object> spec,
+            int colCount,
+            int rowCount,
+            List<string> invalidEntries = null)
+        {
+            var result = new Dictionary<(bool Horizontal, int LineIndex, int SegmentIndex), string>();
+            if (spec == null || !spec.TryGetValue("mullion_types", out var raw) || !(raw is IList<object> list))
+                return result;
+
+            foreach (var item in list.OfType<Dictionary<string, object>>())
+            {
+                if (!TryReadNonNegInt(item, "column", out int col) ||
+                    !TryReadNonNegInt(item, "row", out int row))
+                {
+                    invalidEntries?.Add("missing column/row");
+                    continue;
+                }
+                string side = JsonCodec.GetString(item, "side", string.Empty);
+                string typeName = JsonCodec.GetString(item, "type", string.Empty)?.Trim();
+                if (string.IsNullOrEmpty(typeName) ||
+                    !TryParseSideToSegment(col, row, side, colCount, rowCount, out bool horiz, out int lineIdx, out int segIdx))
+                {
+                    invalidEntries?.Add($"{col}/{row} {side} -> '{typeName}'");
+                    continue;
+                }
+                result[(horiz, lineIdx, segIdx)] = typeName;
+            }
+            return result;
+        }
+
+        internal static Dictionary<(int UIndex, int VIndex), string> ResolveMullionJoinOverrides(
+            Dictionary<string, object> spec,
+            int colCount,
+            int rowCount,
+            List<string> invalidEntries = null)
+        {
+            var result = new Dictionary<(int UIndex, int VIndex), string>();
+            if (spec == null || !spec.TryGetValue("mullion_joins", out var raw) || !(raw is IList<object> list))
+                return result;
+
+            foreach (var item in list.OfType<Dictionary<string, object>>())
+            {
+                if (!TryReadNonNegInt(item, "u_index", out int uIdx) ||
+                    !TryReadNonNegInt(item, "v_index", out int vIdx))
+                {
+                    invalidEntries?.Add("missing u_index/v_index");
+                    continue;
+                }
+                string cont = (JsonCodec.GetString(item, "continuous", string.Empty) ?? string.Empty).Trim().ToLowerInvariant();
+                if (uIdx > rowCount || vIdx > colCount || (cont != "vertical" && cont != "horizontal"))
+                {
+                    invalidEntries?.Add($"u={uIdx}, v={vIdx}, continuous='{cont}'");
+                    continue;
+                }
+                result[(uIdx, vIdx)] = cont;
+            }
+            return result;
+        }
+
+        /// <summary>
+        /// Infers whether vertical or horizontal mullions are continuous at a grid intersection node
+        /// by comparing how close each direction's mullion curve endpoints reach the node coordinate.
+        /// </summary>
+        internal static string DetectNodeContinuousDirection(
+            double nodeAlongFt,
+            double nodeZFt,
+            IReadOnlyList<(double Z0, double Z1, double WidthFt)> verticalMullions,
+            IReadOnlyList<(double U0, double U1, double WidthFt)> horizontalMullions)
+        {
+            if (verticalMullions == null || verticalMullions.Count == 0 ||
+                horizontalMullions == null || horizontalMullions.Count == 0)
+            {
+                return null;
+            }
+
+            double MinGapToNode(double nodeCoord, IEnumerable<(double A, double B)> spans)
+            {
+                double best = double.MaxValue;
+                foreach (var (a, b) in spans)
+                {
+                    double lo = Math.Min(a, b);
+                    double hi = Math.Max(a, b);
+                    double gap = (nodeCoord >= lo && nodeCoord <= hi)
+                        ? 0.0
+                        : Math.Min(Math.Abs(nodeCoord - lo), Math.Abs(nodeCoord - hi));
+                    if (gap < best) best = gap;
+                }
+                return best;
+            }
+
+            double vGap = MinGapToNode(nodeZFt, verticalMullions.Select(m => (m.Z0, m.Z1)));
+            double hGap = MinGapToNode(nodeAlongFt, horizontalMullions.Select(m => (m.U0, m.U1)));
+
+            const double ReachTolFt = 0.01;  // ~3 mm
+            const double BreakMinFt = 0.015; // ~4.5 mm
+
+            if (vGap <= ReachTolFt && hGap >= BreakMinFt && hGap > vGap + 0.005)
+                return "vertical";
+            if (hGap <= ReachTolFt && vGap >= BreakMinFt && vGap > hGap + 0.005)
+                return "horizontal";
+            return null;
+        }
+
+        /// <summary>
+        /// Builds the canonical, deterministically ordered IR <c>curtain</c> object for Revit pull
+        /// so <c>pull -&gt; apply -&gt; pull -&gt; plan</c> produces an identical content hash (<c>noop</c>).
+        /// </summary>
+        internal static Dictionary<string, object> BuildCanonicalPulledCurtainSpec(
+            IReadOnlyList<double> columnSizes,
+            IReadOnlyList<double> rowSizes,
+            string defaultPanelName,
+            string defaultPanelFullName,
+            string defaultContinuous,
+            IDictionary<string, string> defaultMullionBySlot,
+            IEnumerable<(bool Horizontal, int LineIndex, int SegmentIndex)> skippedGridSegments,
+            IEnumerable<(bool Horizontal, int LineIndex, int SegmentIndex, string MullionTypeName)> presentMullions,
+            IEnumerable<(int Column, int Row, string PanelTypeName, string PanelFullName)> panels,
+            IEnumerable<(int UIndex, int VIndex, string Continuous)> nodeJoins,
+            Dictionary<string, object> mullionParams = null,
+            Dictionary<string, object> panelParams = null,
+            Dictionary<string, Dictionary<string, object>> panelParamsByType = null)
+        {
+            int colCount = columnSizes?.Count ?? 0;
+            int rowCount = rowSizes?.Count ?? 0;
+            var res = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["columns"] = (columnSizes ?? Array.Empty<double>()).Select(x => (object)x).ToList(),
+                ["rows"] = (rowSizes ?? Array.Empty<double>()).Select(x => (object)x).ToList()
+            };
+
+            // 1. Canonical removed_grid_segments
+            var skippedSet = new HashSet<(bool Horizontal, int LineIndex, int SegmentIndex)>();
+            if (skippedGridSegments != null)
+            {
+                foreach (var s in skippedGridSegments)
+                {
+                    if (s.Horizontal && s.LineIndex >= 0 && s.LineIndex < rowCount - 1 && s.SegmentIndex >= 0 && s.SegmentIndex < colCount)
+                        skippedSet.Add(s);
+                    else if (!s.Horizontal && s.LineIndex >= 0 && s.LineIndex < colCount - 1 && s.SegmentIndex >= 0 && s.SegmentIndex < rowCount)
+                        skippedSet.Add(s);
+                }
+            }
+
+            // Convert interior line indices (0..n-2) to full line indices (1..n-1) for mullion lookup.
+            var skippedFullLineSet = new HashSet<(bool Horizontal, int FullLineIndex, int SegmentIndex)>();
+            foreach (var s in skippedSet)
+                skippedFullLineSet.Add((s.Horizontal, s.LineIndex + 1, s.SegmentIndex));
+
+            // 2. Per-segment present mullions -> mullion_types (diffs from wall type) and remove_mullions (missing defaults)
+            var presentMap = new Dictionary<(bool Horizontal, int LineIndex, int SegmentIndex), string>();
+            if (presentMullions != null)
+            {
+                foreach (var m in presentMullions)
+                {
+                    if (!string.IsNullOrWhiteSpace(m.MullionTypeName))
+                        presentMap[(m.Horizontal, m.LineIndex, m.SegmentIndex)] = m.MullionTypeName.Trim();
+                }
+            }
+
+            var mullionTypesOut = new List<(int Col, int Row, string Side, string Type)>();
+            var removeMullionsOut = new List<(int Col, int Row, string Side)>();
+
+            string DefaultMullionFor(bool horizontal, int lineIdx)
+            {
+                if (defaultMullionBySlot == null) return null;
+                string slot = SlotNameForLine(horizontal, lineIdx, colCount, rowCount);
+                return defaultMullionBySlot.TryGetValue(slot, out var name) && !string.IsNullOrWhiteSpace(name)
+                    ? name.Trim()
+                    : null;
+            }
+
+            // Vertical lines 0..colCount, segments 0..rowCount-1
+            for (int lineIdx = 0; lineIdx <= colCount; lineIdx++)
+            {
+                string defType = DefaultMullionFor(false, lineIdx);
+                for (int r = 0; r < rowCount; r++)
+                {
+                    if (skippedFullLineSet.Contains((false, lineIdx, r)))
+                        continue;
+                    var (c, row, side) = CanonicalSideForLine(false, lineIdx, r, colCount, rowCount);
+                    if (presentMap.TryGetValue((false, lineIdx, r), out var actualType))
+                    {
+                        if (defType == null || !CurtainTypeDiffHelper.TypeNamesMatch(defType, actualType))
+                            mullionTypesOut.Add((c, row, side, actualType));
+                    }
+                    else if (defType != null)
+                    {
+                        removeMullionsOut.Add((c, row, side));
+                    }
+                }
+            }
+
+            // Horizontal lines 0..rowCount, segments 0..colCount-1
+            for (int lineIdx = 0; lineIdx <= rowCount; lineIdx++)
+            {
+                string defType = DefaultMullionFor(true, lineIdx);
+                for (int c = 0; c < colCount; c++)
+                {
+                    if (skippedFullLineSet.Contains((true, lineIdx, c)))
+                        continue;
+                    var (col, row, side) = CanonicalSideForLine(true, lineIdx, c, colCount, rowCount);
+                    if (presentMap.TryGetValue((true, lineIdx, c), out var actualType))
+                    {
+                        if (defType == null || !CurtainTypeDiffHelper.TypeNamesMatch(defType, actualType))
+                            mullionTypesOut.Add((col, row, side, actualType));
+                    }
+                    else if (defType != null)
+                    {
+                        removeMullionsOut.Add((col, row, side));
+                    }
+                }
+            }
+
+            // 3. Per-cell panels differing from wall type default (including Empty panels)
+            var panelsOut = new List<(int Col, int Row, string Type)>();
+            if (panels != null)
+            {
+                var seenCells = new HashSet<(int, int)>();
+                foreach (var p in panels.OrderBy(x => x.Column).ThenBy(x => x.Row))
+                {
+                    if (p.Column < 0 || p.Row < 0 || !seenCells.Add((p.Column, p.Row)))
+                        continue;
+                    string actualName = string.IsNullOrWhiteSpace(p.PanelTypeName) ? p.PanelFullName?.Trim() : p.PanelTypeName.Trim();
+                    if (string.IsNullOrEmpty(actualName))
+                        continue;
+                    bool isEmpty = IsEmptyPanelTypeName(actualName) || IsEmptyPanelTypeName(p.PanelFullName);
+                    string emittedName = isEmpty ? "Empty" : actualName;
+                    bool matchesDefault = !string.IsNullOrWhiteSpace(defaultPanelName) &&
+                        CurtainTypeDiffHelper.TypeNamesMatch(defaultPanelName, actualName, p.PanelFullName);
+                    if (!matchesDefault)
+                        panelsOut.Add((p.Column, p.Row, emittedName));
+                }
+            }
+
+            // 4. Per-node mullion_joins differing from wall type default continuous direction
+            string normDefaultCont = string.Equals(defaultContinuous?.Trim(), "horizontal", StringComparison.OrdinalIgnoreCase)
+                ? "horizontal"
+                : "vertical";
+            var joinsOut = new List<(int UIndex, int VIndex, string Continuous)>();
+            if (nodeJoins != null)
+            {
+                var seenNodes = new HashSet<(int, int)>();
+                foreach (var j in nodeJoins.OrderBy(x => x.UIndex).ThenBy(x => x.VIndex))
+                {
+                    if (j.UIndex < 0 || j.UIndex > rowCount || j.VIndex < 0 || j.VIndex > colCount)
+                        continue;
+                    string cont = (j.Continuous ?? string.Empty).Trim().ToLowerInvariant();
+                    if ((cont != "vertical" && cont != "horizontal") || cont == normDefaultCont)
+                        continue;
+                    if (seenNodes.Add((j.UIndex, j.VIndex)))
+                        joinsOut.Add((j.UIndex, j.VIndex, cont));
+                }
+            }
+
+            if (panelsOut.Count > 0)
+            {
+                res["panels"] = panelsOut
+                    .OrderBy(x => x.Col)
+                    .ThenBy(x => x.Row)
+                    .Select(x => (object)new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["column"] = x.Col,
+                        ["row"] = x.Row,
+                        ["type"] = x.Type
+                    })
+                    .ToList();
+            }
+
+            if (removeMullionsOut.Count > 0)
+            {
+                res["remove_mullions"] = removeMullionsOut
+                    .OrderBy(x => x.Col)
+                    .ThenBy(x => x.Row)
+                    .ThenBy(x => x.Side, StringComparer.Ordinal)
+                    .Select(x => (object)new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["column"] = x.Col,
+                        ["row"] = x.Row,
+                        ["side"] = x.Side
+                    })
+                    .ToList();
+            }
+
+            if (mullionTypesOut.Count > 0)
+            {
+                res["mullion_types"] = mullionTypesOut
+                    .OrderBy(x => x.Col)
+                    .ThenBy(x => x.Row)
+                    .ThenBy(x => x.Side, StringComparer.Ordinal)
+                    .Select(x => (object)new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["column"] = x.Col,
+                        ["row"] = x.Row,
+                        ["side"] = x.Side,
+                        ["type"] = x.Type
+                    })
+                    .ToList();
+            }
+
+            if (skippedSet.Count > 0)
+            {
+                res["removed_grid_segments"] = skippedSet
+                    .OrderBy(x => x.Horizontal ? 0 : 1)
+                    .ThenBy(x => x.LineIndex)
+                    .ThenBy(x => x.SegmentIndex)
+                    .Select(x => (object)new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["axis"] = x.Horizontal ? "u" : "v",
+                        ["line_index"] = x.LineIndex,
+                        ["segment_index"] = x.SegmentIndex
+                    })
+                    .ToList();
+            }
+
+            if (joinsOut.Count > 0)
+            {
+                res["mullion_joins"] = joinsOut
+                    .OrderBy(x => x.UIndex)
+                    .ThenBy(x => x.VIndex)
+                    .Select(x => (object)new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["u_index"] = x.UIndex,
+                        ["v_index"] = x.VIndex,
+                        ["continuous"] = x.Continuous
+                    })
+                    .ToList();
+            }
+
+            if (mullionParams != null && mullionParams.Count > 0)
+                res["mullion_parameters"] = mullionParams;
+            if (panelParams != null && panelParams.Count > 0)
+                res["panel_parameters"] = panelParams;
+            if (panelParamsByType != null && panelParamsByType.Count > 0)
+            {
+                res["panel_parameters_by_type"] = panelParamsByType.ToDictionary(
+                    kv => kv.Key,
+                    kv => (object)kv.Value,
+                    StringComparer.Ordinal);
+            }
+
+            return res;
+        }
+
+        internal static bool TryRegisterPulledMullionSystemType(
+            MullionTypeSnapshot snap,
+            List<object> outSystemTypes,
+            HashSet<string> seenSystemTypeKeys)
+        {
+            if (snap == null || string.IsNullOrWhiteSpace(snap.TypeName) || outSystemTypes == null || seenSystemTypeKeys == null)
+                return false;
+            string name = snap.TypeName.Trim();
+            if (!seenSystemTypeKeys.Add("mullion:" + name.ToLowerInvariant()))
+                return false;
+            var obj = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["kind"] = "mullion",
+                ["name"] = name
+            };
+            if (snap.WidthMm.HasValue && snap.WidthMm.Value > 0.0)
+                obj["width_mm"] = Math.Round(snap.WidthMm.Value, 2);
+            if (snap.DepthMm.HasValue && snap.DepthMm.Value > 0.0)
+                obj["depth_mm"] = Math.Round(snap.DepthMm.Value, 2);
+            if (snap.OffsetMm.HasValue)
+                obj["offset_mm"] = Math.Round(snap.OffsetMm.Value, 2);
+            if (!string.IsNullOrWhiteSpace(snap.MaterialName))
+                obj["material"] = snap.MaterialName.Trim();
+            outSystemTypes.Add(obj);
+            return true;
+        }
+
+        internal static bool TryRegisterPulledPanelSystemType(
+            CurtainPanelTypeSnapshot snap,
+            List<object> outSystemTypes,
+            HashSet<string> seenSystemTypeKeys)
+        {
+            if (snap == null || string.IsNullOrWhiteSpace(snap.TypeName) || outSystemTypes == null || seenSystemTypeKeys == null)
+                return false;
+            string name = snap.TypeName.Trim();
+            if (IsEmptyPanelTypeName(name))
+                return false;
+            if (!seenSystemTypeKeys.Add("curtain_panel:" + name.ToLowerInvariant()))
+                return false;
+            var obj = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["kind"] = "curtain_panel",
+                ["name"] = name
+            };
+            if (snap.ThicknessMm.HasValue && snap.ThicknessMm.Value > 0.0)
+                obj["thickness_mm"] = Math.Round(snap.ThicknessMm.Value, 2);
+            if (snap.OffsetMm.HasValue)
+                obj["offset_mm"] = Math.Round(snap.OffsetMm.Value, 2);
+            if (!string.IsNullOrWhiteSpace(snap.MaterialName))
+                obj["material"] = snap.MaterialName.Trim();
+            outSystemTypes.Add(obj);
+            return true;
+        }
+
+        internal static bool TryRegisterPulledCurtainWallSystemType(
+            CurtainWallTypeSnapshot snap,
+            List<object> outSystemTypes,
+            HashSet<string> seenSystemTypeKeys)
+        {
+            if (snap == null || string.IsNullOrWhiteSpace(snap.TypeName) || outSystemTypes == null || seenSystemTypeKeys == null)
+                return false;
+            string name = snap.TypeName.Trim();
+            if (!seenSystemTypeKeys.Add("wall:" + name.ToLowerInvariant()))
+                return false;
+
+            var mullions = new Dictionary<string, object>(StringComparer.Ordinal);
+            void AddSlot(string slot, string val)
+            {
+                if (!string.IsNullOrWhiteSpace(val))
+                    mullions[slot] = val.Trim();
+            }
+            AddSlot("left", snap.VerticalBorder1Mullion);
+            AddSlot("right", snap.VerticalBorder2Mullion);
+            AddSlot("bottom", snap.HorizontalBorder1Mullion);
+            AddSlot("top", snap.HorizontalBorder2Mullion);
+            AddSlot("vertical", snap.VerticalInteriorMullion);
+            AddSlot("horizontal", snap.HorizontalInteriorMullion);
+
+            var curtainObj = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["mullions"] = mullions
+            };
+            if (!string.IsNullOrWhiteSpace(snap.DefaultPanelName) && !IsEmptyPanelTypeName(snap.DefaultPanelName))
+                curtainObj["panel"] = snap.DefaultPanelName.Trim();
+            if (!string.IsNullOrWhiteSpace(snap.ContinuousJoinCondition))
+                curtainObj["continuous"] = snap.ContinuousJoinCondition.Trim().ToLowerInvariant();
+
+            outSystemTypes.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["kind"] = "wall",
+                ["name"] = name,
+                ["curtain"] = curtainObj
+            });
+            return true;
+        }
+
+        internal static bool TryRegisterPulledMaterial(
+            PulledCurtainMaterialSpec mat,
+            List<object> outMaterials,
+            HashSet<string> seenMaterialKeys)
+        {
+            if (mat == null || string.IsNullOrWhiteSpace(mat.Name) || outMaterials == null || seenMaterialKeys == null)
+                return false;
+            string name = mat.Name.Trim();
+            if (!seenMaterialKeys.Add(name.ToLowerInvariant()))
+                return false;
+            var obj = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["name"] = name
+            };
+            if (mat.ColorRgb != null && mat.ColorRgb.Length == 3)
+                obj["color_rgb"] = new List<object> { mat.ColorRgb[0], mat.ColorRgb[1], mat.ColorRgb[2] };
+            if (mat.Transparency.HasValue && mat.Transparency.Value >= 0 && mat.Transparency.Value <= 100)
+                obj["transparency"] = mat.Transparency.Value;
+            outMaterials.Add(obj);
+            return true;
+        }
+
+        private static bool TryReadNonNegInt(Dictionary<string, object> obj, string key, out int value)
+        {
+            value = -1;
+            if (obj == null || !obj.TryGetValue(key, out var raw) || raw == null)
+                return false;
+            try
+            {
+                value = Convert.ToInt32(raw, CultureInfo.InvariantCulture);
+                return value >= 0;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+    }
 }
