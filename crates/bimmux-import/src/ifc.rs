@@ -1230,6 +1230,7 @@ pub fn parse_ifc_full(
     let mut rel_agg_ids: Vec<u32> = Vec::new();
     let mut rel_group_ids: Vec<u32> = Vec::new();
     let mut rel_void_ids: Vec<u32> = Vec::new();
+    let mut rel_fill_ids: Vec<u32> = Vec::new();
     let mut rel_pset_ids: Vec<u32> = Vec::new();
     let mut rel_type_ids: Vec<u32> = Vec::new();
     let mut rel_mat_ids: Vec<u32> = Vec::new();
@@ -1263,6 +1264,7 @@ pub fn parse_ifc_full(
             IfcType::IfcRelAggregates => rel_agg_ids.push(id),
             IfcType::IfcRelAssignsToGroup => rel_group_ids.push(id),
             IfcType::IfcRelVoidsElement => rel_void_ids.push(id),
+            IfcType::IfcRelFillsElement => rel_fill_ids.push(id),
             IfcType::IfcRelDefinesByProperties => rel_pset_ids.push(id),
             IfcType::IfcRelDefinesByType => rel_type_ids.push(id),
             IfcType::IfcRelAssociatesMaterial => rel_mat_ids.push(id),
@@ -1421,12 +1423,26 @@ pub fn parse_ifc_full(
         }
     }
 
-    // Build host -> opening void index for CSG boolean wall/slab cuts
+    // Build host -> opening void index for CSG boolean wall/slab cuts AND
+    // opening -> host + filling element -> host maps (IfcRelFillsElement -> IfcRelVoidsElement)
+    // so hosted inserts (IfcDoor / IfcWindow) carry `host_sync_key` pointing to their host wall.
     let mut void_index: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
+    let mut opening_to_host: HashMap<u32, u32> = HashMap::new();
     for rid in rel_void_ids {
         if let Ok(rel) = decoder.decode_by_id(rid) {
             if let (Some(host_id), Some(op_id)) = (rel.get_ref(4), rel.get_ref(5)) {
                 void_index.entry(host_id).or_default().push(op_id);
+                opening_to_host.insert(op_id, host_id);
+            }
+        }
+    }
+    let mut elem_host_id: HashMap<u32, u32> = HashMap::new();
+    for rid in rel_fill_ids {
+        if let Ok(rel) = decoder.decode_by_id(rid) {
+            if let (Some(op_id), Some(fill_id)) = (rel.get_ref(4), rel.get_ref(5)) {
+                if let Some(&host_id) = opening_to_host.get(&op_id) {
+                    elem_host_id.insert(fill_id, host_id);
+                }
             }
         }
     }
@@ -2291,6 +2307,8 @@ pub fn parse_ifc_full(
         .prebuilt_meshes_only
         .then(|| HashMap::with_capacity(outcomes.len()));
     let mm_to_out = if opts.out_units == "mm" { 1.0 } else { 0.001 };
+    let mut pid_to_sync_key: HashMap<u32, String> = HashMap::with_capacity(outcomes.len());
+    let mut pending_host_links: Vec<(usize, u32)> = Vec::new();
 
     for outcome in outcomes {
         let built = match outcome {
@@ -2323,6 +2341,7 @@ pub fn parse_ifc_full(
             .unwrap_or(opts.default_level);
 
         let sk = unique_key(&format!("ifc:{}/{}", cls_name, built.gid));
+        pid_to_sync_key.insert(pid, sk.clone());
         let elem_name = built.raw_name.unwrap_or_else(|| sk.clone());
 
         let mut ifc_ext = Map::new();
@@ -2503,7 +2522,21 @@ pub fn parse_ifc_full(
                 el.insert("mesh_parts".into(), Value::Array(parts_json));
             }
         }
+        let el_idx = elements.len();
+        if let Some(&host_pid) = elem_host_id.get(&pid) {
+            pending_host_links.push((el_idx, host_pid));
+        }
         elements.push(Value::Object(el));
+    }
+
+    // Attach resolved `host_sync_key` onto IFC filling elements (IfcDoor / IfcWindow) now that
+    // all host element sync_keys have been finalized regardless of STEP entity order.
+    for (el_idx, host_pid) in pending_host_links {
+        if let Some(host_sk) = pid_to_sync_key.get(&host_pid) {
+            if let Some(obj) = elements.get_mut(el_idx).and_then(Value::as_object_mut) {
+                obj.insert("host_sync_key".into(), Value::String(host_sk.clone()));
+            }
+        }
     }
 
     let meta = json!({

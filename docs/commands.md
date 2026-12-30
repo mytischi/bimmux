@@ -122,7 +122,7 @@ bimmux render curr.ir.json --compare prev.ir.json --clash --view iso --size 1600
 
 # Deterministic Rust 3D & 2D drawing audit + headless render + Revit screenshot
 bimmux-rhino read concept.3dm --map mapping.yaml `
-  | bimmux audit - --profile bim-ready --prev prev.ir.json --fail-on fail `
+  | bimmux audit - --profile bim-ready --level-tolerance-mm 1000 --prev prev.ir.json --fail-on fail `
   | bimmux --target 2026 apply - --fallback-types
 bimmux audit model_drawings.ir.json --report-only --fail-on fail
 bimmux --target 2026 capture --out revit_3d.png --view iso3d --width 1600
@@ -130,6 +130,8 @@ bimmux --target 2026 capture --out revit_3d.png --view iso3d --width 1600
 # Derive IPMS 1 (gross exterior) & IPMS 2 (net interior) storey area zones from walls, slabs, and shafts
 bimmux zones derive house.bimc --filter --gross-scheme "IPMS 1 Gross" --net-scheme "IPMS 2 Net" --out house_zones.ir.json
 ```
+`bimmux audit` also detects grouped elevation and host-wall insert anomalies (`ELEMENT_OUTSIDE_LEVEL_BAND`, `ELEMENT_ABOVE_BUILDING`, `INSERT_OUTSIDE_HOST_WALL`, tunable via `--level-tolerance-mm`, default `1000 mm`) and emits structured `elevation_anomalies` in the JSON report (also run automatically on IFC files by `bimmux import inspect <file> [--level-tolerance-mm 1000]`).
+
 When an IR v0.4 file contains `drawings`, `bimmux audit` also runs deterministic pure-geometry 2D drawing layout checks (**B1**, **B2**, **B8**): viewport sheet bounds, missing scale, uncropped placed plans, and pairwise viewport overlap (**B1**); opaque paint-order viewport occlusion (**B2**); and long sheet titles, empty filled-region foreground hatch patterns, and pairwise 2D annotation overlap (**B8**).
 
 `bimmux zones derive` generates closed `kind: "area"` polygons with shaft/void openings (pass `--only-gross`, `--only-net`, or `--above-grade-only` to narrow output, and `--filter` to append zones onto the input IR).

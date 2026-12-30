@@ -20,6 +20,7 @@ pub const DEFAULT_LEVEL_TOLERANCE_MM: f64 = 1000.0;
 pub const DEFAULT_INSERT_HOST_CLEARANCE_MM: f64 = 100.0;
 
 const FALLBACK_STOREY_HEIGHT_MM: f64 = 4000.0;
+const MIN_STOREY_GAP_MM: f64 = 1500.0;
 const LEVEL_DEDUP_EPS_MM: f64 = 5.0;
 const SHIFT_QUANTIZE_MM: f64 = 10.0;
 const MAX_SAMPLE_KEYS: usize = 5;
@@ -501,7 +502,7 @@ fn compute_typical_storey_height_mm(unique_elevs: &[f64]) -> f64 {
     let mut small_gaps: Vec<f64> = Vec::new();
     for w in unique_elevs.windows(2) {
         let diff = w[1] - w[0];
-        if diff >= 1500.0 {
+        if diff >= MIN_STOREY_GAP_MM {
             storey_gaps.push(diff);
         } else if diff > 100.0 {
             small_gaps.push(diff);
@@ -524,8 +525,10 @@ fn compute_typical_storey_height_mm(unique_elevs: &[f64]) -> f64 {
 }
 
 fn level_band_mm(elev_mm: f64, unique_elevs: &[f64], typical_storey_height_mm: f64) -> (f64, f64) {
+    // Skip sub-storey gaps (e.g. dual SSL/FFL or plinth/entry levels < 1500 mm apart) so a lower
+    // datum on the same storey still spans the full storey height up to the next real storey.
     for &e in unique_elevs {
-        if e > elev_mm + LEVEL_DEDUP_EPS_MM {
+        if e - elev_mm >= MIN_STOREY_GAP_MM {
             return (elev_mm, e);
         }
     }
@@ -605,27 +608,35 @@ fn extract_explicit_mesh_or_bbox_mm(
     None
 }
 
+/// Resolve an element's world Z (mm) from an optional explicit Z coordinate, its assigned level
+/// elevation, and an optional vertical offset (`offset` / `base_offset`), matching `audit.rs`,
+/// `bimmux-geom`, `bimmux_py`, and Revit conventions:
+/// - `bimmux_py` pads 2D sketches to `[x, y, 0.0]` and sets `offset: 0.0` / `base_offset: 0.0`,
+///   so `explicit_z == Some(0.0)` on a non-zero level resolves to `level_z + offset`.
+/// - A non-zero `offset` / `base_offset` applies relative to `level_z` when a level is known.
+/// - Genuinely non-zero explicit Z coordinates (e.g. `12900.0`) without an overriding offset are
+///   preserved so shifted elements are still detected.
 fn resolve_z_with_offset(
     explicit_z: Option<f64>,
     level_z: Option<f64>,
     offset_mm: Option<f64>,
 ) -> f64 {
-    match (explicit_z, level_z, offset_mm) {
-        (Some(zc), Some(lz), Some(off)) if off.abs() > 1e-6 => {
-            if (zc - lz).abs() <= LEVEL_DEDUP_EPS_MM {
+    let off = offset_mm.unwrap_or(0.0);
+    match level_z {
+        Some(lz) => {
+            if off.abs() > 1e-6 {
                 lz + off
-            } else if (zc - (lz + off)).abs() <= LEVEL_DEDUP_EPS_MM {
-                zc
+            } else if let Some(zc) = explicit_z {
+                if zc.abs() <= 1e-3 {
+                    lz
+                } else {
+                    zc
+                }
             } else {
-                zc + off
+                lz
             }
         }
-        (Some(zc), _, Some(off)) if off.abs() > 1e-6 => zc + off,
-        (Some(zc), _, _) => zc,
-        (None, Some(lz), Some(off)) => lz + off,
-        (None, Some(lz), None) => lz,
-        (None, None, Some(off)) => off,
-        (None, None, None) => 0.0,
+        None => explicit_z.unwrap_or(0.0) + off,
     }
 }
 
@@ -892,7 +903,7 @@ fn extract_element_aabb_mm(
             if cpts.len() < 2 {
                 return None;
             }
-            if !has_z {
+            if !has_z || (lvl_z.is_some() && cpts.iter().all(|p| p[2].abs() <= 1e-3)) {
                 let z = lvl_z.unwrap_or(0.0);
                 for p in &mut cpts {
                     p[2] = z;
@@ -946,7 +957,8 @@ fn extract_element_aabb_mm(
         }
         "mep_equipment" => {
             let (p, has_z) = as_pt_mm(el.get("location"), to_mm)?;
-            let z0 = if has_z { p[2] } else { lvl_z.unwrap_or(0.0) };
+            let off = as_finite_f64(el.get("offset")).map(|v| v * to_mm);
+            let z0 = resolve_z_with_offset(has_z.then_some(p[2]), lvl_z, off);
             let w = as_finite_f64(el.get("width_mm")).unwrap_or(defs.mep_equipment_size_mm[0]);
             let d = as_finite_f64(el.get("depth_mm")).unwrap_or(defs.mep_equipment_size_mm[1]);
             let h = as_finite_f64(el.get("height_mm")).unwrap_or(defs.mep_equipment_size_mm[2]);
@@ -981,10 +993,20 @@ fn extract_element_aabb_mm(
                 to_mm,
             )?;
 
-            let sill_mm = as_finite_f64(el.get("sill_height_mm"))
-                .or_else(|| as_finite_f64(el.get("sill_height")).map(|v| v * to_mm))
-                .or_else(|| as_finite_f64(el.get("offset")).map(|v| v * to_mm));
-            let z_base = resolve_z_with_offset(has_z.then_some(loc[2]), lvl_z, sill_mm);
+            let sill_opt = as_finite_f64(el.get("sill_height_mm"))
+                .or_else(|| as_finite_f64(el.get("sill_height")).map(|v| v * to_mm));
+            let z_base = if let Some(sill_mm) = sill_opt {
+                if let Some(lz) = lvl_z {
+                    lz + sill_mm
+                } else if let Some(hw) = host_key_of(el).and_then(|hk| host_walls.get(hk)) {
+                    hw.bbox.min[2] + sill_mm
+                } else {
+                    loc[2] + sill_mm
+                }
+            } else {
+                let off = as_finite_f64(el.get("offset")).map(|v| v * to_mm);
+                resolve_z_with_offset(has_z.then_some(loc[2]), lvl_z, off)
+            };
 
             let default_h = match kind.as_str() {
                 "door" | "opening" => 2100.0,
@@ -1213,12 +1235,14 @@ fn group_anomalies(items: &[ElevationAnomalyItem]) -> Vec<GroupedElevationAnomal
             }
             CODE_ABOVE_BUILDING => {
                 let bldg_top = first.expected_z_max_mm.unwrap_or(0.0);
+                let verb = if count == 1 { "floats" } else { "float" };
                 format!(
-                    "{} {} {}{} float {} above building top Z={:.0}mm (actual Z=[{:.0}..{:.0}mm]; {})",
+                    "{} {} {}{} {} {} above building top Z={:.0}mm (actual Z=[{:.0}..{:.0}mm]; {})",
                     count,
                     first.kind,
                     noun,
                     level_label,
+                    verb,
                     format_signed_mm(mean_dz),
                     bldg_top,
                     z_min,
@@ -1228,12 +1252,14 @@ fn group_anomalies(items: &[ElevationAnomalyItem]) -> Vec<GroupedElevationAnomal
             }
             CODE_INSERT_OUTSIDE_HOST_WALL => {
                 let insert_noun = if count == 1 { "insert" } else { "inserts" };
+                let verb = if count == 1 { "lies" } else { "lie" };
                 format!(
-                    "{} {} {}{} lie outside host wall bounding box (delta_z={}, dist={:.0}mm; {})",
+                    "{} {} {}{} {} outside host wall bounding box (delta_z={}, dist={:.0}mm; {})",
                     count,
                     first.kind,
                     insert_noun,
                     level_label,
+                    verb,
                     format_signed_mm(mean_dz),
                     mean_dist,
                     sample_str
@@ -1878,6 +1904,110 @@ mod tests {
                     && g.sample_keys.contains(&"ifc:IfcWindow/roof_floater".to_string())
             }),
             "floating element on top level must trigger ELEMENT_ABOVE_BUILDING: {:?}",
+            res.groups
+        );
+    }
+
+    #[test]
+    fn dual_ssl_ffl_and_intermediate_entry_levels_produce_zero_false_positives() {
+        let doc = json!({
+            "schema_version": "0.3",
+            "units": "mm",
+            "elements": [
+                { "sync_key": "lvl/l1_ssl", "kind": "level", "name": "L1 SSL", "elevation": -100.0 },
+                { "sync_key": "lvl/l1_ffl", "kind": "level", "name": "L1 FFL", "elevation": 0.0 },
+                { "sync_key": "lvl/entry", "kind": "level", "name": "Entry", "elevation": 450.0 },
+                { "sync_key": "lvl/l2_ssl", "kind": "level", "name": "L2 SSL", "elevation": 2900.0 },
+                { "sync_key": "lvl/l2_ffl", "kind": "level", "name": "L2 FFL", "elevation": 3000.0 },
+                { "sync_key": "lvl/roof", "kind": "level", "name": "Roof", "elevation": 6000.0 },
+                {
+                    "sync_key": "wall/l1", "kind": "wall", "level": "L1 SSL", "top_level": "L2 SSL",
+                    "thickness_mm": 200.0,
+                    "curve": { "type": "line", "start": [0, 0, -100], "end": [8000, 0, -100] }
+                },
+                // High window on L1 SSL (Z=1200..2400) must sit inside L1 SSL band [-100..2900], not [-100..0]
+                {
+                    "sync_key": "win/l1_high", "kind": "window", "level": "L1 SSL",
+                    "host_sync_key": "wall/l1", "location": [2000, 0, 1200], "width": 1200.0, "height": 1200.0
+                },
+                // Suspended ceiling on L1 FFL (Z=2600..2650) must sit inside L1 FFL band [0..2900], not [0..450]
+                {
+                    "sync_key": "ceil/l1", "kind": "ceiling", "level": "L1 FFL",
+                    "offset": 2650.0, "thickness_mm": 50.0,
+                    "boundary": rect_loop(0.0, 0.0, 8000.0, 6000.0, 0.0)
+                },
+                // Duct on L1 FFL at Z=2750 must sit inside L1 FFL band [0..2900]
+                {
+                    "sync_key": "duct/l1", "kind": "duct", "level": "L1 FFL",
+                    "curve": { "type": "line", "start": [1000, 2000, 2750], "end": [7000, 2000, 2750] }
+                },
+                // Beam on L2 SSL at Z=2850 (2500..2850)
+                {
+                    "sync_key": "beam/l2", "kind": "beam", "level": "L2 SSL",
+                    "curve": { "type": "line", "start": [0, 3000, 2850], "end": [8000, 3000, 2850] }
+                }
+            ]
+        });
+
+        let res = analyze_elevations(&doc, None, DEFAULT_LEVEL_TOLERANCE_MM);
+        assert_eq!(
+            res.total_anomalies, 0,
+            "dual SSL/FFL and intermediate entry levels must not cause false positives: {:?}",
+            res.groups
+        );
+    }
+
+    #[test]
+    fn upper_storey_zero_z_slabs_walls_and_sill_height_inserts_match_bimmux_py_conventions() {
+        // Mirrors what `bimmux_py` emits: rect_loop(..., z=0.0), offset: 0.0, base_offset: 0.0,
+        // and hosted Level 2 inserts with location=[x, y, 0.0] + explicit sill_height.
+        let doc = json!({
+            "schema_version": "0.3",
+            "units": "mm",
+            "elements": [
+                { "sync_key": "lvl/1", "kind": "level", "name": "Level 1", "elevation": 0.0 },
+                { "sync_key": "lvl/2", "kind": "level", "name": "Level 2", "elevation": 3000.0 },
+                { "sync_key": "lvl/roof", "kind": "level", "name": "Roof", "elevation": 6000.0 },
+                {
+                    "sync_key": "wall/l1", "kind": "wall", "level": "Level 1", "top_level": "Level 2",
+                    "base_offset": 0.0, "top_offset": 0.0, "thickness_mm": 200.0,
+                    "curve": { "type": "line", "start": [0, 0, 0], "end": [10000, 0, 0] }
+                },
+                {
+                    "sync_key": "wall/l2", "kind": "wall", "level": "Level 2", "top_level": "Roof",
+                    "base_offset": 0.0, "top_offset": 0.0, "thickness_mm": 200.0,
+                    "curve": { "type": "line", "start": [0, 0, 0], "end": [10000, 0, 0] }
+                },
+                {
+                    "sync_key": "floor/l2", "kind": "floor", "level": "Level 2",
+                    "offset": 0.0, "thickness_mm": 200.0,
+                    "boundary": rect_loop(0.0, 0.0, 10000.0, 8000.0, 0.0)
+                },
+                {
+                    "sync_key": "roof/1", "kind": "roof", "level": "Roof",
+                    "offset": 0.0, "thickness_mm": 300.0,
+                    "boundary": rect_loop(0.0, 0.0, 10000.0, 8000.0, 0.0)
+                },
+                {
+                    "sync_key": "win/l2", "kind": "window", "level": "Level 2",
+                    "host_sync_key": "wall/l2",
+                    "location": [4000.0, 0.0, 0.0], "sill_height": 900.0,
+                    "width": 1200.0, "height": 1400.0
+                },
+                {
+                    "sync_key": "door/l2", "kind": "door", "level": "Level 2",
+                    "host_sync_key": "wall/l2",
+                    "location": [7000.0, 0.0, 0.0], "sill_height": 0.0,
+                    "width": 900.0, "height": 2100.0
+                }
+            ]
+        });
+
+        let res = analyze_elevations(&doc, None, DEFAULT_LEVEL_TOLERANCE_MM);
+        assert_eq!(res.building_z_max_mm, Some(6300.0));
+        assert_eq!(
+            res.total_anomalies, 0,
+            "valid upper-storey bimmux_py model with z=0.0 sketches and sill_height must have 0 anomalies: {:?}",
             res.groups
         );
     }

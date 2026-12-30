@@ -476,4 +476,94 @@ END-ISO-10303-21;
         assert_eq!(out["elevation_anomalies"]["total_anomalies"], 0);
         assert_eq!(out["elevation_anomalies"]["groups"].as_array().unwrap().len(), 0);
     }
+
+    #[test]
+    fn inspect_ifc_detects_detached_window_via_rel_fills_and_allows_frame_protrusion() {
+        // Real IFC4 with IfcWall -> IfcRelVoidsElement -> IfcOpeningElement <- IfcRelFillsElement <- IfcWindow:
+        // - Win-OK sits in the wall opening with a 60mm frame protrusion beyond the 200mm wall faces (passes 100mm clearance).
+        // - Win-Detached fills a second opening in the same wall but its placement is detached 2000mm past the wall end -> INSERT_OUTSIDE_HOST_WALL.
+        let ifc_step = r#"ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION(('ViewDefinition [CoordinationView]'),'2;1');
+FILE_NAME('hosted_windows.ifc','2026-01-01T00:00:00',(''),(''),'bimmux','bimmux','');
+FILE_SCHEMA(('IFC4'));
+ENDSEC;
+DATA;
+#1=IFCPROJECT('0000000000000000000001',$,'HostProj',$,$,$,$,(#10),#2);
+#2=IFCUNITASSIGNMENT((#3));
+#3=IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.);
+#10=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-05,#11,$);
+#11=IFCAXIS2PLACEMENT3D(#12,$,$);
+#12=IFCCARTESIANPOINT((0.,0.,0.));
+#13=IFCCARTESIANPOINT((0.,0.,3000.));
+#14=IFCAXIS2PLACEMENT3D(#13,$,$);
+#20=IFCBUILDINGSTOREY('0000000000000000000020',$,'Level 1',$,$,#21,$,$,.ELEMENT.,0.);
+#21=IFCLOCALPLACEMENT($,#11);
+#22=IFCBUILDINGSTOREY('0000000000000000000022',$,'Level 2',$,$,#23,$,$,.ELEMENT.,3000.);
+#23=IFCLOCALPLACEMENT($,#14);
+#25=IFCDIRECTION((0.,0.,1.));
+#30=IFCRECTANGLEPROFILEDEF(.AREA.,$,#31,6000.,200.);
+#31=IFCAXIS2PLACEMENT2D(#32,$);
+#32=IFCCARTESIANPOINT((3000.,0.));
+#34=IFCEXTRUDEDAREASOLID(#30,#11,#25,3000.);
+#35=IFCSHAPEREPRESENTATION(#10,'Body','SweptSolid',(#34));
+#36=IFCPRODUCTDEFINITIONSHAPE($,$,(#35));
+#40=IFCWALL('0000000000000000000040',$,'Wall-Host',$,'Basic Wall 200',#21,#36,'W-01',.STANDARD.);
+#50=IFCCARTESIANPOINT((2000.,0.,900.));
+#51=IFCAXIS2PLACEMENT3D(#50,$,$);
+#52=IFCLOCALPLACEMENT(#21,#51);
+#53=IFCRECTANGLEPROFILEDEF(.AREA.,$,#54,1000.,320.);
+#54=IFCAXIS2PLACEMENT2D(#55,$);
+#55=IFCCARTESIANPOINT((0.,0.));
+#56=IFCEXTRUDEDAREASOLID(#53,#11,#25,1200.);
+#57=IFCSHAPEREPRESENTATION(#10,'Body','SweptSolid',(#56));
+#58=IFCPRODUCTDEFINITIONSHAPE($,$,(#57));
+#60=IFCOPENINGELEMENT('0000000000000000000060',$,'Open-1',$,$,#52,#58,$,.OPENING.);
+#61=IFCRELVOIDSELEMENT('0000000000000000000061',$,$,$,#40,#60);
+#62=IFCWINDOW('0000000000000000000062',$,'Win-OK',$,'Window 1000x1200',#52,#58,'WIN-OK',1200.,1000.,.WINDOW.,.SINGLE_PANEL.,$);
+#63=IFCRELFILLSELEMENT('0000000000000000000063',$,$,$,#60,#62);
+#70=IFCCARTESIANPOINT((4500.,0.,900.));
+#71=IFCAXIS2PLACEMENT3D(#70,$,$);
+#72=IFCLOCALPLACEMENT(#21,#71);
+#73=IFCOPENINGELEMENT('0000000000000000000073',$,'Open-2',$,$,#72,#58,$,.OPENING.);
+#74=IFCRELVOIDSELEMENT('0000000000000000000074',$,$,$,#40,#73);
+#75=IFCCARTESIANPOINT((8000.,0.,900.));
+#76=IFCAXIS2PLACEMENT3D(#75,$,$);
+#77=IFCLOCALPLACEMENT(#21,#76);
+#78=IFCWINDOW('0000000000000000000078',$,'Win-Detached',$,'Window 1000x1200',#77,#58,'WIN-DET',1200.,1000.,.WINDOW.,.SINGLE_PANEL.,$);
+#79=IFCRELFILLSELEMENT('0000000000000000000079',$,$,$,#73,#78);
+#90=IFCRELCONTAINEDINSPATIALSTRUCTURE('0000000000000000000090',$,$,$,(#40,#62,#78),#20);
+ENDSEC;
+END-ISO-10303-21;
+"#;
+        let tmp = std::env::temp_dir().join(format!(
+            "bimmux_inspect_hosted_ifc_{}.ifc",
+            std::process::id()
+        ));
+        fs::write(&tmp, ifc_step).unwrap();
+        let out = inspect_file(&default_common(tmp.clone()), DEFAULT_LEVEL_TOLERANCE_MM).unwrap();
+        let _ = fs::remove_file(&tmp);
+
+        assert_eq!(out["ok"], true);
+        let groups = out["elevation_anomalies"]["groups"].as_array().unwrap();
+        let host_groups: Vec<&Value> = groups
+            .iter()
+            .filter(|g| g["code"] == "INSERT_OUTSIDE_HOST_WALL")
+            .collect();
+        assert_eq!(
+            host_groups.len(),
+            1,
+            "expected exactly 1 INSERT_OUTSIDE_HOST_WALL group for detached IFC window: {:?}",
+            groups
+        );
+        assert_eq!(host_groups[0]["count"], 1);
+        assert_eq!(host_groups[0]["kind"], "IfcWindow");
+        let keys = host_groups[0]["sample_keys"].as_array().unwrap();
+        assert_eq!(keys.len(), 1);
+        assert!(
+            keys[0].as_str().unwrap().contains("0000000000000000000078"),
+            "expected detached window key, got {:?}",
+            keys
+        );
+    }
 }
