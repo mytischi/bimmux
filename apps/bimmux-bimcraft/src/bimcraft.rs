@@ -10927,21 +10927,6 @@ fn sync_ir_system_types_to_bimc(
                 if already {
                     continue;
                 }
-                let width = st
-                    .get("width_mm")
-                    .and_then(Value::as_f64)
-                    .filter(|v| v.is_finite() && *v > 0.0)
-                    .unwrap_or(50.0);
-                let depth = st
-                    .get("depth_mm")
-                    .and_then(Value::as_f64)
-                    .filter(|v| v.is_finite() && *v > 0.0)
-                    .unwrap_or(150.0);
-                let offset_y = st
-                    .get("offset_mm")
-                    .and_then(Value::as_f64)
-                    .filter(|v| v.is_finite())
-                    .unwrap_or(0.0);
                 let mat_ref = st
                     .get("material")
                     .and_then(Value::as_str)
@@ -10953,12 +10938,7 @@ fn sync_ir_system_types_to_bimc(
                 let m_map = object_mut(object_mut(project, "types"), "mullion");
                 m_map.insert(
                     name.to_string(),
-                    json!({
-                        "profile": { "kind": "rectangular", "width": width, "depth": depth },
-                        "offset_x": 0.0,
-                        "offset_y": offset_y,
-                        "material": mat_ref
-                    }),
+                    crate::curtain_source::mullion_type_to_bimcraft(st, &mat_ref),
                 );
             }
             "curtain_panel" => {
