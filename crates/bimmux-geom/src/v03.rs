@@ -7,9 +7,10 @@
 
 use crate::primitives::{
     arc_wall_subsegment_prism, axis_box, build_blend_prism_mesh, extract_stair_or_ramp_flights,
-    extruded_polygon_prism_with_holes, fit_arc_2d, parse_arc_mid, parse_curve_endpoints,
-    parse_inline_mesh, parse_pt3, resolve_constrained_height_mm, ArcParams2d, HostFlightSegment,
-    RawMesh, SketchCurve2dEval,
+    extrude_wall_profile_mesh, extruded_polygon_prism_with_holes, fit_arc_2d, parse_arc_mid,
+    parse_curve_endpoints, parse_inline_mesh, parse_pt3, parse_wall_profile_2d,
+    resolve_constrained_height_mm, ArcParams2d, HostFlightSegment, RawMesh, SketchCurve2dEval,
+    WallProfile2d,
 };
 use bimmux_ir::defaults::geometry_defaults;
 pub use bimmux_ir::expr::{eval_formula_val, eval_visible_cond};
@@ -32,6 +33,7 @@ pub struct HostWallInfo {
     pub arc: Option<ArcParams2d>,
     pub join_ends: bool,
     pub is_curtain: bool,
+    pub profile: Option<WallProfile2d>,
 }
 
 #[derive(Debug, Clone)]
@@ -387,16 +389,73 @@ impl<'a> IrV03Context<'a> {
             let Some(sk) = el.get("sync_key").and_then(Value::as_str) else {
                 continue;
             };
+            let level = el.get("level").and_then(Value::as_str).unwrap_or("");
+            let lvl_z = level_z.get(&level.to_lowercase()).copied().unwrap_or(0.0);
+            let has_level = !level.is_empty() && level_z.contains_key(&level.to_lowercase());
+            let thick = crate::primitives::resolve_wall_thickness_with_source(
+                el,
+                scale,
+                Some(&system_types_mm),
+                None,
+            )
+            .mm;
+            let type_name_low = el
+                .get("type_name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_lowercase();
+            let is_curtain = el.get("curtain").is_some_and(|v| !v.is_null())
+                || curtain.types.contains_key(&type_name_low);
+
+            // Non-empty `profile` takes precedence over `curve` (matching Revit Wall.Create(doc, profile, ...)).
+            if let Some(prof) = el
+                .get("profile")
+                .and_then(Value::as_array)
+                .filter(|a| !a.is_empty())
+                .and_then(|segs| parse_wall_profile_2d(segs, el.get("curve"), scale))
+            {
+                let p0 = prof.origin;
+                let p1 = [
+                    prof.origin[0] + prof.u_axis[0] * prof.len_mm,
+                    prof.origin[1] + prof.u_axis[1] * prof.len_mm,
+                    prof.origin[2] + prof.u_axis[2] * prof.len_mm,
+                ];
+                let u_xy_len = prof.u_axis[0].hypot(prof.u_axis[1]);
+                let dir_xy = if u_xy_len > 1e-6 {
+                    [prof.u_axis[0] / u_xy_len, prof.u_axis[1] / u_xy_len]
+                } else {
+                    [1.0, 0.0]
+                };
+                let left_normal_xy = [-dir_xy[1], dir_xy[0]];
+                let wall_level_z = if has_level { lvl_z } else { p0[2] };
+                host_walls.insert(
+                    sk.trim().to_lowercase(),
+                    HostWallInfo {
+                        p0,
+                        p1,
+                        dir_xy,
+                        left_normal_xy,
+                        len_mm: prof.len_mm,
+                        thickness_mm: thick,
+                        height_mm: prof.height_mm,
+                        level_z: wall_level_z,
+                        arc: None,
+                        join_ends: false,
+                        is_curtain,
+                        profile: Some(prof),
+                    },
+                );
+                continue;
+            }
+
             let Some((mut p0, mut p1)) = el
                 .get("curve")
                 .and_then(|c| parse_curve_endpoints(c, scale))
             else {
                 continue;
             };
-            let level = el.get("level").and_then(Value::as_str).unwrap_or("");
-            let lvl_z = level_z.get(&level.to_lowercase()).copied().unwrap_or(0.0);
             let base_off = el.get("base_offset").and_then(Value::as_f64).unwrap_or(0.0) * scale;
-            let has_level = !level.is_empty() && level_z.contains_key(&level.to_lowercase());
             let wall_level_z = if has_level { lvl_z } else { p0[2] };
             if has_level {
                 let target_z = lvl_z + base_off;
@@ -417,13 +476,6 @@ impl<'a> IrV03Context<'a> {
             if len_mm < 5.0 {
                 continue;
             }
-            let thick = crate::primitives::resolve_wall_thickness_with_source(
-                el,
-                scale,
-                Some(&system_types_mm),
-                None,
-            )
-            .mm;
             let h = resolve_constrained_height_mm(
                 el,
                 p0[2],
@@ -442,14 +494,6 @@ impl<'a> IrV03Context<'a> {
                 .get("join_ends")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let type_name_low = el
-                .get("type_name")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim()
-                .to_lowercase();
-            let is_curtain = el.get("curtain").is_some_and(|v| !v.is_null())
-                || curtain.types.contains_key(&type_name_low);
             host_walls.insert(
                 sk.trim().to_lowercase(),
                 HostWallInfo {
@@ -464,6 +508,7 @@ impl<'a> IrV03Context<'a> {
                     arc: arc_params,
                     join_ends,
                     is_curtain,
+                    profile: None,
                 },
             );
         }
@@ -1353,6 +1398,15 @@ pub fn build_wall_with_openings_meshes(
     wall: &HostWallInfo,
     openings: &[WallOpeningBox],
 ) -> Vec<RawMesh> {
+    if let Some(ref prof) = wall.profile {
+        let op_rects: Vec<[f64; 4]> = openings
+            .iter()
+            .map(|op| [op.u_min, op.u_max, op.z_min, op.z_max])
+            .collect();
+        return extrude_wall_profile_mesh(prof, wall.thickness_mm, &op_rects)
+            .into_iter()
+            .collect();
+    }
     let half_t = wall.thickness_mm * 0.5;
     let mut boxes = vec![[0.0, wall.len_mm, -half_t, half_t, 0.0, wall.height_mm]];
     for op in openings {

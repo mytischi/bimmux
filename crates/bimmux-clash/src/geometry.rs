@@ -4,11 +4,11 @@ use crate::types::ClashBody;
 use bimmux_geom::primitives::{
     axis_box, box_prism_along_segment, build_ramp_mesh, build_stair_mesh, column_prism,
     default_category_for_kind, extract_connected_keys, extract_curve_loop_xy,
-    extruded_polygon_prism_with_holes, non_neg_f64, oriented_prism_along_segment_3d,
-    parse_arc_mid, parse_curve_endpoints, parse_pt3, positive_f64, resolve_beam_dims_mm,
-    resolve_column_dims_mm, resolve_constrained_height_mm, resolve_element_mesh,
-    resolve_slab_thickness_with_source, resolve_wall_thickness_with_source, wall_curve_mesh,
-    DimensionHints, RawMesh,
+    extrude_wall_profile_mesh, extruded_polygon_prism_with_holes, merge_raw_meshes, non_neg_f64,
+    oriented_prism_along_segment_3d, parse_arc_mid, parse_curve_endpoints, parse_pt3,
+    parse_wall_profile_2d, positive_f64, resolve_beam_dims_mm, resolve_column_dims_mm,
+    resolve_constrained_height_mm, resolve_element_mesh, resolve_slab_thickness_with_source,
+    resolve_wall_thickness_with_source, wall_curve_mesh, DimensionHints, RawMesh,
 };
 use bimmux_geom::railings::build_railing_mesh_v03;
 use bimmux_ir::defaults::geometry_defaults;
@@ -294,7 +294,37 @@ pub fn bodies_from_ir_with_diagnostics(
                 }
                 let wall_thick = wall_thick_res.mm;
                 thickness_mm = wall_thick;
-                if let Some(curve) = el.get("curve") {
+                let sk_lower = sync_key.trim().to_lowercase();
+                // Non-empty `profile` takes precedence over `curve` (matching Revit Wall.Create(doc, profile, ...)).
+                if let Some(hw) = v03_ctx
+                    .host_walls
+                    .get(&sk_lower)
+                    .filter(|hw| hw.profile.is_some())
+                {
+                    if hw.profile.as_ref().is_some_and(|p| p.is_vertical) {
+                        axis_endpoints = Some((hw.p0, hw.p1));
+                    }
+                    // Preserve catalog/hint wall thickness override if present.
+                    let mut hw_eff = hw.clone();
+                    hw_eff.thickness_mm = wall_thick;
+                    let pieces = bimmux_geom::build_plain_wall_meshes(&sk_lower, &hw_eff, &v03_ctx);
+                    merge_raw_meshes(pieces)
+                } else if let Some(prof) = el
+                    .get("profile")
+                    .and_then(Value::as_array)
+                    .filter(|a| !a.is_empty())
+                    .and_then(|segs| parse_wall_profile_2d(segs, el.get("curve"), scale))
+                {
+                    if prof.is_vertical {
+                        let p1 = [
+                            prof.origin[0] + prof.u_axis[0] * prof.len_mm,
+                            prof.origin[1] + prof.u_axis[1] * prof.len_mm,
+                            prof.origin[2] + prof.u_axis[2] * prof.len_mm,
+                        ];
+                        axis_endpoints = Some((prof.origin, p1));
+                    }
+                    extrude_wall_profile_mesh(&prof, wall_thick, &[])
+                } else if let Some(curve) = el.get("curve") {
                     if let Some((mut p0, mut p1)) = parse_curve_endpoints(curve, scale) {
                         let base_off =
                             el.get("base_offset").and_then(Value::as_f64).unwrap_or(0.0) * scale;
@@ -325,19 +355,12 @@ pub fn bodies_from_ir_with_diagnostics(
                             defs.wall_default_height_mm,
                         );
                         let len = (p1[0] - p0[0]).hypot(p1[1] - p0[1]);
-                        let sk_lower = sync_key.trim().to_lowercase();
                         match bimmux_geom::curtain_parts(el, &v03_ctx.curtain, scale)
                             .filter(|_| parse_arc_mid(curve, scale).is_none() && len > 1.0)
                         {
                             Some(boxes) => {
                                 let dir = [(p1[0] - p0[0]) / len, (p1[1] - p0[1]) / len];
-                                let mut merged: RawMesh = (Vec::new(), Vec::new());
-                                for (verts, tris) in boxes.iter().map(|b| b.mesh(p0, dir)) {
-                                    let base = merged.0.len() as u32;
-                                    merged.0.extend(verts);
-                                    merged.1.extend(tris.into_iter().map(|t| t.map(|i| i + base)));
-                                }
-                                Some(merged)
+                                merge_raw_meshes(boxes.iter().map(|b| b.mesh(p0, dir)))
                             }
                             None => {
                                 if let Some(hw) = v03_ctx.host_walls.get(&sk_lower) {
@@ -356,52 +379,12 @@ pub fn bodies_from_ir_with_diagnostics(
                                     let pieces = bimmux_geom::build_plain_wall_meshes(
                                         &sk_lower, &hw_eff, &v03_ctx,
                                     );
-                                    if pieces.is_empty() {
-                                        None
-                                    } else {
-                                        let mut merged: RawMesh = (Vec::new(), Vec::new());
-                                        for (verts, tris) in pieces {
-                                            let base = merged.0.len() as u32;
-                                            merged.0.extend(verts);
-                                            merged.1.extend(
-                                                tris.into_iter().map(|t| t.map(|i| i + base)),
-                                            );
-                                        }
-                                        Some(merged)
-                                    }
+                                    merge_raw_meshes(pieces)
                                 } else {
                                     wall_curve_mesh(curve, p0, p1, scale, wall_thick, 0.0, h)
                                 }
                             }
                         }
-                    } else {
-                        None
-                    }
-                } else if let Some(prof) = el.get("profile").and_then(Value::as_array) {
-                    let mut pts = Vec::new();
-                    for seg in prof {
-                        if let Some((s, e)) = parse_curve_endpoints(seg, scale) {
-                            pts.push(s);
-                            pts.push(e);
-                        }
-                    }
-                    if pts.len() >= 3 {
-                        let mut mn = [f64::INFINITY; 3];
-                        let mut mx = [f64::NEG_INFINITY; 3];
-                        for p in &pts {
-                            for k in 0..3 {
-                                mn[k] = mn[k].min(p[k]);
-                                mx[k] = mx[k].max(p[k]);
-                            }
-                        }
-                        let half_t = wall_thick * 0.5;
-                        for k in 0..2 {
-                            if (mx[k] - mn[k]) < 20.0 {
-                                mn[k] -= half_t;
-                                mx[k] += half_t;
-                            }
-                        }
-                        Some(axis_box(mn, mx))
                     } else {
                         None
                     }
@@ -1183,5 +1166,231 @@ mod tests {
         assert!(pair.contains(&"site/terrain"));
         assert!(pair.contains(&"col/hit_high"));
         assert!(!pair.contains(&"col/above_low"));
+    }
+
+    #[test]
+    fn arc225_gable_profile_wall_zero_clashes_above_slope_and_catches_real_hit() {
+        let profile = json!([
+            { "type": "line", "start": [0.0, 0.0, 0.0], "end": [6000.0, 0.0, 0.0] },
+            { "type": "line", "start": [6000.0, 0.0, 0.0], "end": [3000.0, 0.0, 3000.0] },
+            { "type": "line", "start": [3000.0, 0.0, 3000.0], "end": [0.0, 0.0, 0.0] }
+        ]);
+
+        for with_curve in [false, true] {
+            let mut wall = json!({
+                "kind": "wall",
+                "sync_key": "wall/gable",
+                "level": "Level 1",
+                "thickness_mm": 200.0,
+                "height": 3000.0,
+                "profile": profile
+            });
+            if with_curve {
+                wall["curve"] = json!({
+                    "type": "line",
+                    "start": [0.0, 0.0, 0.0],
+                    "end": [6000.0, 0.0, 0.0]
+                });
+            }
+
+            // 1. Beam sitting inside the 6000x3000 full-height rectangle, right above the sloped edge
+            // At X=1000, gable roof edge is at Z=1000; beam spans Z in [1800, 2200] (well outside triangle!)
+            let doc_clear = json!({
+                "schema_version": "0.4",
+                "units": "mm",
+                "elements": [
+                    { "kind": "level", "sync_key": "lvl/1", "name": "Level 1", "elevation": 0.0 },
+                    wall.clone(),
+                    {
+                        "kind": "beam",
+                        "sync_key": "beam/above_slope",
+                        "level": "Level 1",
+                        "width_mm": 200.0,
+                        "depth_mm": 400.0,
+                        "curve": {
+                            "type": "line",
+                            "start": [1000.0, -800.0, 2200.0],
+                            "end": [1000.0, 800.0, 2200.0]
+                        }
+                    }
+                ]
+            });
+
+            let bodies_clear = bodies_from_ir(&doc_clear, "test");
+            let w_body = bodies_clear
+                .iter()
+                .find(|b| b.sync_key == "wall/gable")
+                .expect("gable wall body");
+            let verts: Vec<[f64; 3]> = w_body.mesh.vertices().iter().map(|v| [v.x, v.y, v.z]).collect();
+            let tris: Vec<[u32; 3]> = w_body.mesh.indices().to_vec();
+            let vol = bimmux_geom::mesh_signed_volume(&(verts, tris));
+            let expected_vol = 0.5 * 6000.0 * 3000.0 * 200.0;
+            assert!(
+                (vol - expected_vol).abs() / expected_vol < 1e-6,
+                "with_curve={with_curve}: clash body vol={vol} expected={expected_vol}"
+            );
+
+            let rep_clear = crate::engine::run_clash_detection(
+                &bodies_clear,
+                &crate::types::ClashMatrixConfig::default(),
+            );
+            assert!(
+                rep_clear.clashes.is_empty(),
+                "with_curve={with_curve}: beam above gable slope must have 0 clashes, got {:?}",
+                rep_clear.clashes
+            );
+
+            // 2. Beam piercing the triangular gable body at X=3000, Z in [1100, 1500] MUST clash!
+            let doc_hit = json!({
+                "schema_version": "0.4",
+                "units": "mm",
+                "elements": [
+                    { "kind": "level", "sync_key": "lvl/1", "name": "Level 1", "elevation": 0.0 },
+                    wall,
+                    {
+                        "kind": "beam",
+                        "sync_key": "beam/above_slope",
+                        "level": "Level 1",
+                        "width_mm": 200.0,
+                        "depth_mm": 400.0,
+                        "curve": {
+                            "type": "line",
+                            "start": [1000.0, -800.0, 2200.0],
+                            "end": [1000.0, 800.0, 2200.0]
+                        }
+                    },
+                    {
+                        "kind": "beam",
+                        "sync_key": "beam/hit_gable",
+                        "level": "Level 1",
+                        "width_mm": 200.0,
+                        "depth_mm": 400.0,
+                        "curve": {
+                            "type": "line",
+                            "start": [3000.0, -800.0, 1500.0],
+                            "end": [3000.0, 800.0, 1500.0]
+                        }
+                    }
+                ]
+            });
+
+            let bodies_hit = bodies_from_ir(&doc_hit, "test");
+            let rep_hit = crate::engine::run_clash_detection(
+                &bodies_hit,
+                &crate::types::ClashMatrixConfig::default(),
+            );
+            assert_eq!(
+                rep_hit.clashes.len(),
+                1,
+                "with_curve={with_curve}: expected exactly 1 clash with beam/hit_gable, got {:?}",
+                rep_hit.clashes
+            );
+            let pair = [
+                rep_hit.clashes[0].element_a.sync_key.as_str(),
+                rep_hit.clashes[0].element_b.sync_key.as_str(),
+            ];
+            assert!(pair.contains(&"wall/gable"));
+            assert!(pair.contains(&"beam/hit_gable"));
+            assert!(!pair.contains(&"beam/above_slope"));
+        }
+    }
+
+    #[test]
+    fn arc225_rotated_gable_wall_with_opening_clash_precision() {
+        let angle = 37.0_f64.to_radians();
+        let (sin_a, cos_a) = angle.sin_cos();
+        let n_xy = [-sin_a, cos_a];
+        let pt = |u: f64, w: f64, z: f64| -> [f64; 3] {
+            [u * cos_a + w * n_xy[0], u * sin_a + w * n_xy[1], z]
+        };
+
+        let doc = json!({
+            "schema_version": "0.4",
+            "units": "mm",
+            "elements": [
+                { "kind": "level", "sync_key": "lvl/1", "name": "Level 1", "elevation": 0.0 },
+                {
+                    "kind": "wall",
+                    "sync_key": "wall/rot_gable",
+                    "level": "Level 1",
+                    "thickness_mm": 200.0,
+                    "profile": [
+                        { "type": "line", "start": pt(0.0, 0.0, 0.0), "end": pt(6000.0, 0.0, 0.0) },
+                        { "type": "line", "start": pt(6000.0, 0.0, 0.0), "end": pt(3000.0, 0.0, 3000.0) },
+                        { "type": "line", "start": pt(3000.0, 0.0, 3000.0), "end": pt(0.0, 0.0, 0.0) }
+                    ]
+                },
+                {
+                    "kind": "opening",
+                    "sync_key": "op/rot_win",
+                    "host_sync_key": "wall/rot_gable",
+                    "boundary": [
+                        { "type": "line", "start": pt(2400.0, 0.0, 600.0), "end": pt(3600.0, 0.0, 600.0) },
+                        { "type": "line", "start": pt(3600.0, 0.0, 600.0), "end": pt(3600.0, 0.0, 1600.0) },
+                        { "type": "line", "start": pt(3600.0, 0.0, 1600.0), "end": pt(2400.0, 0.0, 1600.0) },
+                        { "type": "line", "start": pt(2400.0, 0.0, 1600.0), "end": pt(2400.0, 0.0, 600.0) }
+                    ]
+                },
+                // 1. Duct passing cleanly through the hosted window opening (u=3000, z=1100)
+                {
+                    "kind": "duct",
+                    "sync_key": "duct/through_win",
+                    "width_mm": 300.0,
+                    "height_mm": 300.0,
+                    "curve": { "type": "line", "start": pt(3000.0, -700.0, 1100.0), "end": pt(3000.0, 700.0, 1100.0) }
+                },
+                // 2. Column standing inside world AABB of the rotated wall, 1000 mm off the wall plane (would falsely clash with axis_box!)
+                {
+                    "kind": "column",
+                    "sync_key": "col/off_plane",
+                    "level": "Level 1",
+                    "base_point": pt(3000.0, 1000.0, 0.0),
+                    "height": 2500.0,
+                    "width_mm": 300.0,
+                    "depth_mm": 300.0
+                },
+                // 3. Duct genuinely hitting solid rotated gable body at u=1600, z=800 (below roof slope z=1600, left of window u=2400)
+                {
+                    "kind": "duct",
+                    "sync_key": "duct/hit_pier",
+                    "width_mm": 300.0,
+                    "height_mm": 300.0,
+                    "curve": { "type": "line", "start": pt(1600.0, -700.0, 800.0), "end": pt(1600.0, 700.0, 800.0) }
+                }
+            ]
+        });
+
+        let bodies = bodies_from_ir(&doc, "test");
+        let w = bodies
+            .iter()
+            .find(|b| b.sync_key == "wall/rot_gable")
+            .expect("rotated gable wall");
+        let verts: Vec<[f64; 3]> = w.mesh.vertices().iter().map(|v| [v.x, v.y, v.z]).collect();
+        let tris: Vec<[u32; 3]> = w.mesh.indices().to_vec();
+        let vol = bimmux_geom::mesh_signed_volume(&(verts, tris));
+        let expected_vol = (0.5 * 6000.0 * 3000.0 - 1200.0 * 1000.0) * 200.0;
+        assert!(
+            (vol - expected_vol).abs() / expected_vol < 1e-6,
+            "rotated gable+opening vol={vol} expected={expected_vol}"
+        );
+
+        let report = crate::engine::run_clash_detection(
+            &bodies,
+            &crate::types::ClashMatrixConfig::default(),
+        );
+        assert_eq!(
+            report.clashes.len(),
+            1,
+            "only duct/hit_pier should clash: {:?}",
+            report.clashes
+        );
+        let pair = [
+            report.clashes[0].element_a.sync_key.as_str(),
+            report.clashes[0].element_b.sync_key.as_str(),
+        ];
+        assert!(pair.contains(&"wall/rot_gable"));
+        assert!(pair.contains(&"duct/hit_pier"));
+        assert!(!pair.contains(&"duct/through_win"));
+        assert!(!pair.contains(&"col/off_plane"));
     }
 }

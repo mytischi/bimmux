@@ -717,11 +717,26 @@ fn compile_scene_element(
                     )
                     .mm;
                     dimensions.insert("thickness_mm".into(), json!((t * 10.0).round() / 10.0));
-                    if let Some(h) = el.get("height").and_then(Value::as_f64) {
-                        dimensions.insert("height_mm".into(), json!((h * scale * 10.0).round() / 10.0));
-                    }
-                    if let Some(len) = el.get("curve").and_then(|c| wall_curve_length_mm(c, scale)) {
-                        dimensions.insert("length_mm".into(), json!((len * 10.0).round() / 10.0));
+                    let prof_info = v03_ctx
+                        .host_walls
+                        .get(&sync_key.trim().to_lowercase())
+                        .and_then(|hw| hw.profile.as_ref());
+                    if let Some(prof) = prof_info {
+                        dimensions.insert(
+                            "height_mm".into(),
+                            json!((prof.height_mm * 10.0).round() / 10.0),
+                        );
+                        dimensions.insert(
+                            "length_mm".into(),
+                            json!((prof.len_mm * 10.0).round() / 10.0),
+                        );
+                    } else {
+                        if let Some(h) = el.get("height").and_then(Value::as_f64) {
+                            dimensions.insert("height_mm".into(), json!((h * scale * 10.0).round() / 10.0));
+                        }
+                        if let Some(len) = el.get("curve").and_then(|c| wall_curve_length_mm(c, scale)) {
+                            dimensions.insert("length_mm".into(), json!((len * 10.0).round() / 10.0));
+                        }
                     }
                 }
                 "floor" | "roof" | "ceiling" | "toposolid" => {
