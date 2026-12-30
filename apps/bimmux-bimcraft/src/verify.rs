@@ -65,6 +65,8 @@ pub struct VerifyTolerances {
 #[derive(Debug, Clone, Serialize)]
 pub struct VerifySummary {
     pub matched_ok: usize,
+    pub bbox_only_count: usize,
+    pub bbox_only_matched: usize,
     pub differing: usize,
     pub missing_in_ir: usize,
     pub missing_in_glb: usize,
@@ -150,6 +152,8 @@ impl VerifyReport {
             counts_by_kind: BTreeMap::new(),
             summary: VerifySummary {
                 matched_ok: 0,
+                bbox_only_count: 0,
+                bbox_only_matched: 0,
                 differing: 0,
                 missing_in_ir: 0,
                 missing_in_glb: 0,
@@ -165,24 +169,31 @@ impl VerifyReport {
         }
     }
 
-    pub fn print_human(&self) {
+    pub fn format_human(&self) -> String {
+        use std::fmt::Write;
+        let mut out = String::new();
         if !self.performed {
-            println!(
+            let _ = writeln!(
+                out,
                 "VERIFY NOT PERFORMED: {}",
                 self.reason
                     .as_deref()
                     .unwrap_or("No reference geometry available.")
             );
-            return;
+            return out;
         }
         let status = if self.passed { "PASSED" } else { "FAILED" };
-        println!(
+        let _ = writeln!(
+            out,
             "VERIFY {} (ref: {}, tol: bbox <= {:.2} mm, vol <= {:.2}%)",
             status, self.source, self.tolerances.bbox_mm, self.tolerances.volume_pct
         );
-        println!(
-            "  matched_ok={}, differing={}, missing_in_ir={}, missing_in_glb={}, count_mismatches={}, skipped={}, volume_compared={}, volume_skipped={}",
+        let _ = writeln!(
+            out,
+            "  matched_ok={} (bbox_only_matched={}, bbox_only_count={}), differing={}, missing_in_ir={}, missing_in_glb={}, count_mismatches={}, skipped={}, volume_compared={}, volume_skipped={}",
             self.summary.matched_ok,
+            self.summary.bbox_only_matched,
+            self.summary.bbox_only_count,
             self.summary.differing,
             self.summary.missing_in_ir,
             self.summary.missing_in_glb,
@@ -191,17 +202,25 @@ impl VerifyReport {
             self.summary.volume_compared,
             self.summary.volume_skipped
         );
+        if self.summary.bbox_only_matched > 0 {
+            let _ = writeln!(
+                out,
+                "  note: {} of {} matched element(s) verified by bounding box only (volume skipped).",
+                self.summary.bbox_only_matched, self.summary.matched_ok
+            );
+        }
         if !self.counts_by_kind.is_empty() {
-            println!("  counts by kind (ir / glb):");
+            let _ = writeln!(out, "  counts by kind (ir / glb):");
             for (kind, c) in &self.counts_by_kind {
                 let mark = if c.ir == c.glb { "ok" } else { "DIFF" };
-                println!("    {:<18} {:>4} / {:<4} [{}]", kind, c.ir, c.glb, mark);
+                let _ = writeln!(out, "    {:<18} {:>4} / {:<4} [{}]", kind, c.ir, c.glb, mark);
             }
         }
         if !self.missing_in_ir.is_empty() {
-            println!("  missing in IR ({}):", self.missing_in_ir.len());
+            let _ = writeln!(out, "  missing in IR ({}):", self.missing_in_ir.len());
             for m in &self.missing_in_ir {
-                println!(
+                let _ = writeln!(
+                    out,
                     "    - kind={} category={} guid={} id={}",
                     m.kind,
                     m.glb_category,
@@ -211,19 +230,24 @@ impl VerifyReport {
             }
         }
         if !self.missing_in_glb.is_empty() {
-            println!("  missing in GLB ({}):", self.missing_in_glb.len());
+            let _ = writeln!(out, "  missing in GLB ({}):", self.missing_in_glb.len());
             for m in &self.missing_in_glb {
-                println!("    - sync_key={} kind={} guid={}", m.sync_key, m.kind, m.guid);
+                let _ = writeln!(
+                    out,
+                    "    - sync_key={} kind={} guid={}",
+                    m.sync_key, m.kind, m.guid
+                );
             }
         }
         if !self.differing.is_empty() {
-            println!("  differing elements ({}):", self.differing.len());
+            let _ = writeln!(out, "  differing elements ({}):", self.differing.len());
             for d in &self.differing {
                 let vol_part = match d.volume_diff_pct {
                     Some(vp) => format!(", vol_diff={:.2}%", vp),
                     None => String::new(),
                 };
-                println!(
+                let _ = writeln!(
+                    out,
                     "    - sync_key={} kind={} [{}] bbox_diff={:.2} mm{}",
                     d.sync_key,
                     d.kind,
@@ -234,16 +258,21 @@ impl VerifyReport {
             }
         }
         if !self.skipped.is_empty() {
-            println!("  skipped elements ({}):", self.skipped.len());
+            let _ = writeln!(out, "  skipped elements ({}):", self.skipped.len());
             for s in &self.skipped {
                 let id_str = s
                     .sync_key
                     .as_deref()
                     .or(s.guid.as_deref())
                     .unwrap_or("-");
-                println!("    - {} (kind={}): {}", id_str, s.kind, s.reason);
+                let _ = writeln!(out, "    - {} (kind={}): {}", id_str, s.kind, s.reason);
             }
         }
+        out
+    }
+
+    pub fn print_human(&self) {
+        print!("{}", self.format_human());
     }
 }
 
@@ -377,6 +406,8 @@ pub fn verify_ir_against_glb_bytes(
     let mut missing_in_ir: Vec<MissingInIr> = Vec::new();
     let mut missing_in_glb: Vec<MissingInGlb> = Vec::new();
     let mut matched_ok = 0usize;
+    let mut bbox_only_count = 0usize;
+    let mut bbox_only_matched = 0usize;
     let mut volume_compared = 0usize;
     let mut volume_skipped = 0usize;
 
@@ -414,6 +445,7 @@ pub fn verify_ir_against_glb_bytes(
             reasons.push("bbox".to_string());
         }
 
+        let mut is_bbox_only = false;
         let (ir_vol, glb_vol, vol_diff_pct) = match (ir_stats.volume_mm3, gnode.stats.volume_mm3) {
             (Some(iv), Some(gv)) if gv > 1.0 => {
                 volume_compared += 1;
@@ -424,6 +456,8 @@ pub fn verify_ir_against_glb_bytes(
                 (Some(round2(iv)), Some(round2(gv)), Some(round3(pct)))
             }
             _ => {
+                is_bbox_only = true;
+                bbox_only_count += 1;
                 volume_skipped += 1;
                 let reason = match (ir_stats.is_closed, gnode.stats.is_closed) {
                     (false, false) => "volume_skipped_open_ir_and_glb_mesh",
@@ -447,6 +481,9 @@ pub fn verify_ir_against_glb_bytes(
 
         if reasons.is_empty() {
             matched_ok += 1;
+            if is_bbox_only {
+                bbox_only_matched += 1;
+            }
         } else {
             differing.push(DifferingElement {
                 sync_key: ir_el.sync_key.clone(),
@@ -508,6 +545,8 @@ pub fn verify_ir_against_glb_bytes(
         counts_by_kind,
         summary: VerifySummary {
             matched_ok,
+            bbox_only_count,
+            bbox_only_matched,
             differing: differing.len(),
             missing_in_ir: missing_in_ir.len(),
             missing_in_glb: missing_in_glb.len(),
@@ -1018,9 +1057,9 @@ fn read_accessor_positions(doc: &Value, bin: &[u8], acc_idx: usize) -> Result<Ve
         if at + 12 > bin.len() {
             return Err("GLB binary buffer truncated while reading POSITION".to_string());
         }
-        let x = f32::from_le_bytes(bin[at..at + 4].try_into().unwrap()) as f64;
-        let y = f32::from_le_bytes(bin[at + 4..at + 8].try_into().unwrap()) as f64;
-        let z = f32::from_le_bytes(bin[at + 8..at + 12].try_into().unwrap()) as f64;
+        let x = f32::from_le_bytes([bin[at], bin[at + 1], bin[at + 2], bin[at + 3]]) as f64;
+        let y = f32::from_le_bytes([bin[at + 4], bin[at + 5], bin[at + 6], bin[at + 7]]) as f64;
+        let z = f32::from_le_bytes([bin[at + 8], bin[at + 9], bin[at + 10], bin[at + 11]]) as f64;
         out.push([x, y, z]);
     }
     Ok(out)
@@ -1065,8 +1104,8 @@ fn read_accessor_indices(doc: &Value, bin: &[u8], acc_idx: usize) -> Result<Vec<
         }
         let idx = match comp {
             5121 => bin[at] as usize,
-            5123 => u16::from_le_bytes(bin[at..at + 2].try_into().unwrap()) as usize,
-            5125 => u32::from_le_bytes(bin[at..at + 4].try_into().unwrap()) as usize,
+            5123 => u16::from_le_bytes([bin[at], bin[at + 1]]) as usize,
+            5125 => u32::from_le_bytes([bin[at], bin[at + 1], bin[at + 2], bin[at + 3]]) as usize,
             _ => unreachable!(),
         };
         out.push(idx);
@@ -2408,5 +2447,111 @@ mod tests {
                 bb[5]
             );
         }
+    }
+
+    #[test]
+    fn arc190_reports_bbox_only_matched_and_bbox_only_count_separately() {
+        // Open box mesh (top cap removed -> non-closed -> volume skipped -> verified by bbox only!)
+        let open_box_verts = vec![
+            [0.0, 0.0, 0.0],
+            [500.0, 0.0, 0.0],
+            [500.0, 500.0, 0.0],
+            [0.0, 500.0, 0.0],
+            [0.0, 0.0, 1000.0],
+            [500.0, 0.0, 1000.0],
+            [500.0, 500.0, 1000.0],
+            [0.0, 500.0, 1000.0],
+        ];
+        let open_box_faces: Vec<[u32; 3]> = vec![
+            [0, 3, 2],
+            [0, 2, 1],
+            [0, 1, 5],
+            [0, 5, 4],
+            [1, 2, 6],
+            [1, 6, 5],
+            [2, 3, 7],
+            [2, 7, 6],
+            [3, 0, 4],
+            [3, 4, 7],
+        ];
+        let open_mesh: RawMesh = (open_box_verts.clone(), open_box_faces.clone());
+        // Shifted open mesh for a second bbox-only element that FAILS bbox check
+        let open_mesh_shifted: RawMesh = (
+            open_box_verts
+                .iter()
+                .map(|&[x, y, z]| [x + 200.0, y, z])
+                .collect(),
+            open_box_faces.clone(),
+        );
+        let closed_wall_mesh = axis_box([0.0, -100.0, 0.0], [4000.0, 100.0, 3000.0]);
+
+        let ir = json!({
+            "schema_version": "0.3",
+            "units": "mm",
+            "elements": [
+                { "sync_key": "lvl/1", "kind": "level", "name": "Level 1", "elevation": 0.0 },
+                {
+                    "sync_key": "wall/closed",
+                    "kind": "wall",
+                    "level": "Level 1",
+                    "thickness_mm": 200.0,
+                    "height": 3000.0,
+                    "curve": { "type": "line", "start": [0.0, 0.0, 0.0], "end": [4000.0, 0.0, 0.0] },
+                    "extensions": { "bimcraft_guid": "g-wall" }
+                },
+                {
+                    "sync_key": "ds/open_match",
+                    "kind": "direct_shape",
+                    "level": "Level 1",
+                    "mesh": {
+                        "vertices": open_box_verts,
+                        "faces": open_box_faces
+                    },
+                    "extensions": { "bimcraft_guid": "g-open-ok" }
+                },
+                {
+                    "sync_key": "ds/open_diff",
+                    "kind": "direct_shape",
+                    "level": "Level 1",
+                    "mesh": {
+                        "vertices": open_box_verts,
+                        "faces": open_box_faces
+                    },
+                    "extensions": { "bimcraft_guid": "g-open-diff" }
+                }
+            ]
+        });
+
+        let glb = build_test_glb(&[
+            ("g-wall", "wall", 1, &closed_wall_mesh),
+            ("g-open-ok", "direct_shape", 2, &open_mesh),
+            ("g-open-diff", "direct_shape", 3, &open_mesh_shifted),
+        ]);
+
+        let report = verify_ir_against_glb_bytes(&ir, &glb, "bbox_only.glb", &VerifyOptions::default());
+        assert!(report.performed);
+        assert!(!report.passed);
+        assert_eq!(report.summary.matched_ok, 2);
+        assert_eq!(report.summary.volume_compared, 1);
+        assert_eq!(report.summary.volume_skipped, 2);
+        assert_eq!(report.summary.bbox_only_count, 2);
+        assert_eq!(report.summary.bbox_only_matched, 1);
+        assert_eq!(report.summary.differing, 1);
+
+        let json_val = serde_json::to_value(&report).unwrap();
+        assert_eq!(json_val["summary"]["bbox_only_count"], 2);
+        assert_eq!(json_val["summary"]["bbox_only_matched"], 1);
+
+        let human = report.format_human();
+        assert!(
+            human.contains("bbox_only_matched=1") && human.contains("bbox_only_count=2"),
+            "human output must report bbox_only_matched and bbox_only_count, got:\n{}",
+            human
+        );
+        assert!(
+            human.contains("bounding box only"),
+            "human output must include bounding-box-only note, got:\n{}",
+            human
+        );
     }
 }

@@ -7,11 +7,23 @@
 
 use crate::cli_args::{ClashArgs, Cli};
 use crate::cmd_sync::{check_rpc_ok, pipe_err};
-use crate::errors::{CliError, EXIT_OK, EXIT_VALIDATION_OR_DIFF};
+use crate::errors::{CliError, EXIT_INTERNAL, EXIT_OK, EXIT_VALIDATION_OR_DIFF};
+use crate::metrics::load_metrics_input;
 use crate::{clash, ir, paths, pipe};
+use serde::Serialize;
 use serde_json::{json, Value};
 use std::fs;
 use std::time::UNIX_EPOCH;
+
+fn to_json_line<T: Serialize>(value: &T) -> Result<String, CliError> {
+    serde_json::to_string(value).map_err(|e| {
+        CliError::new(
+            EXIT_INTERNAL,
+            "JSON_SERIALIZE_ERROR",
+            format!("Failed serializing clash output to JSON: {}", e),
+        )
+    })
+}
 
 fn ensure_default_rule(cfg: &mut clash::ClashMatrixConfig, c: &ClashArgs) {
     if cfg.rules.is_empty() {
@@ -74,15 +86,23 @@ pub fn run_clash(cli: &Cli, c: &ClashArgs, json_mode: bool) -> Result<u8, CliErr
     // 1. Incremental mode (--base <frozen.ir.json>)
     if let Some(base_path) = &c.base {
         ensure_default_rule(&mut cfg, c);
-        let base_loaded = ir::load_ir(Some(base_path.as_path()))?;
-        let mut new_loaded = ir::load_ir(c.input.as_deref())?;
-        let base_res =
-            clash::bodies_from_ir_with_diagnostics(&base_loaded.doc, "base", dim_hints.as_ref(), None);
+        let (base_doc, base_prebuilt) = load_metrics_input(Some(base_path.as_path()), true)?;
+        let (mut new_doc, new_prebuilt) = if c.filter {
+            (ir::load_ir(c.input.as_deref())?.doc, None)
+        } else {
+            load_metrics_input(c.input.as_deref(), true)?
+        };
+        let base_res = clash::bodies_from_ir_with_diagnostics(
+            &base_doc,
+            "base",
+            dim_hints.as_ref(),
+            base_prebuilt.as_ref(),
+        );
         let new_res = clash::bodies_from_ir_with_diagnostics(
-            &new_loaded.doc,
+            &new_doc,
             "candidate",
             dim_hints.as_ref(),
-            None,
+            new_prebuilt.as_ref(),
         );
         let mut report = clash::run_incremental_clash(&base_res.bodies, &new_res.bodies, &cfg);
         report.geometry_warnings.extend(base_res.warnings);
@@ -100,8 +120,8 @@ pub fn run_clash(cli: &Cli, c: &ClashArgs, json_mode: bool) -> Result<u8, CliErr
 
         if c.filter {
             let (errors_count, _) =
-                clash::annotate_ir_with_incremental_clashes(&mut new_loaded.doc, &report);
-            println!("{}", serde_json::to_string(&new_loaded.doc).unwrap());
+                clash::annotate_ir_with_incremental_clashes(&mut new_doc, &report);
+            println!("{}", to_json_line(&new_doc)?);
             if c.fail_on_clash && errors_count > 0 {
                 return Ok(EXIT_VALIDATION_OR_DIFF);
             }
@@ -109,7 +129,7 @@ pub fn run_clash(cli: &Cli, c: &ClashArgs, json_mode: bool) -> Result<u8, CliErr
         }
 
         if json_mode {
-            println!("{}", serde_json::to_string(&report).unwrap());
+            println!("{}", to_json_line(&report)?);
         } else {
             clash::print_incremental_clash_human(&report);
             if let Some(p) = &c.bcf {
@@ -146,7 +166,7 @@ pub fn run_clash(cli: &Cli, c: &ClashArgs, json_mode: bool) -> Result<u8, CliErr
         )?;
 
         let (errors_count, _) = clash::annotate_ir_with_clashes(&mut loaded.doc, &report);
-        println!("{}", serde_json::to_string(&loaded.doc).unwrap());
+        println!("{}", to_json_line(&loaded.doc)?);
 
         if c.fail_on_clash && errors_count > 0 {
             return Ok(EXIT_VALIDATION_OR_DIFF);
@@ -227,12 +247,20 @@ pub fn run_clash(cli: &Cli, c: &ClashArgs, json_mode: bool) -> Result<u8, CliErr
                 None,
             )
         })?;
-        let loaded_a = ir::load_ir(Some(pa))?;
-        let loaded_b = ir::load_ir(Some(pb))?;
-        let res_a =
-            clash::bodies_from_ir_with_diagnostics(&loaded_a.doc, "set_a", dim_hints.as_ref(), None);
-        let res_b =
-            clash::bodies_from_ir_with_diagnostics(&loaded_b.doc, "set_b", dim_hints.as_ref(), None);
+        let (doc_a, prebuilt_a) = load_metrics_input(Some(pa), true)?;
+        let (doc_b, prebuilt_b) = load_metrics_input(Some(pb), true)?;
+        let res_a = clash::bodies_from_ir_with_diagnostics(
+            &doc_a,
+            "set_a",
+            dim_hints.as_ref(),
+            prebuilt_a.as_ref(),
+        );
+        let res_b = clash::bodies_from_ir_with_diagnostics(
+            &doc_b,
+            "set_b",
+            dim_hints.as_ref(),
+            prebuilt_b.as_ref(),
+        );
         bodies.extend(res_a.bodies);
         bodies.extend(res_b.bodies);
         geom_warnings.extend(res_a.warnings);
@@ -263,9 +291,13 @@ pub fn run_clash(cli: &Cli, c: &ClashArgs, json_mode: bool) -> Result<u8, CliErr
             });
         }
     } else {
-        let loaded = ir::load_ir(c.input.as_deref())?;
-        let res =
-            clash::bodies_from_ir_with_diagnostics(&loaded.doc, "ir", dim_hints.as_ref(), None);
+        let (doc, prebuilt) = load_metrics_input(c.input.as_deref(), true)?;
+        let res = clash::bodies_from_ir_with_diagnostics(
+            &doc,
+            "ir",
+            dim_hints.as_ref(),
+            prebuilt.as_ref(),
+        );
         bodies.extend(res.bodies);
         geom_warnings.extend(res.warnings);
     }
@@ -294,7 +326,7 @@ pub fn run_clash(cli: &Cli, c: &ClashArgs, json_mode: bool) -> Result<u8, CliErr
         let mut report = clash::run_gap_detection(&bodies, &cfg, &opts);
         report.geometry_warnings = geom_warnings;
         if json_mode {
-            println!("{}", serde_json::to_string(&report).unwrap());
+            println!("{}", to_json_line(&report)?);
         } else {
             clash::print_gap_human(&report);
         }
@@ -370,7 +402,7 @@ pub fn run_clash(cli: &Cli, c: &ClashArgs, json_mode: bool) -> Result<u8, CliErr
     )?;
 
     if json_mode {
-        println!("{}", serde_json::to_string(&report).unwrap());
+        println!("{}", to_json_line(&report)?);
     } else {
         clash::print_clash_human(&report);
         if let Some(p) = &c.bcf {
@@ -388,4 +420,167 @@ pub fn run_clash(cli: &Cli, c: &ClashArgs, json_mode: bool) -> Result<u8, CliErr
         return Ok(EXIT_VALIDATION_OR_DIFF);
     }
     Ok(EXIT_OK)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn arc190_cli_clash_gaps_on_synthetic_ifc_matches_ir_and_proxy_ifc_is_not_checked() {
+        // 1. Synthetic IFC with IfcWall (Z=[0..2650]) + IfcSlab (Z=[2800..3000]) -> 150 mm gap
+        let ifc_with_gap = r#"ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION(('ViewDefinition [CoordinationView]'),'2;1');
+FILE_NAME('gap_test.ifc','2026-01-01T00:00:00',(''),(''),'bimmux','bimmux','');
+FILE_SCHEMA(('IFC4'));
+ENDSEC;
+DATA;
+#1=IFCPROJECT('0000000000000000000001',$,'GapProj',$,$,$,$,(#10),#2);
+#2=IFCUNITASSIGNMENT((#3));
+#3=IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.);
+#10=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-05,#11,$);
+#11=IFCAXIS2PLACEMENT3D(#12,$,$);
+#12=IFCCARTESIANPOINT((0.,0.,0.));
+#20=IFCBUILDINGSTOREY('0000000000000000000020',$,'Level 1',$,$,#21,$,$,.ELEMENT.,0.);
+#21=IFCLOCALPLACEMENT($,#11);
+#25=IFCDIRECTION((0.,0.,1.));
+#30=IFCRECTANGLEPROFILEDEF(.AREA.,$,#31,4000.,200.);
+#31=IFCAXIS2PLACEMENT2D(#32,$);
+#32=IFCCARTESIANPOINT((2000.,0.));
+#34=IFCEXTRUDEDAREASOLID(#30,#11,#25,2650.);
+#35=IFCSHAPEREPRESENTATION(#10,'Body','SweptSolid',(#34));
+#36=IFCPRODUCTDEFINITIONSHAPE($,$,(#35));
+#40=IFCWALL('0000000000000000000040',$,'ShortWall',$,'Wall 200',#21,#36,'W-01',.STANDARD.);
+#50=IFCCARTESIANPOINT((0.,0.,2800.));
+#51=IFCAXIS2PLACEMENT3D(#50,$,$);
+#52=IFCRECTANGLEPROFILEDEF(.AREA.,$,#31,4000.,1000.);
+#53=IFCEXTRUDEDAREASOLID(#52,#51,#25,200.);
+#54=IFCSHAPEREPRESENTATION(#10,'Body','SweptSolid',(#53));
+#55=IFCPRODUCTDEFINITIONSHAPE($,$,(#54));
+#60=IFCSLAB('0000000000000000000060',$,'UpperSlab',$,'Slab 200',#21,#55,'S-01',.FLOOR.);
+#70=IFCRELCONTAINEDINSPATIALSTRUCTURE('0000000000000000000070',$,$,$,(#40,#60),#20);
+ENDSEC;
+END-ISO-10303-21;
+"#;
+        let tmp_gap = std::env::temp_dir().join(format!(
+            "bimmux_arc190_gap_{}.ifc",
+            std::process::id()
+        ));
+        fs::write(&tmp_gap, ifc_with_gap).unwrap();
+        let (doc_ifc, prebuilt_ifc) = load_metrics_input(Some(tmp_gap.as_path()), true).unwrap();
+        let _ = fs::remove_file(&tmp_gap);
+
+        let bodies_ifc = clash::bodies_from_ir_with_diagnostics(
+            &doc_ifc,
+            "ir",
+            None,
+            prebuilt_ifc.as_ref(),
+        )
+        .bodies;
+        let rep_ifc = clash::run_gap_detection(
+            &bodies_ifc,
+            &clash::ClashMatrixConfig::default(),
+            &clash::GapSearchOptions::default(),
+        );
+
+        let ir_equiv = json!({
+            "schema_version": "0.3",
+            "units": "mm",
+            "elements": [
+                { "kind": "level", "sync_key": "lvl/1", "name": "Level 1", "elevation": 0.0 },
+                { "kind": "level", "sync_key": "lvl/2", "name": "Level 2", "elevation": 3000.0 },
+                {
+                    "kind": "floor", "sync_key": "slab/L2", "level": "Level 2", "thickness_mm": 200.0,
+                    "boundary": [
+                        { "type": "line", "start": [0.0, -500.0, 3000.0], "end": [4000.0, -500.0, 3000.0] },
+                        { "type": "line", "start": [4000.0, -500.0, 3000.0], "end": [4000.0, 500.0, 3000.0] },
+                        { "type": "line", "start": [4000.0, 500.0, 3000.0], "end": [0.0, 500.0, 3000.0] },
+                        { "type": "line", "start": [0.0, 500.0, 3000.0], "end": [0.0, -500.0, 3000.0] }
+                    ]
+                },
+                {
+                    "kind": "wall", "sync_key": "wall/short", "level": "Level 1",
+                    "thickness_mm": 200.0, "height": 2650.0,
+                    "curve": { "type": "line", "start": [0.0, 0.0, 0.0], "end": [4000.0, 0.0, 0.0] }
+                }
+            ]
+        });
+        let bodies_ir = clash::bodies_from_ir(&ir_equiv, "ir");
+        let rep_ir = clash::run_gap_detection(
+            &bodies_ir,
+            &clash::ClashMatrixConfig::default(),
+            &clash::GapSearchOptions::default(),
+        );
+
+        assert!(rep_ifc.gaps_checked);
+        assert_eq!(rep_ifc.gaps_status, "checked");
+        assert_eq!(rep_ifc.gaps.len(), rep_ir.gaps.len());
+        assert_eq!(rep_ifc.gaps.len(), 1);
+        assert_eq!(rep_ifc.gaps[0].gap_kind, "top_to_slab");
+        assert!((rep_ifc.gaps[0].gap_mm - 150.0).abs() < 0.5);
+
+        // 2. Synthetic IFC containing only IfcBuildingElementProxy -> not_checked
+        let ifc_proxy_only = r#"ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION(('ViewDefinition [CoordinationView]'),'2;1');
+FILE_NAME('proxy_only.ifc','2026-01-01T00:00:00',(''),(''),'bimmux','bimmux','');
+FILE_SCHEMA(('IFC4'));
+ENDSEC;
+DATA;
+#1=IFCPROJECT('0000000000000000000001',$,'ProxyProj',$,$,$,$,(#10),#2);
+#2=IFCUNITASSIGNMENT((#3));
+#3=IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.);
+#10=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-05,#11,$);
+#11=IFCAXIS2PLACEMENT3D(#12,$,$);
+#12=IFCCARTESIANPOINT((0.,0.,0.));
+#20=IFCBUILDINGSTOREY('0000000000000000000020',$,'Level 1',$,$,#21,$,$,.ELEMENT.,0.);
+#21=IFCLOCALPLACEMENT($,#11);
+#25=IFCDIRECTION((0.,0.,1.));
+#30=IFCRECTANGLEPROFILEDEF(.AREA.,$,#31,1000.,1000.);
+#31=IFCAXIS2PLACEMENT2D(#32,$);
+#32=IFCCARTESIANPOINT((500.,500.));
+#34=IFCEXTRUDEDAREASOLID(#30,#11,#25,1000.);
+#35=IFCSHAPEREPRESENTATION(#10,'Body','SweptSolid',(#34));
+#36=IFCPRODUCTDEFINITIONSHAPE($,$,(#35));
+#40=IFCBUILDINGELEMENTPROXY('0000000000000000000040',$,'ProxyA',$,$,#21,#36,'P-1',.ELEMENT.);
+#50=IFCCARTESIANPOINT((0.,0.,1100.));
+#51=IFCAXIS2PLACEMENT3D(#50,$,$);
+#53=IFCEXTRUDEDAREASOLID(#30,#51,#25,1000.);
+#54=IFCSHAPEREPRESENTATION(#10,'Body','SweptSolid',(#53));
+#55=IFCPRODUCTDEFINITIONSHAPE($,$,(#54));
+#60=IFCBUILDINGELEMENTPROXY('0000000000000000000060',$,'ProxyB',$,$,#21,#55,'P-2',.ELEMENT.);
+#70=IFCRELCONTAINEDINSPATIALSTRUCTURE('0000000000000000000070',$,$,$,(#40,#60),#20);
+ENDSEC;
+END-ISO-10303-21;
+"#;
+        let tmp_proxy = std::env::temp_dir().join(format!(
+            "bimmux_arc190_proxy_{}.ifc",
+            std::process::id()
+        ));
+        fs::write(&tmp_proxy, ifc_proxy_only).unwrap();
+        let (doc_proxy, prebuilt_proxy) =
+            load_metrics_input(Some(tmp_proxy.as_path()), true).unwrap();
+        let _ = fs::remove_file(&tmp_proxy);
+
+        let bodies_proxy = clash::bodies_from_ir_with_diagnostics(
+            &doc_proxy,
+            "ir",
+            None,
+            prebuilt_proxy.as_ref(),
+        )
+        .bodies;
+        let rep_proxy = clash::run_gap_detection(
+            &bodies_proxy,
+            &clash::ClashMatrixConfig::default(),
+            &clash::GapSearchOptions::default(),
+        );
+        assert!(!rep_proxy.gaps_checked);
+        assert_eq!(rep_proxy.gaps_status, "not_checked");
+        assert_eq!(rep_proxy.gaps_checked_pairs, 0);
+        assert!(clash::gaps::format_gap_human(&rep_proxy)
+            .to_ascii_lowercase()
+            .contains("not checked"));
+    }
 }

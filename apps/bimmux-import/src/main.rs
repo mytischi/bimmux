@@ -157,6 +157,14 @@ fn emit_text(text: &str, out: Option<&Path>) -> Result<(), String> {
     }
 }
 
+fn format_skipped_classes_summary(skipped_classes: &BTreeMap<String, usize>) -> String {
+    skipped_classes
+        .iter()
+        .map(|(cls, cnt)| format!("{}={}", cls, cnt))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 fn run(cli: Cli) -> Result<(), String> {
     match cli.cmd {
         Cmd::Read {
@@ -165,6 +173,13 @@ fn run(cli: Cli) -> Result<(), String> {
             ndjson,
         } => {
             let res = build_ir_from_file(&common.to_import_options(true))?;
+            if res.ifc_stats.skipped_count > 0 {
+                eprintln!(
+                    "[bimmux-import] skipped {} IFC entity(ies): {}",
+                    res.ifc_stats.skipped_count,
+                    format_skipped_classes_summary(&res.ifc_stats.skipped_classes)
+                );
+            }
             if ndjson {
                 let text = serialize_ndjson(&res.ir_doc)?;
                 emit_text(text.trim_end(), out.as_deref())
@@ -213,6 +228,8 @@ fn run(cli: Cli) -> Result<(), String> {
                 "total_faces": stats.total_faces,
                 "offloaded_blobs_count": stats.offloaded_blobs_count,
                 "bbox": bbox,
+                "skipped_count": res.ifc_stats.skipped_count,
+                "skipped_classes": res.ifc_stats.skipped_classes,
                 "meta": res.extra_meta,
             });
             let compact = serde_json::to_string(&out_obj).map_err(|e| e.to_string())?;

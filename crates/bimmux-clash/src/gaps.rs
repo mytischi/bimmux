@@ -80,6 +80,7 @@ pub struct GapGroup {
 pub struct GapSummary {
     pub bodies_checked: usize,
     pub broad_phase_pairs: usize,
+    pub gaps_checked_pairs: usize,
     pub total_gaps: usize,
     pub groups: usize,
     pub suppressed_filled: usize,
@@ -95,6 +96,11 @@ pub struct GapReport {
     pub ok: bool,
     pub mode: String,
     pub units: String,
+    pub gaps_checked: bool,
+    pub gaps_status: String,
+    pub gaps_checked_pairs: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gaps_not_checked_reason: Option<String>,
     pub summary: GapSummary,
     pub groups: Vec<GapGroup>,
     pub gaps: Vec<GapFinding>,
@@ -236,13 +242,126 @@ pub fn load_ignore_gap_pairs(path: &Path) -> Result<Vec<(String, String)>, CliEr
     Ok(out)
 }
 
+fn map_ifc_class_to_role(token: &str) -> Option<&'static str> {
+    match token.trim().to_ascii_lowercase().as_str() {
+        "ifcwall" | "ifcwallstandardcase" | "ifcwallelementedcase" => Some("wall"),
+        "ifccurtainwall" => Some("curtain_wall"),
+        "ifccolumn" | "ifccolumnstandardcase" => Some("column"),
+        "ifcslab" | "ifcslabstandardcase" | "ifcslabelementedcase" => Some("floor"),
+        "ifcroof" => Some("roof"),
+        "ifccovering" => Some("ceiling"),
+        "ifcdoor" | "ifcdoorstandardcase" => Some("door"),
+        "ifcwindow" | "ifcwindowstandardcase" => Some("window"),
+        "ifcplate" | "ifcplatestandardcase" => Some("curtain_panel"),
+        "ifcmember" | "ifcmemberstandardcase" => Some("curtain_mullion"),
+        "ifcbeam" | "ifcbeamstandardcase" => Some("beam"),
+        "ifcstair" | "ifcstairflight" => Some("stair"),
+        "ifcramp" | "ifcrampflight" => Some("ramp"),
+        "ifcrailing" => Some("railing"),
+        "ifcfooting" | "ifcpile" => Some("foundation"),
+        _ => None,
+    }
+}
+
+fn extract_ifc_class_role(text: &str) -> Option<&'static str> {
+    for tok in text.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if tok.len() >= 6 && tok[..3].eq_ignore_ascii_case("ifc") {
+            if let Some(role) = map_ifc_class_to_role(tok) {
+                return Some(role);
+            }
+        }
+    }
+    None
+}
+
+fn map_category_to_role(cat: &str) -> Option<&'static str> {
+    if let Some(role) = map_ifc_class_to_role(cat) {
+        return Some(role);
+    }
+    match cat.trim().to_ascii_lowercase().as_str() {
+        "ost_walls" | "walls" => Some("wall"),
+        "ost_floors" | "floors" => Some("floor"),
+        "ost_roofs" | "roofs" => Some("roof"),
+        "ost_ceilings" | "ceilings" => Some("ceiling"),
+        "ost_columns" | "ost_structuralcolumns" | "columns" | "structural columns" => {
+            Some("column")
+        }
+        "ost_doors" | "doors" => Some("door"),
+        "ost_windows" | "windows" => Some("window"),
+        "ost_curtainwallmullions" | "curtain wall mullions" => Some("curtain_mullion"),
+        "ost_curtainwallpanels" | "curtain panels" => Some("curtain_panel"),
+        "ost_curtain_systems" | "curtain systems" | "curtain walls" => Some("curtain_wall"),
+        "ost_structuralframing" | "structural framing" => Some("beam"),
+        "ost_stairs" | "stairs" => Some("stair"),
+        "ost_ramps" | "ramps" => Some("ramp"),
+        "ost_stairsrailing" | "railings" => Some("railing"),
+        "ost_structuralfoundation" | "structural foundations" => Some("foundation"),
+        _ => None,
+    }
+}
+
+/// Resolve a `ClashBody` to a canonical structural/architectural gap role across native IR `kind`s,
+/// IFC class names (`IfcWall`, `IfcSlab`, `IfcColumn`, `IfcRoof`, `IfcCovering`, `IfcDoor`,
+/// `IfcWindow`, `IfcCurtainWall`, `IfcPlate`, `IfcMember`, `IfcBeam`, ...), and Revit `OST_*`
+/// categories. Unrecognized generic/proxy elements (such as `IfcBuildingElementProxy` with
+/// `OST_GenericModel`) fall back to `body.kind.as_str()`.
+pub fn effective_gap_role(body: &ClashBody) -> &str {
+    match body.kind.trim() {
+        "wall" => return "wall",
+        "column" => return "column",
+        "floor" | "slab" => return "floor",
+        "roof" => return "roof",
+        "ceiling" => return "ceiling",
+        "door" => return "door",
+        "window" => return "window",
+        "curtain_wall" | "curtainwall" => return "curtain_wall",
+        "curtain_mullion" | "mullion" => return "curtain_mullion",
+        "curtain_panel" => return "curtain_panel",
+        "beam" => return "beam",
+        "stair" => return "stair",
+        "ramp" => return "ramp",
+        "railing" => return "railing",
+        other => {
+            if let Some(role) = map_ifc_class_to_role(other) {
+                return role;
+            }
+        }
+    }
+
+    // Generic containers (`direct_shape`, `component_family`, `component`, `mesh`,
+    // `family_instance`, etc.): prefer explicit IFC class tokens (more specific than `OST_*`,
+    // e.g. `IfcCurtainWall` vs `OST_Walls`, `IfcPlate`/`IfcMember` vs `OST_StructuralFraming`),
+    // then fall back to Revit `OST_*` category mapping.
+    if let Some(role) = map_ifc_class_to_role(&body.category) {
+        return role;
+    }
+    if let Some(role) = extract_ifc_class_role(&body.sync_key) {
+        return role;
+    }
+    if let Some(role) = extract_ifc_class_role(&body.name) {
+        return role;
+    }
+    if let Some(role) = map_category_to_role(&body.category) {
+        return role;
+    }
+
+    body.kind.as_str()
+}
+
 fn is_slab_kind(kind: &str) -> bool {
     matches!(kind, "floor" | "roof" | "ceiling")
 }
 
 fn is_frame_or_insert(b: &ClashBody) -> bool {
-    if matches!(b.kind.as_str(), "door" | "window") {
+    let role = effective_gap_role(b);
+    if matches!(
+        role,
+        "door" | "window" | "curtain_wall" | "curtain_mullion" | "curtain_panel"
+    ) {
         return true;
+    }
+    if matches!(role, "wall" | "column") || is_slab_kind(role) {
+        return false;
     }
     if b.host_sync_key.is_some() && b.kind == "family_instance" {
         return true;
@@ -325,14 +444,17 @@ fn xy_overlap(a: &ClashBody, b: &ClashBody) -> (f64, f64) {
 /// returning `None` if this kind-pair is outside the default structural/architectural scope.
 /// When explicit matrix `gap` rules are provided, callers use those instead.
 fn classify_default_pair(a: &ClashBody, b: &ClashBody) -> Option<(&'static str, bool)> {
-    // 1. Top of wall/column to slab above (canonical order: vertical element A -> slab B)
-    if matches!(a.kind.as_str(), "wall" | "column") && is_slab_kind(&b.kind) {
+    let ra = effective_gap_role(a);
+    let rb = effective_gap_role(b);
+
+    // 1. Top of wall/column/curtain_wall to slab above (canonical order: vertical element A -> slab B)
+    if matches!(ra, "wall" | "column" | "curtain_wall") && is_slab_kind(rb) {
         let (ox, oy) = xy_overlap(a, b);
         if ox > 1.0 && oy > 1.0 && b.aabb_min[2] >= a.aabb_max[2] - 5.0 {
             return Some(("top_to_slab", false));
         }
     }
-    if matches!(b.kind.as_str(), "wall" | "column") && is_slab_kind(&a.kind) {
+    if matches!(rb, "wall" | "column" | "curtain_wall") && is_slab_kind(ra) {
         let (ox, oy) = xy_overlap(a, b);
         if ox > 1.0 && oy > 1.0 && a.aabb_min[2] >= b.aabb_max[2] - 5.0 {
             return Some(("top_to_slab", true));
@@ -340,35 +462,64 @@ fn classify_default_pair(a: &ClashBody, b: &ClashBody) -> Option<(&'static str, 
     }
 
     // 2. Frame / mullion / insert to wall opening edge
-    if a.kind == "wall"
+    if ra == "wall"
         && is_frame_or_insert(b)
-        && b.kind != "wall"
+        && rb != "wall"
         && (z_overlap_mm(a, b) > 5.0 || b.host_sync_key.as_deref() == Some(a.sync_key.as_str()))
     {
         return Some(("frame_to_opening", true));
     }
-    if b.kind == "wall"
+    if rb == "wall"
         && is_frame_or_insert(a)
-        && a.kind != "wall"
+        && ra != "wall"
         && (z_overlap_mm(a, b) > 5.0 || a.host_sync_key.as_deref() == Some(b.sync_key.as_str()))
     {
         return Some(("frame_to_opening", false));
     }
 
     // 3. Wall to wall (horizontal gap on overlapping Z range)
-    if a.kind == "wall" && b.kind == "wall" && z_overlap_mm(a, b) > 20.0 {
+    if ra == "wall" && rb == "wall" && z_overlap_mm(a, b) > 20.0 {
         return Some(("wall_to_wall", false));
     }
 
     // 4. Wall to column (horizontal gap on overlapping Z range)
-    if a.kind == "wall" && b.kind == "column" && z_overlap_mm(a, b) > 20.0 {
+    if ra == "wall" && rb == "column" && z_overlap_mm(a, b) > 20.0 {
         return Some(("wall_to_column", false));
     }
-    if b.kind == "wall" && a.kind == "column" && z_overlap_mm(a, b) > 20.0 {
+    if rb == "wall" && ra == "column" && z_overlap_mm(a, b) > 20.0 {
         return Some(("wall_to_column", true));
     }
 
     None
+}
+
+fn has_eligible_default_roles(bodies: &[ClashBody]) -> bool {
+    let mut walls = 0usize;
+    let mut columns = 0usize;
+    let mut curtain_walls = 0usize;
+    let mut slabs = 0usize;
+    let mut inserts = 0usize;
+    for b in bodies {
+        let role = effective_gap_role(b);
+        match role {
+            "wall" => walls += 1,
+            "column" => columns += 1,
+            "curtain_wall" => {
+                curtain_walls += 1;
+                inserts += 1;
+            }
+            r if is_slab_kind(r) => slabs += 1,
+            _ => {
+                if is_frame_or_insert(b) {
+                    inserts += 1;
+                }
+            }
+        }
+    }
+    ((walls + columns + curtain_walls) > 0 && slabs > 0)
+        || walls >= 2
+        || (walls > 0 && columns > 0)
+        || (walls > 0 && inserts > 0)
 }
 
 fn direction_label(u: [f64; 3]) -> String {
@@ -648,30 +799,31 @@ pub fn run_gap_detection(
     let broad_phase_pairs = candidate_pairs.len();
 
     // 3. Multithreaded exact narrow-phase + filled-gap occlusion filter
-    let eval_results: Vec<(Vec<GapFinding>, usize)> = candidate_pairs
+    // Returns `(findings, suppressed_filled, pair_evaluated)`.
+    let eval_results: Vec<(Vec<GapFinding>, usize, usize)> = candidate_pairs
         .par_iter()
         .map(|&(i, j)| {
             let bi = &bodies[i];
             let bj = &bodies[j];
             if bi.id == bj.id {
-                return (Vec::new(), 0);
+                return (Vec::new(), 0, 0);
             }
             if cfg.ignore_joined
                 && (bi.joined_ids.contains(&bj.id) || bj.joined_ids.contains(&bi.id))
             {
-                return (Vec::new(), 0);
+                return (Vec::new(), 0, 0);
             }
             if pair_is_ignored(bi, bj, &ignore_pairs) {
-                return (Vec::new(), 0);
+                return (Vec::new(), 0, 0);
             }
             if gap_exclude_rules.iter().any(|r| rule_matches(r, bi, bj)) {
-                return (Vec::new(), 0);
+                return (Vec::new(), 0, 0);
             }
 
             // Determine gap category & canonical (a, b) ordering
             let (gap_kind, swap, custom_min, custom_max) = if !gap_include_rules.is_empty() {
                 let Some(rule) = gap_include_rules.iter().find(|r| rule_matches(r, bi, bj)) else {
-                    return (Vec::new(), 0);
+                    return (Vec::new(), 0, 0);
                 };
                 let r_min = if rule.tolerance_mm > 0.0 {
                     rule.tolerance_mm
@@ -686,7 +838,7 @@ pub fn run_gap_detection(
                 (rule.name.clone(), false, r_min, r_max)
             } else {
                 let Some((gk, sw)) = classify_default_pair(bi, bj) else {
-                    return (Vec::new(), 0);
+                    return (Vec::new(), 0, 0);
                 };
                 (gk.to_string(), sw, min_gap, max_gap)
             };
@@ -704,7 +856,7 @@ pub fn run_gap_detection(
                 custom_max,
             ) {
                 Ok(c) => c,
-                Err(_) => return (Vec::new(), 0),
+                Err(_) => return (Vec::new(), 0, 1),
             };
 
             let mut found = Vec::new();
@@ -715,7 +867,7 @@ pub fn run_gap_detection(
                     // Contact or overlap is NOT a gap — except for a hosted frame touching on one side
                     // (e.g. sill) while leaving an air gap at the head or jamb of its wall opening.
                     if gap_kind == "frame_to_opening"
-                        && b.kind == "wall"
+                        && effective_gap_role(b) == "wall"
                         && a.host_sync_key.as_deref() == Some(b.sync_key.as_str())
                     {
                         for (d, pa, pb) in probe_hosted_opening_edge_gaps(
@@ -730,24 +882,24 @@ pub fn run_gap_detection(
                     let diff = pb - pa;
                     let dist = diff.length();
                     if dist <= custom_min || dist >= custom_max {
-                        return (Vec::new(), 0);
+                        return (Vec::new(), 0, 1);
                     }
                     // Reject full containment (hollow TriMesh surface distance when A is inside B)
                     if aabbs_overlap(a, b)
                         && (point_inside_mesh(&b.mesh, b.aabb_min, b.aabb_max, pa)
                             || point_inside_mesh(&a.mesh, a.aabb_min, a.aabb_max, pb))
                     {
-                        return (Vec::new(), 0);
+                        return (Vec::new(), 0, 1);
                     }
                     let dir = diff / dist;
                     // Enforce directional intent for default categories so e.g. side-by-side walls/slabs aren't misclassified
                     if gap_include_rules.is_empty() {
                         match gap_kind.as_str() {
                             "top_to_slab" if dir.z < 0.70 => {
-                                return (Vec::new(), 0);
+                                return (Vec::new(), 0, 1);
                             }
                             "wall_to_wall" | "wall_to_column" if dir.z.abs() >= 0.50 => {
-                                return (Vec::new(), 0);
+                                return (Vec::new(), 0, 1);
                             }
                             _ => {}
                         }
@@ -761,16 +913,50 @@ pub fn run_gap_detection(
                 }
             }
 
-            (found, suppressed)
+            (found, suppressed, 1)
         })
         .collect();
 
     let mut gaps: Vec<GapFinding> = Vec::new();
     let mut suppressed_filled = 0usize;
-    for (fs, sup) in eval_results {
+    let mut gaps_checked_pairs = 0usize;
+    for (fs, sup, eval_cnt) in eval_results {
         gaps.extend(fs);
         suppressed_filled += sup;
+        gaps_checked_pairs += eval_cnt;
     }
+
+    let has_eligible_roles = if !gap_include_rules.is_empty() {
+        bodies.len() >= 2
+            && gap_include_rules.iter().any(|r| {
+                bodies.iter().any(|b| r.set_a.matches(b))
+                    && bodies.iter().any(|b| r.set_b.matches(b))
+            })
+    } else {
+        has_eligible_default_roles(bodies)
+    };
+
+    let gaps_checked = gaps_checked_pairs > 0 || has_eligible_roles;
+    let gaps_status = if gaps_checked {
+        "checked".to_string()
+    } else {
+        "not_checked".to_string()
+    };
+    let gaps_not_checked_reason = if gaps_checked {
+        None
+    } else if bodies.is_empty() {
+        Some("No 3D bodies available for gap detection.".to_string())
+    } else if !gap_include_rules.is_empty() {
+        Some(format!(
+            "0 eligible pairs matched configured gap rules across {} bodies.",
+            bodies.len()
+        ))
+    } else {
+        Some(format!(
+            "0 eligible wall/slab/column/opening pairs recognized across {} bodies.",
+            bodies.len()
+        ))
+    };
 
     // Deterministic sort: largest gap first within kind, then sync_keys
     gaps.sort_by(|x, y| {
@@ -845,12 +1031,17 @@ pub fn run_gap_detection(
 
     let elapsed_ms = round2(t0.elapsed().as_secs_f64() * 1000.0);
     GapReport {
-        ok: gaps.is_empty(),
+        ok: gaps_checked && gaps.is_empty(),
         mode: "gaps".to_string(),
         units: "mm".to_string(),
+        gaps_checked,
+        gaps_status,
+        gaps_checked_pairs,
+        gaps_not_checked_reason,
         summary: GapSummary {
             bodies_checked: bodies.len(),
             broad_phase_pairs,
+            gaps_checked_pairs,
             total_gaps: gaps.len(),
             groups: groups.len(),
             suppressed_filled,
@@ -883,14 +1074,16 @@ fn make_finding(
     } else {
         b.level.clone()
     };
+    let role_a = effective_gap_role(a);
+    let role_b = effective_gap_role(b);
     GapFinding {
         id: String::new(),
         group_id: String::new(),
         gap_kind: gap_kind.to_string(),
         sync_key_a: a.sync_key.clone(),
         sync_key_b: b.sync_key.clone(),
-        kind_a: a.kind.clone(),
-        kind_b: b.kind.clone(),
+        kind_a: role_a.to_string(),
+        kind_b: role_b.to_string(),
         name_a: a.name.clone(),
         name_b: b.name.clone(),
         level,
@@ -902,26 +1095,49 @@ fn make_finding(
         point_b_mm: [round2(pb.x), round2(pb.y), round2(pb.z)],
         message: format!(
             "Gap of {:.1} mm ({}) between {} '{}' and {} '{}'.",
-            dist, dlabel, a.kind, a.sync_key, b.kind, b.sync_key
+            dist, dlabel, role_a, a.sync_key, role_b, b.sync_key
         ),
     }
 }
 
-pub fn print_gap_human(report: &GapReport) {
+pub fn format_gap_human(report: &GapReport) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
     let s = &report.summary;
-    println!(
-        "Gap search: {} gap(s) in {} group(s) (bodies={}, range=({:.1}, {:.1}) mm, suppressed_filled={}, {:.1} ms)",
+    if !report.gaps_checked {
+        let reason = report
+            .gaps_not_checked_reason
+            .as_deref()
+            .unwrap_or("0 eligible wall/slab/column/opening pairs recognized.");
+        let _ = writeln!(
+            out,
+            "Gaps: not checked ({}) (bodies={}, checked_pairs={}, {:.1} ms)",
+            reason, s.bodies_checked, report.gaps_checked_pairs, s.elapsed_ms
+        );
+        for w in report.geometry_warnings.iter().take(10) {
+            let _ = writeln!(out, "  [WARN] {}", w);
+        }
+        return out;
+    }
+
+    let _ = writeln!(
+        out,
+        "Gap search: {} gap(s) in {} group(s) (bodies={}, checked_pairs={}, range=({:.1}, {:.1}) mm, suppressed_filled={}, {:.1} ms)",
         s.total_gaps,
         s.groups,
         s.bodies_checked,
+        report.gaps_checked_pairs,
         s.min_gap_mm,
         s.max_gap_mm,
         s.suppressed_filled,
         s.elapsed_ms
     );
     if report.groups.is_empty() {
-        println!("  No unintended gaps found.");
-        return;
+        let _ = writeln!(out, "  No unintended gaps found.");
+        for w in report.geometry_warnings.iter().take(10) {
+            let _ = writeln!(out, "  [WARN] {}", w);
+        }
+        return out;
     }
     for grp in &report.groups {
         let range = if (grp.gap_mm_max - grp.gap_mm_min).abs() < 0.05 {
@@ -934,7 +1150,8 @@ pub fn print_gap_human(report: &GapReport) {
         } else {
             grp.level.clone()
         };
-        println!(
+        let _ = writeln!(
+            out,
             "  {} [{}] x{} | {} | {} | dir={} | level={} | e.g. {} <-> {}",
             grp.group_id,
             grp.gap_kind,
@@ -947,6 +1164,14 @@ pub fn print_gap_human(report: &GapReport) {
             grp.sample_pair[1]
         );
     }
+    for w in report.geometry_warnings.iter().take(10) {
+        let _ = writeln!(out, "  [WARN] {}", w);
+    }
+    out
+}
+
+pub fn print_gap_human(report: &GapReport) {
+    print!("{}", format_gap_human(report));
 }
 
 #[allow(dead_code)]
@@ -1174,5 +1399,163 @@ mod tests {
         };
         let report_ign = run_gap_detection(&bodies, &ClashMatrixConfig::default(), &opts_ign);
         assert!(!report_ign.gaps.iter().any(|g| g.sync_key_b == "col/near"));
+    }
+
+    fn box_mesh_json(mn: [f64; 3], mx: [f64; 3]) -> serde_json::Value {
+        let [x0, y0, z0] = mn;
+        let [x1, y1, z1] = mx;
+        json!({
+            "vertices": [
+                [x0, y0, z0], [x1, y0, z0], [x1, y1, z0], [x0, y1, z0],
+                [x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1]
+            ],
+            "faces": [
+                [0, 3, 2], [0, 2, 1],
+                [4, 5, 6], [4, 6, 7],
+                [0, 1, 5], [0, 5, 4],
+                [1, 2, 6], [1, 6, 5],
+                [2, 3, 7], [2, 7, 6],
+                [3, 0, 4], [3, 4, 7]
+            ]
+        })
+    }
+
+    #[test]
+    fn arc190_ifc_roles_and_ifc_vs_ir_gap_parity() {
+        // Native IR model: slab at Z=[2800..3000], wall ending 150 mm below at Z=[0..2650]
+        let ir_doc = json!({
+            "schema_version": "0.3",
+            "units": "mm",
+            "elements": [
+                { "kind": "level", "sync_key": "lvl/1", "name": "Level 1", "elevation": 0.0 },
+                { "kind": "level", "sync_key": "lvl/2", "name": "Level 2", "elevation": 3000.0 },
+                {
+                    "kind": "floor", "sync_key": "slab/L2", "level": "Level 2", "thickness_mm": 200.0,
+                    "boundary": [
+                        { "type": "line", "start": [0.0, -500.0, 3000.0], "end": [4000.0, -500.0, 3000.0] },
+                        { "type": "line", "start": [4000.0, -500.0, 3000.0], "end": [4000.0, 500.0, 3000.0] },
+                        { "type": "line", "start": [4000.0, 500.0, 3000.0], "end": [0.0, 500.0, 3000.0] },
+                        { "type": "line", "start": [0.0, 500.0, 3000.0], "end": [0.0, -500.0, 3000.0] }
+                    ]
+                },
+                {
+                    "kind": "wall", "sync_key": "wall/short", "level": "Level 1",
+                    "thickness_mm": 200.0, "height": 2650.0,
+                    "curve": { "type": "line", "start": [0.0, 0.0, 0.0], "end": [4000.0, 0.0, 0.0] }
+                }
+            ]
+        });
+
+        // Equivalent IFC-imported IR document: direct_shape bodies with OST_* categories & IFC sync_keys
+        let ifc_ir_doc = json!({
+            "schema_version": "0.1",
+            "units": "mm",
+            "elements": [
+                {
+                    "kind": "direct_shape",
+                    "sync_key": "ifc:IfcSlab/slab01",
+                    "name": "Slab-L2",
+                    "category": "OST_Floors",
+                    "level": "Level 2",
+                    "extensions": { "ifc_class": "IfcSlab", "ifc": { "class": "IfcSlab" } },
+                    "mesh": box_mesh_json([0.0, -500.0, 2800.0], [4000.0, 500.0, 3000.0])
+                },
+                {
+                    "kind": "direct_shape",
+                    "sync_key": "ifc:IfcWallStandardCase/wall01",
+                    "name": "Wall-Short",
+                    "category": "OST_Walls",
+                    "level": "Level 1",
+                    "extensions": { "ifc_class": "IfcWallStandardCase", "ifc": { "class": "IfcWallStandardCase" } },
+                    "mesh": box_mesh_json([0.0, -100.0, 0.0], [4000.0, 100.0, 2650.0])
+                }
+            ]
+        });
+
+        let ir_bodies = bodies_from_ir(&ir_doc, "ir");
+        let ifc_bodies = bodies_from_ir(&ifc_ir_doc, "ifc");
+
+        let ir_rep = run_gap_detection(
+            &ir_bodies,
+            &ClashMatrixConfig::default(),
+            &GapSearchOptions::default(),
+        );
+        let ifc_rep = run_gap_detection(
+            &ifc_bodies,
+            &ClashMatrixConfig::default(),
+            &GapSearchOptions::default(),
+        );
+
+        assert!(ir_rep.gaps_checked);
+        assert_eq!(ir_rep.gaps_status, "checked");
+        assert!(ifc_rep.gaps_checked);
+        assert_eq!(ifc_rep.gaps_status, "checked");
+        assert!(ifc_rep.gaps_checked_pairs >= 1);
+        assert_eq!(ir_rep.gaps.len(), 1);
+        assert_eq!(ifc_rep.gaps.len(), 1);
+        assert_eq!(ifc_rep.gaps[0].gap_kind, ir_rep.gaps[0].gap_kind);
+        assert_eq!(ifc_rep.gaps[0].kind_a, "wall");
+        assert_eq!(ifc_rep.gaps[0].kind_b, "floor");
+        assert!((ifc_rep.gaps[0].gap_mm - ir_rep.gaps[0].gap_mm).abs() < 0.5);
+    }
+
+    #[test]
+    fn arc190_proxy_only_ifc_reports_not_checked_in_json_and_human() {
+        let proxy_doc = json!({
+            "schema_version": "0.1",
+            "units": "mm",
+            "elements": [
+                {
+                    "kind": "direct_shape",
+                    "sync_key": "ifc:IfcBuildingElementProxy/p1",
+                    "name": "Proxy-A",
+                    "category": "OST_GenericModel",
+                    "level": "Level 1",
+                    "mesh": box_mesh_json([0.0, 0.0, 0.0], [1000.0, 1000.0, 1000.0])
+                },
+                {
+                    "kind": "direct_shape",
+                    "sync_key": "ifc:IfcBuildingElementProxy/p2",
+                    "name": "Proxy-B",
+                    "category": "OST_GenericModel",
+                    "level": "Level 1",
+                    "mesh": box_mesh_json([0.0, 0.0, 1100.0], [1000.0, 1000.0, 2100.0])
+                }
+            ]
+        });
+
+        let bodies = bodies_from_ir(&proxy_doc, "ifc");
+        assert_eq!(bodies.len(), 2);
+        assert_eq!(effective_gap_role(&bodies[0]), "direct_shape");
+
+        let report = run_gap_detection(
+            &bodies,
+            &ClashMatrixConfig::default(),
+            &GapSearchOptions::default(),
+        );
+        assert!(!report.gaps_checked);
+        assert!(!report.ok);
+        assert_eq!(report.gaps_status, "not_checked");
+        assert_eq!(report.gaps_checked_pairs, 0);
+        assert_eq!(report.summary.gaps_checked_pairs, 0);
+        assert!(report.gaps_not_checked_reason.is_some());
+
+        let json_val = serde_json::to_value(&report).unwrap();
+        assert_eq!(json_val["gaps_checked"], json!(false));
+        assert_eq!(json_val["gaps_status"], json!("not_checked"));
+        assert_eq!(json_val["gaps_checked_pairs"], json!(0));
+        assert!(json_val["gaps_not_checked_reason"].is_string());
+
+        let human = format_gap_human(&report);
+        assert!(
+            human.to_ascii_lowercase().contains("not checked"),
+            "human output must mention 'not checked', got: {}",
+            human
+        );
+        assert!(
+            !human.contains("No unintended gaps found"),
+            "human output must not claim 0 gaps found when not checked: {}",
+            human
+        );
     }
 }
