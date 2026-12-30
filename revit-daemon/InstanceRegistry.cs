@@ -13,6 +13,7 @@ namespace Bimmux.RevitDaemon
     internal sealed class InstanceRegistry
     {
         public const string SchemaVersion = "0.1";
+        public const int ProtocolVersion = 1;
         public static readonly string DaemonVersion = ResolveDaemonVersion();
 
         private static string ResolveDaemonVersion()
@@ -61,13 +62,19 @@ namespace Bimmux.RevitDaemon
         private List<string> _openDocuments = new List<string>();
 
         public InstanceRegistry()
+            : this(Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "bimmux"))
+        {
+        }
+
+        internal InstanceRegistry(string rootDir)
         {
             Pid = Process.GetCurrentProcess().Id;
             PipeName = "bimmux-revit-" + Pid;
             StartedAtUtc = DateTime.UtcNow.ToString("O");
 
-            var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-            _rootDir = Path.Combine(localAppData, "bimmux");
+            _rootDir = rootDir;
             _instancesDir = Path.Combine(_rootDir, "instances");
             _instanceFile = Path.Combine(_instancesDir, Pid + ".json");
             _logFile = Path.Combine(_rootDir, "daemon.log");
@@ -132,6 +139,7 @@ namespace Bimmux.RevitDaemon
                 var map = new Dictionary<string, object>(StringComparer.Ordinal)
                 {
                     ["schema_version"] = SchemaVersion,
+                    ["protocol_version"] = ProtocolVersion,
                     ["pid"] = Pid,
                     ["pipe_name"] = PipeName,
                     ["daemon_version"] = DaemonVersion,

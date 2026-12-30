@@ -186,7 +186,7 @@ namespace Bimmux.RevitDaemon
                 switch (method)
                 {
                     case "ping":
-                        response = OkResponse(reqId, _registry.BuildSnapshot(includeUptime: true), null, sw);
+                        response = OkResponse(reqId, BuildPingResult(_registry), null, sw);
                         break;
 
                     case "info":
@@ -1166,6 +1166,14 @@ namespace Bimmux.RevitDaemon
             return outcome.Ok
                 ? OkResponse(reqId, outcome.Result, outcome.Warnings, sw)
                 : ErrorResponse(reqId, outcome, sw);
+        }
+
+        internal static Dictionary<string, object> BuildPingResult(InstanceRegistry registry)
+        {
+            var snap = registry.BuildSnapshot(includeUptime: true);
+            if (!snap.ContainsKey("protocol_version"))
+                snap["protocol_version"] = InstanceRegistry.ProtocolVersion;
+            return snap;
         }
 
         private static Dictionary<string, object> OkResponse(
