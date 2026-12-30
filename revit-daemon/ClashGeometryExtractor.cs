@@ -290,6 +290,7 @@ namespace Bimmux.RevitDaemon
                 bool hasGeom = verts.Count >= 9 && indices.Count >= 3;
                 double solidVolMm3 = solidVolCuFt * CuFeetToMm3;
                 double? computedVolMm3 = TryGetComputedVolumeMm3(elem);
+                bool? roomBounding = RoomBoundingHelper.TryReadFromElement(elem);
 
                 string bicName = GetBuiltInCategoryName(elem.Category);
                 string kind = MapKind(elem, bicName);
@@ -360,6 +361,11 @@ namespace Bimmux.RevitDaemon
                 sw.Write(hasGeom ? "true" : "false");
                 sw.Write(",\"is_curtain_wall\":");
                 sw.Write(isCurtainWall ? "true" : "false");
+                if (roomBounding.HasValue)
+                {
+                    sw.Write(",\"room_bounding\":");
+                    sw.Write(roomBounding.Value ? "true" : "false");
+                }
                 if (isCurtainWall && elem is Wall curtainWallElem)
                 {
                     WriteCurtainTypeInfoJson(sw, doc, curtainWallElem);

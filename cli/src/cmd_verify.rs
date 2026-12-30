@@ -113,6 +113,8 @@ pub struct RevitElementSnapshot {
     #[serde(default)]
     pub is_curtain_wall: bool,
     #[serde(default)]
+    pub room_bounding: Option<bool>,
+    #[serde(default)]
     pub curtain_type_info: Option<CurtainTypeInfoSnapshot>,
     #[serde(default)]
     pub solid_volume_mm3: Option<f64>,
@@ -146,6 +148,8 @@ pub struct VerifySummary {
     pub volume_skipped: usize,
     pub materials_compared: usize,
     pub materials_mismatch: usize,
+    pub room_bounding_compared: usize,
+    pub room_bounding_mismatch: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -174,6 +178,10 @@ pub struct DifferingElement {
     pub revit_materials: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub missing_materials: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ir_room_bounding: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revit_room_bounding: Option<bool>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub curtain_type_mismatches: Vec<String>,
 }
@@ -721,7 +729,7 @@ pub fn print_verify_human(report: &VerifyReport) {
         String::new()
     };
     println!(
-        "  matched_ok={}{}, differing={}, missing_in_revit={}, no_body={}, skipped={}, volume_compared={}, volume_skipped={}, materials_compared={}, materials_mismatch={}",
+        "  matched_ok={}{}, differing={}, missing_in_revit={}, no_body={}, skipped={}, volume_compared={}, volume_skipped={}, materials_compared={}, materials_mismatch={}, room_bounding_compared={}, room_bounding_mismatch={}",
         report.summary.matched_ok,
         join_note,
         report.summary.differing,
@@ -731,7 +739,9 @@ pub fn print_verify_human(report: &VerifyReport) {
         report.summary.volume_compared,
         report.summary.volume_skipped,
         report.summary.materials_compared,
-        report.summary.materials_mismatch
+        report.summary.materials_mismatch,
+        report.summary.room_bounding_compared,
+        report.summary.room_bounding_mismatch
     );
     if !report.missing_in_revit.is_empty() {
         println!("  missing in Revit ({}):", report.missing_in_revit.len());
@@ -751,6 +761,11 @@ pub fn print_verify_human(report: &VerifyReport) {
             }
             if !d.missing_materials.is_empty() {
                 details.push(format!("missing_mats={:?}", d.missing_materials));
+            }
+            if let (Some(exp_rb), Some(act_rb)) = (d.ir_room_bounding, d.revit_room_bounding) {
+                if exp_rb != act_rb {
+                    details.push(format!("room_bounding: expected={}, actual={}", exp_rb, act_rb));
+                }
             }
             if !d.curtain_type_mismatches.is_empty() {
                 details.push(format!("curtain_type={:?}", d.curtain_type_mismatches));
@@ -1144,6 +1159,34 @@ enum ExpectedGeom {
     },
 }
 
+fn supports_room_bounding_kind(kind: &str) -> bool {
+    matches!(kind, "wall" | "floor" | "ceiling" | "roof" | "column")
+}
+
+fn check_room_bounding_mismatch(
+    el: &Value,
+    kind: &str,
+    rel: &RevitElementSnapshot,
+    compared: &mut usize,
+    mismatch: &mut usize,
+) -> Option<(bool, bool)> {
+    if !supports_room_bounding_kind(kind) {
+        return None;
+    }
+    let actual_rb = rel.room_bounding?;
+    *compared += 1;
+    let expected_rb = el
+        .get("room_bounding")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    if expected_rb != actual_rb {
+        *mismatch += 1;
+        Some((expected_rb, actual_rb))
+    } else {
+        None
+    }
+}
+
 /// Pure function comparing a Scene/BIM IR document against a Revit geometry snapshot.
 pub fn verify_ir_against_revit(
     ir: &Value,
@@ -1220,6 +1263,8 @@ pub fn verify_ir_against_revit(
     let mut volume_skipped = 0usize;
     let mut materials_compared = 0usize;
     let mut materials_mismatch = 0usize;
+    let mut room_bounding_compared = 0usize;
+    let mut room_bounding_mismatch = 0usize;
 
     let mut differing: Vec<DifferingElement> = Vec::new();
     let mut missing_in_revit: Vec<MissingInRevit> = Vec::new();
@@ -1289,13 +1334,24 @@ pub fn verify_ir_against_revit(
                     missing_in_revit.push(MissingInRevit { sync_key, kind });
                     continue;
                 };
+                let rb_mismatch = check_room_bounding_mismatch(
+                    el,
+                    &kind,
+                    rel,
+                    &mut room_bounding_compared,
+                    &mut room_bounding_mismatch,
+                );
                 if !revit_has_body(rel) {
                     no_body += 1;
+                    let mut reasons = vec!["no_body".to_string()];
+                    if rb_mismatch.is_some() {
+                        reasons.push("room_bounding".to_string());
+                    }
                     differing.push(DifferingElement {
                         sync_key,
                         kind,
                         revit_id: rel.element_id,
-                        reasons: vec!["no_body".to_string()],
+                        reasons,
                         bbox_diff_mm: None,
                         ir_bbox_mm: None,
                         revit_bbox_mm: None,
@@ -1306,6 +1362,8 @@ pub fn verify_ir_against_revit(
                         ir_materials: Vec::new(),
                         revit_materials: rel.materials.clone(),
                         missing_materials: Vec::new(),
+                        ir_room_bounding: rb_mismatch.map(|(exp, _)| exp),
+                        revit_room_bounding: rb_mismatch.map(|(_, act)| act),
                         curtain_type_mismatches: Vec::new(),
                     });
                     continue;
@@ -1316,12 +1374,19 @@ pub fn verify_ir_against_revit(
                     rel,
                     &expected_curtain_types,
                 );
-                if !curtain_type_mismatches.is_empty() {
+                if rb_mismatch.is_some() || !curtain_type_mismatches.is_empty() {
+                    let mut reasons = Vec::new();
+                    if rb_mismatch.is_some() {
+                        reasons.push("room_bounding".to_string());
+                    }
+                    if !curtain_type_mismatches.is_empty() {
+                        reasons.push("curtain_type".to_string());
+                    }
                     differing.push(DifferingElement {
                         sync_key,
                         kind,
                         revit_id: rel.element_id,
-                        reasons: vec!["curtain_type".to_string()],
+                        reasons,
                         bbox_diff_mm: None,
                         ir_bbox_mm: None,
                         revit_bbox_mm: None,
@@ -1332,6 +1397,8 @@ pub fn verify_ir_against_revit(
                         ir_materials: Vec::new(),
                         revit_materials: rel.materials.clone(),
                         missing_materials: Vec::new(),
+                        ir_room_bounding: rb_mismatch.map(|(exp, _)| exp),
+                        revit_room_bounding: rb_mismatch.map(|(_, act)| act),
                         curtain_type_mismatches,
                     });
                     continue;
@@ -1354,6 +1421,14 @@ pub fn verify_ir_against_revit(
                     continue;
                 };
 
+                let rb_mismatch = check_room_bounding_mismatch(
+                    el,
+                    &kind,
+                    rel,
+                    &mut room_bounding_compared,
+                    &mut room_bounding_mismatch,
+                );
+
                 let transformed_parts: Vec<RawMesh> = parts
                     .into_iter()
                     .map(|m| frame.transform_ir_mesh(m))
@@ -1361,12 +1436,34 @@ pub fn verify_ir_against_revit(
                     .collect();
 
                 if transformed_parts.is_empty() {
-                    skipped.push(SkippedElement {
-                        sync_key,
-                        revit_id: Some(rel.element_id),
-                        kind,
-                        reason: "no_ir_mesh".to_string(),
-                    });
+                    if let Some((exp_rb, act_rb)) = rb_mismatch {
+                        differing.push(DifferingElement {
+                            sync_key,
+                            kind,
+                            revit_id: rel.element_id,
+                            reasons: vec!["room_bounding".to_string()],
+                            bbox_diff_mm: None,
+                            ir_bbox_mm: None,
+                            revit_bbox_mm: None,
+                            ir_volume_mm3: None,
+                            ir_union_volume_mm3: None,
+                            revit_volume_mm3: None,
+                            volume_diff_pct: None,
+                            ir_materials: expected_materials,
+                            revit_materials: rel.materials.clone(),
+                            missing_materials: Vec::new(),
+                            ir_room_bounding: Some(exp_rb),
+                            revit_room_bounding: Some(act_rb),
+                            curtain_type_mismatches: Vec::new(),
+                        });
+                    } else {
+                        skipped.push(SkippedElement {
+                            sync_key,
+                            revit_id: Some(rel.element_id),
+                            kind,
+                            reason: "no_ir_mesh".to_string(),
+                        });
+                    }
                     continue;
                 }
 
@@ -1375,11 +1472,15 @@ pub fn verify_ir_against_revit(
                     let ir_bbox = parts_bbox(&transformed_parts).map(round_bbox);
                     let (ir_sum_vol, ir_union_vol) =
                         compute_expected_volumes(&transformed_parts, override_volume_mm3);
+                    let mut reasons = vec!["no_body".to_string()];
+                    if rb_mismatch.is_some() {
+                        reasons.push("room_bounding".to_string());
+                    }
                     differing.push(DifferingElement {
                         sync_key,
                         kind,
                         revit_id: rel.element_id,
-                        reasons: vec!["no_body".to_string()],
+                        reasons,
                         bbox_diff_mm: None,
                         ir_bbox_mm: ir_bbox,
                         revit_bbox_mm: None,
@@ -1390,28 +1491,56 @@ pub fn verify_ir_against_revit(
                         ir_materials: expected_materials,
                         revit_materials: rel.materials.clone(),
                         missing_materials: Vec::new(),
+                        ir_room_bounding: rb_mismatch.map(|(exp, _)| exp),
+                        revit_room_bounding: rb_mismatch.map(|(_, act)| act),
                         curtain_type_mismatches: Vec::new(),
                     });
                     continue;
                 }
 
                 let Some(ir_bbox) = parts_bbox(&transformed_parts) else {
-                    skipped.push(SkippedElement {
-                        sync_key,
-                        revit_id: Some(rel.element_id),
-                        kind,
-                        reason: "no_ir_mesh".to_string(),
-                    });
+                    if let Some((exp_rb, act_rb)) = rb_mismatch {
+                        differing.push(DifferingElement {
+                            sync_key,
+                            kind,
+                            revit_id: rel.element_id,
+                            reasons: vec!["room_bounding".to_string()],
+                            bbox_diff_mm: None,
+                            ir_bbox_mm: None,
+                            revit_bbox_mm: None,
+                            ir_volume_mm3: None,
+                            ir_union_volume_mm3: None,
+                            revit_volume_mm3: None,
+                            volume_diff_pct: None,
+                            ir_materials: expected_materials,
+                            revit_materials: rel.materials.clone(),
+                            missing_materials: Vec::new(),
+                            ir_room_bounding: Some(exp_rb),
+                            revit_room_bounding: Some(act_rb),
+                            curtain_type_mismatches: Vec::new(),
+                        });
+                    } else {
+                        skipped.push(SkippedElement {
+                            sync_key,
+                            revit_id: Some(rel.element_id),
+                            kind,
+                            reason: "no_ir_mesh".to_string(),
+                        });
+                    }
                     continue;
                 };
 
                 let Some(revit_bbox) = revit_project_bbox(rel, &frame) else {
                     no_body += 1;
+                    let mut reasons = vec!["no_body".to_string()];
+                    if rb_mismatch.is_some() {
+                        reasons.push("room_bounding".to_string());
+                    }
                     differing.push(DifferingElement {
                         sync_key,
                         kind,
                         revit_id: rel.element_id,
-                        reasons: vec!["no_body".to_string()],
+                        reasons,
                         bbox_diff_mm: None,
                         ir_bbox_mm: Some(round_bbox(ir_bbox)),
                         revit_bbox_mm: None,
@@ -1422,6 +1551,8 @@ pub fn verify_ir_against_revit(
                         ir_materials: expected_materials,
                         revit_materials: rel.materials.clone(),
                         missing_materials: Vec::new(),
+                        ir_room_bounding: rb_mismatch.map(|(exp, _)| exp),
+                        revit_room_bounding: rb_mismatch.map(|(_, act)| act),
                         curtain_type_mismatches: Vec::new(),
                     });
                     continue;
@@ -1486,7 +1617,12 @@ pub fn verify_ir_against_revit(
                     }
                 }
 
-                // 4. Curtain wall type composition comparison (when live Revit provides curtain_type_info)
+                // 4. Room-bounding flag comparison
+                if rb_mismatch.is_some() {
+                    reasons.push("room_bounding".to_string());
+                }
+
+                // 5. Curtain wall type composition comparison (when live Revit provides curtain_type_info)
                 let curtain_type_mismatches = check_element_curtain_type_mismatches(
                     el,
                     &kind,
@@ -1517,12 +1653,14 @@ pub fn verify_ir_against_revit(
                                 revit_el: rel,
                                 revit_vol,
                                 had_material_mismatch: false,
+                                had_room_bounding_mismatch: false,
                                 passed_strictly: true,
                             },
                         );
                     }
                 } else {
                     let had_mat_mismatch = !missing_materials.is_empty();
+                    let had_rb_mismatch = rb_mismatch.is_some();
                     if is_straight_joined_wall {
                         joined_wall_records.insert(
                             sk_lower,
@@ -1534,6 +1672,7 @@ pub fn verify_ir_against_revit(
                                 revit_el: rel,
                                 revit_vol,
                                 had_material_mismatch: had_mat_mismatch,
+                                had_room_bounding_mismatch: had_rb_mismatch,
                                 passed_strictly: false,
                             },
                         );
@@ -1553,6 +1692,8 @@ pub fn verify_ir_against_revit(
                         ir_materials: expected_materials,
                         revit_materials: rel.materials.clone(),
                         missing_materials,
+                        ir_room_bounding: rb_mismatch.map(|(exp, _)| exp),
+                        revit_room_bounding: rb_mismatch.map(|(_, act)| act),
                         curtain_type_mismatches,
                     });
                 }
@@ -1625,6 +1766,8 @@ pub fn verify_ir_against_revit(
             volume_skipped,
             materials_compared,
             materials_mismatch,
+            room_bounding_compared,
+            room_bounding_mismatch,
         },
         drawings,
         drawing_qa: None,
@@ -2844,6 +2987,7 @@ struct JoinedWallRecord<'a> {
     revit_el: &'a RevitElementSnapshot,
     revit_vol: Option<f64>,
     had_material_mismatch: bool,
+    had_room_bounding_mismatch: bool,
     passed_strictly: bool,
 }
 
@@ -3091,7 +3235,7 @@ fn check_wall_invariants(
     frame: &CoordFrame,
     bbox_tol_mm: f64,
 ) -> Option<WallLocalCheck> {
-    if rec.had_material_mismatch {
+    if rec.had_material_mismatch || rec.had_room_bounding_mismatch {
         return None;
     }
     let hw = host_walls.get(key)?;
@@ -5539,6 +5683,184 @@ mod tests {
             (vol - expected_vol).abs() / expected_vol < 1e-4,
             "vol={vol} expected={expected_vol}"
         );
+    }
+
+    #[test]
+    fn arc234_verify_detects_room_bounding_mismatch_and_passes_when_matching() {
+        let ir = json!({
+            "schema_version": "0.3",
+            "units": "mm",
+            "elements": [
+                {
+                    "sync_key": "wall/non_rb_mismatch",
+                    "kind": "wall",
+                    "thickness_mm": 200.0,
+                    "height": 3000.0,
+                    "room_bounding": false,
+                    "curve": { "type": "line", "start": [0.0, 0.0, 0.0], "end": [4000.0, 0.0, 0.0] }
+                },
+                {
+                    "sync_key": "wall/non_rb_match",
+                    "kind": "wall",
+                    "thickness_mm": 200.0,
+                    "height": 3000.0,
+                    "room_bounding": false,
+                    "curve": { "type": "line", "start": [0.0, 2000.0, 0.0], "end": [4000.0, 2000.0, 0.0] }
+                },
+                {
+                    "sync_key": "wall/default_true_match",
+                    "kind": "wall",
+                    "thickness_mm": 200.0,
+                    "height": 3000.0,
+                    "curve": { "type": "line", "start": [0.0, 4000.0, 0.0], "end": [4000.0, 4000.0, 0.0] }
+                },
+                {
+                    "sync_key": "floor/default_true_mismatch",
+                    "kind": "floor",
+                    "thickness_mm": 200.0,
+                    "offset": 0.0,
+                    "boundary": [
+                        { "type": "line", "start": [0.0, 0.0, 0.0], "end": [4000.0, 0.0, 0.0] },
+                        { "type": "line", "start": [4000.0, 0.0, 0.0], "end": [4000.0, 3000.0, 0.0] },
+                        { "type": "line", "start": [4000.0, 3000.0, 0.0], "end": [0.0, 3000.0, 0.0] },
+                        { "type": "line", "start": [0.0, 3000.0, 0.0], "end": [0.0, 0.0, 0.0] }
+                    ]
+                },
+                {
+                    "sync_key": "col/lib_non_rb_mismatch",
+                    "kind": "column",
+                    "level": "L1",
+                    "type_name": "UnknownLibCol",
+                    "room_bounding": false,
+                    "base_point": [1000.0, 1000.0, 0.0],
+                    "height": 3000.0
+                }
+            ]
+        });
+
+        let wall_a_mesh = axis_box([0.0, -100.0, 0.0], [4000.0, 100.0, 3000.0]);
+        let wall_b_mesh = axis_box([0.0, 1900.0, 0.0], [4000.0, 2100.0, 3000.0]);
+        let wall_c_mesh = axis_box([0.0, 3900.0, 0.0], [4000.0, 4100.0, 3000.0]);
+        let floor_mesh = axis_box([0.0, 0.0, -200.0], [4000.0, 3000.0, 0.0]);
+        let col_mesh = axis_box([800.0, 800.0, 0.0], [1200.0, 1200.0, 3000.0]);
+
+        let mut r_wall_mismatch = raw_mesh_to_revit_element(
+            "wall/non_rb_mismatch",
+            501,
+            "wall",
+            &wall_a_mesh,
+            [0.0; 3],
+            &[],
+        );
+        r_wall_mismatch.room_bounding = Some(true); // IR expects false
+
+        let mut r_wall_match = raw_mesh_to_revit_element(
+            "wall/non_rb_match",
+            502,
+            "wall",
+            &wall_b_mesh,
+            [0.0; 3],
+            &[],
+        );
+        r_wall_match.room_bounding = Some(false); // matches false == false
+
+        let mut r_wall_default = raw_mesh_to_revit_element(
+            "wall/default_true_match",
+            503,
+            "wall",
+            &wall_c_mesh,
+            [0.0; 3],
+            &[],
+        );
+        r_wall_default.room_bounding = Some(true); // matches default true == true
+
+        let mut r_floor_mismatch = raw_mesh_to_revit_element(
+            "floor/default_true_mismatch",
+            504,
+            "floor",
+            &floor_mesh,
+            [0.0; 3],
+            &[],
+        );
+        r_floor_mismatch.room_bounding = Some(false); // IR omitted (default true), Revit has false
+
+        let mut r_col_mismatch = raw_mesh_to_revit_element(
+            "col/lib_non_rb_mismatch",
+            505,
+            "column",
+            &col_mesh,
+            [0.0; 3],
+            &[],
+        );
+        r_col_mismatch.room_bounding = Some(true); // IR expects false even on LibraryUnknown column
+
+        let snap = RevitVerifySnapshot {
+            document: "RoomBoundingCheck".into(),
+            elements: vec![
+                r_wall_mismatch.clone(),
+                r_wall_match.clone(),
+                r_wall_default.clone(),
+                r_floor_mismatch.clone(),
+                r_col_mismatch.clone(),
+            ],
+            ..Default::default()
+        };
+
+        let rep = verify_ir_against_revit(&ir, &snap, &VerifyOptions::default());
+        assert!(!rep.passed);
+        assert_eq!(rep.summary.matched_ok, 2);
+        assert_eq!(rep.summary.room_bounding_compared, 5);
+        assert_eq!(rep.summary.room_bounding_mismatch, 3);
+        assert_eq!(rep.summary.differing, 3);
+
+        let d_wall = rep
+            .differing
+            .iter()
+            .find(|d| d.sync_key == "wall/non_rb_mismatch")
+            .expect("wall mismatch");
+        assert_eq!(d_wall.reasons, vec!["room_bounding".to_string()]);
+        assert_eq!(d_wall.ir_room_bounding, Some(false));
+        assert_eq!(d_wall.revit_room_bounding, Some(true));
+
+        let d_floor = rep
+            .differing
+            .iter()
+            .find(|d| d.sync_key == "floor/default_true_mismatch")
+            .expect("floor mismatch");
+        assert_eq!(d_floor.reasons, vec!["room_bounding".to_string()]);
+        assert_eq!(d_floor.ir_room_bounding, Some(true));
+        assert_eq!(d_floor.revit_room_bounding, Some(false));
+
+        let d_col = rep
+            .differing
+            .iter()
+            .find(|d| d.sync_key == "col/lib_non_rb_mismatch")
+            .expect("column mismatch");
+        assert_eq!(d_col.reasons, vec!["room_bounding".to_string()]);
+        assert_eq!(d_col.ir_room_bounding, Some(false));
+        assert_eq!(d_col.revit_room_bounding, Some(true));
+
+        // Now fix all three flags in the snapshot -> verify passes cleanly!
+        r_wall_mismatch.room_bounding = Some(false);
+        r_floor_mismatch.room_bounding = Some(true);
+        r_col_mismatch.room_bounding = Some(false);
+        let snap_ok = RevitVerifySnapshot {
+            document: "RoomBoundingCheckOk".into(),
+            elements: vec![
+                r_wall_mismatch,
+                r_wall_match,
+                r_wall_default,
+                r_floor_mismatch,
+                r_col_mismatch,
+            ],
+            ..Default::default()
+        };
+        let rep_ok = verify_ir_against_revit(&ir, &snap_ok, &VerifyOptions::default());
+        assert!(rep_ok.passed, "matching room_bounding flags must pass: {:?}", rep_ok);
+        assert_eq!(rep_ok.summary.matched_ok, 4);
+        assert_eq!(rep_ok.summary.room_bounding_compared, 5);
+        assert_eq!(rep_ok.summary.room_bounding_mismatch, 0);
+        assert!(rep_ok.differing.is_empty());
     }
 
     #[test]
