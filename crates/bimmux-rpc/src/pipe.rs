@@ -10,6 +10,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InstanceMeta {
     pub schema_version: Option<String>,
+    #[serde(default)]
+    pub protocol_version: Option<u64>,
     pub pid: u32,
     pub pipe_name: String,
     pub daemon_version: Option<String>,
@@ -31,6 +33,7 @@ pub struct LiveTarget {
     pub ping_ms: Option<f64>,
     pub live_initialized: Option<bool>,
     pub live_active_document: Option<String>,
+    pub live_protocol_version: Option<u64>,
 }
 
 pub fn instances_dir() -> Result<PathBuf, String> {
@@ -80,12 +83,16 @@ pub fn probe_targets() -> Result<Vec<LiveTarget>, String> {
                     .and_then(|r| r.get("active_document"))
                     .and_then(Value::as_str)
                     .map(|s| s.to_string());
+                let live_protocol_version = res
+                    .and_then(|r| r.get("protocol_version"))
+                    .and_then(Value::as_u64);
                 targets.push(LiveTarget {
                     meta,
                     alive: true,
                     ping_ms: Some(rtt),
                     live_initialized: init,
                     live_active_document: active_doc,
+                    live_protocol_version,
                 });
             }
             Err(_) => {
@@ -95,6 +102,7 @@ pub fn probe_targets() -> Result<Vec<LiveTarget>, String> {
                     ping_ms: None,
                     live_initialized: None,
                     live_active_document: None,
+                    live_protocol_version: None,
                 });
             }
         }
@@ -274,6 +282,7 @@ mod tests {
         LiveTarget {
             meta: InstanceMeta {
                 schema_version: Some("0.1".into()),
+                protocol_version: Some(u64::from(crate::PROTOCOL_VERSION)),
                 pid,
                 pipe_name: format!("bimmux-revit-{}", pid),
                 daemon_version: Some("0.1.0".into()),
@@ -291,6 +300,7 @@ mod tests {
             ping_ms: Some(0.5),
             live_initialized: Some(true),
             live_active_document: Some(doc.into()),
+            live_protocol_version: Some(u64::from(crate::PROTOCOL_VERSION)),
         }
     }
 
@@ -309,5 +319,20 @@ mod tests {
         // Explicit --target 2024 still resolves cleanly
         let ok = select_target(&targets, Some("2024")).expect("explicit 2024 should resolve");
         assert_eq!(ok.meta.pid, 1001);
+    }
+
+    #[test]
+    fn instance_meta_deserializes_with_and_without_protocol_version() {
+        let with_proto: InstanceMeta = serde_json::from_str(
+            r#"{"schema_version":"0.1","protocol_version":1,"pid":1234,"pipe_name":"bimmux-revit-1234"}"#,
+        )
+        .expect("deserialize with protocol_version");
+        assert_eq!(with_proto.protocol_version, Some(1));
+
+        let legacy: InstanceMeta = serde_json::from_str(
+            r#"{"schema_version":"0.1","pid":1234,"pipe_name":"bimmux-revit-1234"}"#,
+        )
+        .expect("deserialize legacy without protocol_version");
+        assert_eq!(legacy.protocol_version, None);
     }
 }
