@@ -2986,6 +2986,100 @@ fn detect_unsupported_form_reason(form: &Value) -> Option<&'static str> {
     None
 }
 
+fn compute_arc_midpoint_2d(start: [f64; 2], end: [f64; 2], turn_deg: f64) -> Option<[f64; 2]> {
+    let dx = end[0] - start[0];
+    let dy = end[1] - start[1];
+    let chord = dx.hypot(dy);
+    if !chord.is_finite()
+        || chord < 1e-6
+        || !turn_deg.is_finite()
+        || turn_deg.abs() < 1e-4
+        || turn_deg.abs() >= 359.999
+    {
+        return None;
+    }
+    let theta = turn_deg.to_radians();
+    let half = theta * 0.5;
+    let left = [-dy / chord, dx / chord];
+    let d_left = if (half.abs() - std::f64::consts::FRAC_PI_2).abs() < 1e-9 {
+        0.0
+    } else {
+        (chord * 0.5) / half.tan()
+    };
+    let cx = (start[0] + end[0]) * 0.5 + left[0] * d_left;
+    let cy = (start[1] + end[1]) * 0.5 + left[1] * d_left;
+    let r = (start[0] - cx).hypot(start[1] - cy);
+    if !r.is_finite() || r < 1e-6 {
+        return None;
+    }
+    let a0 = (start[1] - cy).atan2(start[0] - cx);
+    let amid = a0 + half;
+    let mu = cx + r * amid.cos();
+    let mv = cy + r * amid.sin();
+    if mu.is_finite() && mv.is_finite() {
+        Some([mu, mv])
+    } else {
+        None
+    }
+}
+
+fn combine_sum_expr(base_expr: &str, base_val: f64, delta_expr: &str, delta_val: f64, add: bool) -> String {
+    let b = base_expr.trim();
+    let d = delta_expr.trim();
+    if b.parse::<f64>().is_ok() && d.parse::<f64>().is_ok() {
+        return fmt_num_expr(if add { base_val + delta_val } else { base_val - delta_val });
+    }
+    if b == "0" || b == "0.0" || b == "-0" || b == "-0.0" {
+        return if add { d.to_string() } else { negate_expr(d) };
+    }
+    if add {
+        format!("({b}) + ({d})")
+    } else {
+        format!("({b}) - ({d})")
+    }
+}
+
+/// Split a full 360-degree circle into two 180-degree CCW circular arcs so Revit
+/// `Arc.Create(start, end, mid)` never receives coincident endpoints.
+fn split_circle_to_two_arcs(
+    cx_expr: &str,
+    cy_expr: &str,
+    r_expr: &str,
+    cx: f64,
+    cy: f64,
+    r: f64,
+) -> ([Value; 2], [bimmux_geom::SketchCurve2dEval; 2]) {
+    let x_pos = combine_sum_expr(cx_expr, cx, r_expr, r, true);
+    let x_neg = combine_sum_expr(cx_expr, cx, r_expr, r, false);
+    let y_pos = combine_sum_expr(cy_expr, cy, r_expr, r, true);
+    let y_neg = combine_sum_expr(cy_expr, cy, r_expr, r, false);
+    let arc1_json = json!({
+        "type": "arc",
+        "start": [x_pos, cy_expr],
+        "mid": [cx_expr, y_pos],
+        "end": [x_neg, cy_expr],
+        "turn_deg": "180",
+    });
+    let arc2_json = json!({
+        "type": "arc",
+        "start": [x_neg, cy_expr],
+        "mid": [cx_expr, y_neg],
+        "end": [x_pos, cy_expr],
+        "turn_deg": "180",
+    });
+    let arc1_eval = bimmux_geom::SketchCurve2dEval::Arc {
+        start: [cx + r, cy],
+        end: [cx - r, cy],
+        turn_deg: 180.0,
+    };
+    let arc2_eval = bimmux_geom::SketchCurve2dEval::Arc {
+        start: [cx - r, cy],
+        end: [cx + r, cy],
+        turn_deg: 180.0,
+    };
+    ([arc1_json, arc2_json], [arc1_eval, arc2_eval])
+}
+
 fn extract_bimc_sketch_curves(
     sketch: &[Value],
     vars: &HashMap<String, f64>,
@@ -3062,6 +3156,8 @@ fn extract_bimc_sketch_curves(
         }
 
         // Whole circle: { centre/center: [cx, cy], radius: r }
+        // Split into two 180-degree circular arcs so Revit `Arc.Create(start, end, mid)`
+        // receives two well-conditioned bound arcs with distinct endpoints.
         if let (Some(c_arr), Some(r_val)) = (
             seg.get("centre")
                 .or_else(|| seg.get("center"))
@@ -3077,18 +3173,15 @@ fn extract_bimc_sketch_curves(
             if !cx.is_finite() || !cy.is_finite() || !r.is_finite() || r <= 0.1 {
                 return None;
             }
-            json_curves.push(json!({
-                "type": "circle",
-                "center": [
-                    value_to_expr_string(&c_arr[0]).unwrap_or_else(|| fmt_num_expr(cx)),
-                    value_to_expr_string(&c_arr[1]).unwrap_or_else(|| fmt_num_expr(cy)),
-                ],
-                "radius": value_to_expr_string(r_val).unwrap_or_else(|| fmt_num_expr(r)),
-            }));
-            eval_curves.push(bimmux_geom::SketchCurve2dEval::Circle {
-                center: [cx, cy],
-                radius: r,
-            });
+            let cx_expr = value_to_expr_string(&c_arr[0]).unwrap_or_else(|| fmt_num_expr(cx));
+            let cy_expr = value_to_expr_string(&c_arr[1]).unwrap_or_else(|| fmt_num_expr(cy));
+            let r_expr = value_to_expr_string(r_val).unwrap_or_else(|| fmt_num_expr(r));
+            let ([a1_j, a2_j], [a1_e, a2_e]) =
+                split_circle_to_two_arcs(&cx_expr, &cy_expr, &r_expr, cx, cy, r);
+            json_curves.push(a1_j);
+            json_curves.push(a2_j);
+            eval_curves.push(a1_e);
+            eval_curves.push(a2_e);
             continue;
         }
 
@@ -3120,18 +3213,21 @@ fn extract_bimc_sketch_curves(
         if let Some(turn_val) = seg.get("turn").or_else(|| seg.get("turn_deg")) {
             if let Some(turn_deg) = eval_simple_expr(turn_val, vars) {
                 if turn_deg.is_finite() && turn_deg.abs() > 1e-4 && turn_deg.abs() < 359.999 {
-                    json_curves.push(json!({
-                        "type": "arc",
-                        "start": s_expr,
-                        "end": e_expr,
-                        "turn_deg": value_to_expr_string(turn_val).unwrap_or_else(|| fmt_num_expr(turn_deg)),
-                    }));
-                    eval_curves.push(bimmux_geom::SketchCurve2dEval::Arc {
-                        start: [su, sv],
-                        end: [eu, ev],
-                        turn_deg,
-                    });
-                    continue;
+                    if let Some([mu, mv]) = compute_arc_midpoint_2d([su, sv], [eu, ev], turn_deg) {
+                        json_curves.push(json!({
+                            "type": "arc",
+                            "start": s_expr,
+                            "mid": [fmt_num_expr(mu), fmt_num_expr(mv)],
+                            "end": e_expr,
+                            "turn_deg": value_to_expr_string(turn_val).unwrap_or_else(|| fmt_num_expr(turn_deg)),
+                        }));
+                        eval_curves.push(bimmux_geom::SketchCurve2dEval::Arc {
+                            start: [su, sv],
+                            end: [eu, ev],
+                            turn_deg,
+                        });
+                        continue;
+                    }
                 }
             }
         }
@@ -3142,21 +3238,25 @@ fn extract_bimc_sketch_curves(
                     eval_simple_expr(&m_arr[1], vars),
                 ) {
                     if let Some(arc_p) = bimmux_geom::fit_arc_2d([su, sv], [mu, mv], [eu, ev]) {
-                        json_curves.push(json!({
-                            "type": "arc",
-                            "start": s_expr,
-                            "end": e_expr,
-                            "mid": [
-                                value_to_expr_string(&m_arr[0]).unwrap_or_else(|| fmt_num_expr(mu)),
-                                value_to_expr_string(&m_arr[1]).unwrap_or_else(|| fmt_num_expr(mv)),
-                            ],
-                        }));
-                        eval_curves.push(bimmux_geom::SketchCurve2dEval::Arc {
-                            start: [su, sv],
-                            end: [eu, ev],
-                            turn_deg: arc_p.sweep.to_degrees(),
-                        });
-                        continue;
+                        let sweep_deg = arc_p.sweep.to_degrees();
+                        if sweep_deg.is_finite() && sweep_deg.abs() > 1e-4 && sweep_deg.abs() < 359.999 {
+                            json_curves.push(json!({
+                                "type": "arc",
+                                "start": s_expr,
+                                "mid": [
+                                    value_to_expr_string(&m_arr[0]).unwrap_or_else(|| fmt_num_expr(mu)),
+                                    value_to_expr_string(&m_arr[1]).unwrap_or_else(|| fmt_num_expr(mv)),
+                                ],
+                                "end": e_expr,
+                                "turn_deg": fmt_num_expr(sweep_deg),
+                            }));
+                            eval_curves.push(bimmux_geom::SketchCurve2dEval::Arc {
+                                start: [su, sv],
+                                end: [eu, ev],
+                                turn_deg: sweep_deg,
+                            });
+                            continue;
+                        }
                     }
                 }
             }
@@ -3180,6 +3280,341 @@ fn extract_bimc_sketch_curves(
     } else {
         Some((json_curves, eval_curves))
     }
+}
+
+struct CurveSolid2d {
+    outer_curves: Vec<Value>,
+    void_loops: Vec<Vec<Value>>,
+    outer_sampled: Vec<[f64; 2]>,
+}
+
+struct ExtractedCurveLoops {
+    solids: Vec<CurveSolid2d>,
+    all_lines_and_arcs: bool,
+    all_segments_chained: bool,
+}
+
+fn reverse_sketch_curve_json(seg: &Value) -> Value {
+    let Some(obj) = seg.as_object() else {
+        return seg.clone();
+    };
+    let mut out = obj.clone();
+    let s = obj.get("start").cloned();
+    let e = obj.get("end").cloned();
+    if let (Some(sv), Some(ev)) = (s, e) {
+        out.insert("start".to_string(), ev);
+        out.insert("end".to_string(), sv);
+    }
+    if let Some(tv) = obj.get("turn_deg") {
+        if let Some(n) = tv.as_f64() {
+            out.insert("turn_deg".to_string(), json!(-n));
+        } else if let Some(ts) = tv.as_str() {
+            out.insert("turn_deg".to_string(), json!(negate_expr(ts)));
+        }
+    }
+    Value::Object(out)
+}
+
+fn reverse_sketch_curve_eval(seg: &bimmux_geom::SketchCurve2dEval) -> bimmux_geom::SketchCurve2dEval {
+    match *seg {
+        bimmux_geom::SketchCurve2dEval::Line { start, end } => {
+            bimmux_geom::SketchCurve2dEval::Line { start: end, end: start }
+        }
+        bimmux_geom::SketchCurve2dEval::Arc { start, end, turn_deg } => {
+            bimmux_geom::SketchCurve2dEval::Arc {
+                start: end,
+                end: start,
+                turn_deg: -turn_deg,
+            }
+        }
+        bimmux_geom::SketchCurve2dEval::Circle { center, radius } => {
+            bimmux_geom::SketchCurve2dEval::Circle { center, radius }
+        }
+        bimmux_geom::SketchCurve2dEval::EllipticalArc {
+            center,
+            rx,
+            ry,
+            rotation_deg,
+            start_deg,
+            end_deg,
+        } => bimmux_geom::SketchCurve2dEval::EllipticalArc {
+            center,
+            rx,
+            ry,
+            rotation_deg,
+            start_deg: end_deg,
+            end_deg: start_deg,
+        },
+    }
+}
+
+fn sketch_curve_endpoints(seg: &bimmux_geom::SketchCurve2dEval) -> Option<([f64; 2], [f64; 2])> {
+    match *seg {
+        bimmux_geom::SketchCurve2dEval::Line { start, end }
+        | bimmux_geom::SketchCurve2dEval::Arc { start, end, .. } => Some((start, end)),
+        _ => None,
+    }
+}
+
+fn sample_curve_loop_for_nesting(loop_evals: &[bimmux_geom::SketchCurve2dEval]) -> Vec<[f64; 2]> {
+    let mut pts = Vec::new();
+    for seg in loop_evals {
+        match *seg {
+            bimmux_geom::SketchCurve2dEval::Line { start, .. } => {
+                pts.push(start);
+            }
+            bimmux_geom::SketchCurve2dEval::Arc {
+                start,
+                end,
+                turn_deg,
+            } => {
+                pts.push(start);
+                let dx = end[0] - start[0];
+                let dy = end[1] - start[1];
+                let chord = dx.hypot(dy);
+                if chord > 1e-6 && turn_deg.abs() > 1e-4 && turn_deg.abs() < 359.999 {
+                    let theta = turn_deg.to_radians();
+                    let half = theta * 0.5;
+                    let left = [-dy / chord, dx / chord];
+                    let d_left = if (half.abs() - std::f64::consts::FRAC_PI_2).abs() < 1e-9 {
+                        0.0
+                    } else {
+                        (chord * 0.5) / half.tan()
+                    };
+                    let cx = (start[0] + end[0]) * 0.5 + left[0] * d_left;
+                    let cy = (start[1] + end[1]) * 0.5 + left[1] * d_left;
+                    let r = (start[0] - cx).hypot(start[1] - cy);
+                    let a0 = (start[1] - cy).atan2(start[0] - cx);
+                    let steps = ((turn_deg.abs() / 15.0).ceil() as usize).clamp(4, 24);
+                    for k in 1..steps {
+                        let a = a0 + theta * (k as f64 / steps as f64);
+                        pts.push([cx + r * a.cos(), cy + r * a.sin()]);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    pts
+}
+
+/// Chain extracted exact 2D sketch curves (`line` + `arc`, with full circles pre-split into
+/// two 180-deg arcs) into closed CCW outer loops and CW inner `void_loops` per solid.
+fn extract_bimc_sketch_curve_loops(
+    sketch: &[Value],
+    vars: &HashMap<String, f64>,
+) -> Option<ExtractedCurveLoops> {
+    let (json_curves, eval_curves) = extract_bimc_sketch_curves(sketch, vars)?;
+    if json_curves.len() != eval_curves.len() || json_curves.is_empty() {
+        return None;
+    }
+
+    let all_lines_and_arcs = eval_curves.iter().all(|c| {
+        matches!(
+            c,
+            bimmux_geom::SketchCurve2dEval::Line { .. }
+                | bimmux_geom::SketchCurve2dEval::Arc { .. }
+        )
+    });
+    if !all_lines_and_arcs {
+        return Some(ExtractedCurveLoops {
+            solids: Vec::new(),
+            all_lines_and_arcs: false,
+            all_segments_chained: false,
+        });
+    }
+
+    struct ChainedCurveLoop {
+        curves_json: Vec<Value>,
+        sampled: Vec<[f64; 2]>,
+    }
+
+    const EXACT_SNAP_TOL: f64 = 1e-3;
+    const SNAP_TOL: f64 = 0.5;
+    let n = eval_curves.len();
+    let mut used = vec![false; n];
+    let mut closed_loops: Vec<ChainedCurveLoop> = Vec::new();
+    let mut all_segments_chained = true;
+
+    for start_idx in 0..n {
+        if used[start_idx] {
+            continue;
+        }
+        let Some((head, mut tail)) = sketch_curve_endpoints(&eval_curves[start_idx]) else {
+            all_segments_chained = false;
+            continue;
+        };
+        used[start_idx] = true;
+        let mut loop_j = vec![json_curves[start_idx].clone()];
+        let mut loop_e = vec![eval_curves[start_idx].clone()];
+        let mut closed = false;
+
+        loop {
+            let close_dist = (tail[0] - head[0]).hypot(tail[1] - head[1]);
+            if loop_e.len() >= 2 && close_dist <= EXACT_SNAP_TOL {
+                closed = true;
+                break;
+            }
+
+            let mut exact_match: Option<(usize, bool, f64)> = None;
+            let mut fuzzy_match: Option<(usize, bool, f64)> = None;
+            for j in 0..n {
+                if used[j] {
+                    continue;
+                }
+                let Some((s, e)) = sketch_curve_endpoints(&eval_curves[j]) else {
+                    continue;
+                };
+                let d_fwd = (s[0] - tail[0]).hypot(s[1] - tail[1]);
+                if d_fwd <= EXACT_SNAP_TOL && exact_match.is_none_or(|(_, _, bd)| d_fwd < bd) {
+                    exact_match = Some((j, false, d_fwd));
+                }
+                if d_fwd <= SNAP_TOL && fuzzy_match.is_none_or(|(_, _, bd)| d_fwd < bd) {
+                    fuzzy_match = Some((j, false, d_fwd));
+                }
+                let d_rev = (e[0] - tail[0]).hypot(e[1] - tail[1]);
+                if d_rev <= EXACT_SNAP_TOL && exact_match.is_none_or(|(_, _, bd)| d_rev < bd) {
+                    exact_match = Some((j, true, d_rev));
+                }
+                if d_rev <= SNAP_TOL && fuzzy_match.is_none_or(|(_, _, bd)| d_rev < bd) {
+                    fuzzy_match = Some((j, true, d_rev));
+                }
+            }
+
+            if let Some((j, rev, _)) = exact_match {
+                used[j] = true;
+                let (cj, ce) = if rev {
+                    (
+                        reverse_sketch_curve_json(&json_curves[j]),
+                        reverse_sketch_curve_eval(&eval_curves[j]),
+                    )
+                } else {
+                    (json_curves[j].clone(), eval_curves[j].clone())
+                };
+                if let Some((_, new_tail)) = sketch_curve_endpoints(&ce) {
+                    tail = new_tail;
+                }
+                loop_j.push(cj);
+                loop_e.push(ce);
+                continue;
+            }
+
+            if loop_e.len() >= 2 && close_dist <= SNAP_TOL {
+                closed = true;
+                break;
+            }
+
+            if let Some((j, rev, _)) = fuzzy_match {
+                used[j] = true;
+                let (cj, ce) = if rev {
+                    (
+                        reverse_sketch_curve_json(&json_curves[j]),
+                        reverse_sketch_curve_eval(&eval_curves[j]),
+                    )
+                } else {
+                    (json_curves[j].clone(), eval_curves[j].clone())
+                };
+                if let Some((_, new_tail)) = sketch_curve_endpoints(&ce) {
+                    tail = new_tail;
+                }
+                loop_j.push(cj);
+                loop_e.push(ce);
+            } else {
+                break;
+            }
+        }
+
+        if closed {
+            let sampled = sample_curve_loop_for_nesting(&loop_e);
+            if sampled.len() >= 3 && polygon_area_xy_mm2(&sampled) > 1e-2 {
+                closed_loops.push(ChainedCurveLoop {
+                    curves_json: loop_j,
+                    sampled,
+                });
+            } else {
+                all_segments_chained = false;
+            }
+        } else {
+            all_segments_chained = false;
+        }
+    }
+
+    if closed_loops.is_empty() {
+        return Some(ExtractedCurveLoops {
+            solids: Vec::new(),
+            all_lines_and_arcs,
+            all_segments_chained: false,
+        });
+    }
+
+    let areas: Vec<f64> = closed_loops
+        .iter()
+        .map(|lp| polygon_area_xy_mm2(&lp.sampled))
+        .collect();
+    let mut depths: Vec<usize> = vec![0; closed_loops.len()];
+    let mut immediate_parent: Vec<Option<usize>> = vec![None; closed_loops.len()];
+
+    for i in 0..closed_loops.len() {
+        let probe = closed_loops[i].sampled[0];
+        let mut best_parent: Option<(usize, f64)> = None;
+        for j in 0..closed_loops.len() {
+            if i == j || areas[j] <= areas[i] + 1e-3 {
+                continue;
+            }
+            if point_in_poly_2d(probe, &closed_loops[j].sampled) {
+                depths[i] += 1;
+                if best_parent.is_none_or(|(_, ba)| areas[j] < ba) {
+                    best_parent = Some((j, areas[j]));
+                }
+            }
+        }
+        immediate_parent[i] = best_parent.map(|(p, _)| p);
+    }
+
+    let orient_loop = |mut lj: Vec<Value>, sampled: &[[f64; 2]], want_ccw: bool| -> Vec<Value> {
+        let sa = signed_area_xy(sampled);
+        if (want_ccw && sa < 0.0) || (!want_ccw && sa > 0.0) {
+            lj.reverse();
+            lj.into_iter().map(|c| reverse_sketch_curve_json(&c)).collect()
+        } else {
+            lj
+        }
+    };
+
+    let mut outer_to_solid_idx: HashMap<usize, usize> = HashMap::new();
+    let mut solids: Vec<CurveSolid2d> = Vec::new();
+
+    for (i, lp) in closed_loops.iter().enumerate() {
+        if depths[i].is_multiple_of(2) {
+            let mut s_ccw = lp.sampled.clone();
+            if signed_area_xy(&s_ccw) < 0.0 {
+                s_ccw.reverse();
+            }
+            outer_to_solid_idx.insert(i, solids.len());
+            solids.push(CurveSolid2d {
+                outer_curves: orient_loop(lp.curves_json.clone(), &lp.sampled, true),
+                void_loops: Vec::new(),
+                outer_sampled: s_ccw,
+            });
+        }
+    }
+    for (i, lp) in closed_loops.iter().enumerate() {
+        if depths[i] % 2 == 1 {
+            if let Some(p_idx) = immediate_parent[i] {
+                if let Some(&s_idx) = outer_to_solid_idx.get(&p_idx) {
+                    solids[s_idx]
+                        .void_loops
+                        .push(orient_loop(lp.curves_json.clone(), &lp.sampled, false));
+                }
+            }
+        }
+    }
+
+    Some(ExtractedCurveLoops {
+        solids,
+        all_lines_and_arcs,
+        all_segments_chained,
+    })
 }
 
 /// Convert between BIMCraft's unhosted component `angle` (which applies `Rot(angle) * MirrorY`
@@ -3435,9 +3870,93 @@ fn extract_sketch_polygon_loops(
     let mut invalid_reasons: Vec<String> = Vec::new();
 
     for seg in sketch {
-        // Whole circle: { centre: [cx, cy], radius: r }
+        // Elliptical arc / full ellipse: { centre/center: [cx, cy], rx, ry, start_deg?, end_deg?, rotation_deg? }
+        // Tessellated to polygon approximation (triggers BIMCRAFT_FORM_CURVE_TESSELLATED on polygon_extrusion).
+        if seg.get("rx").is_some() && seg.get("ry").is_some() {
+            let c_arr = seg
+                .get("centre")
+                .or_else(|| seg.get("center"))
+                .and_then(Value::as_array);
+            if let (Some(c_arr), Some(rx_v), Some(ry_v)) = (c_arr, seg.get("rx"), seg.get("ry")) {
+                if c_arr.len() >= 2 {
+                    if let (Some(cx), Some(cy), Some(rx), Some(ry)) = (
+                        eval_simple_expr(&c_arr[0], vars),
+                        eval_simple_expr(&c_arr[1], vars),
+                        eval_simple_expr(rx_v, vars),
+                        eval_simple_expr(ry_v, vars),
+                    ) {
+                        if cx.is_finite() && cy.is_finite() && rx.is_finite() && ry.is_finite() && rx > 0.1 && ry > 0.1 {
+                            let rot_deg = seg
+                                .get("rotation_deg")
+                                .or_else(|| seg.get("angle"))
+                                .and_then(|v| eval_simple_expr(v, vars))
+                                .unwrap_or(0.0);
+                            let start_deg = seg
+                                .get("start_deg")
+                                .or_else(|| seg.get("from"))
+                                .and_then(|v| eval_simple_expr(v, vars))
+                                .unwrap_or(0.0);
+                            let end_deg = seg
+                                .get("end_deg")
+                                .or_else(|| seg.get("to"))
+                                .and_then(|v| eval_simple_expr(v, vars))
+                                .unwrap_or(360.0);
+                            let span = end_deg - start_deg;
+                            if span.abs() > 1e-4 {
+                                let (sr, cr) = rot_deg.to_radians().sin_cos();
+                                let eval_pt = |deg: f64| -> [f64; 2] {
+                                    let r = deg.to_radians();
+                                    let lx = rx * r.cos();
+                                    let ly = ry * r.sin();
+                                    [cx + lx * cr - ly * sr, cy + lx * sr + ly * cr]
+                                };
+                                let n_steps = ((span.abs() / 15.0).ceil() as usize).clamp(4, 32);
+                                if span.abs() >= 359.5 {
+                                    let mut pts = Vec::with_capacity(n_steps);
+                                    let mut exprs = Vec::with_capacity(n_steps);
+                                    for k in 0..n_steps {
+                                        let p = eval_pt(start_deg + span * (k as f64 / n_steps as f64));
+                                        pts.push(p);
+                                        exprs.push([fmt_num_expr(p[0]), fmt_num_expr(p[1])]);
+                                    }
+                                    match simplify_and_validate_family_loop(
+                                        PolygonLoop2d { pts, exprs },
+                                        FAMILY_SKETCH_MIN_EDGE_MM,
+                                    ) {
+                                        Ok(clean_lp) => closed_loops.push(clean_lp),
+                                        Err(reason) => {
+                                            open_or_invalid = true;
+                                            invalid_reasons.push(reason);
+                                        }
+                                    }
+                                } else {
+                                    let mut prev = eval_pt(start_deg);
+                                    let mut prev_ex = [fmt_num_expr(prev[0]), fmt_num_expr(prev[1])];
+                                    for k in 1..=n_steps {
+                                        let cur = eval_pt(start_deg + span * (k as f64 / n_steps as f64));
+                                        let cur_ex = [fmt_num_expr(cur[0]), fmt_num_expr(cur[1])];
+                                        open_segs.push((prev, cur, prev_ex, cur_ex.clone()));
+                                        prev = cur;
+                                        prev_ex = cur_ex;
+                                    }
+                                }
+                                used_arc_or_circle = true;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+            open_or_invalid = true;
+            invalid_reasons.push("invalid elliptical arc segment in sketch".to_string());
+            continue;
+        }
+
+        // Whole circle: { centre/center: [cx, cy], radius: r }
         if let (Some(c_arr), Some(r_val)) = (
-            seg.get("centre").and_then(Value::as_array),
+            seg.get("centre")
+                .or_else(|| seg.get("center"))
+                .and_then(Value::as_array),
             seg.get("radius"),
         ) {
             if c_arr.len() >= 2 {
@@ -3523,12 +4042,24 @@ fn extract_sketch_polygon_loops(
             value_to_expr_string(&e_arr[1]).unwrap_or_else(|| fmt_num_expr(ev)),
         ];
 
-        // Arc segment: { start, end, turn: degrees CCW }
-        if let Some(turn_deg) = seg
+        // Arc segment: { start, end, turn/turn_deg: degrees CCW } or { start, end, mid }
+        let resolved_turn_deg = seg
             .get("turn")
+            .or_else(|| seg.get("turn_deg"))
             .and_then(|v| eval_simple_expr(v, vars))
             .filter(|t| t.is_finite() && t.abs() > 1e-4 && t.abs() < 359.999)
-        {
+            .or_else(|| {
+                let m_arr = seg.get("mid").and_then(Value::as_array)?;
+                if m_arr.len() < 2 {
+                    return None;
+                }
+                let mu = eval_simple_expr(&m_arr[0], vars)?;
+                let mv = eval_simple_expr(&m_arr[1], vars)?;
+                let arc_p = bimmux_geom::fit_arc_2d([su, sv], [mu, mv], [eu, ev])?;
+                let deg = arc_p.sweep.to_degrees();
+                (deg.is_finite() && deg.abs() > 1e-4 && deg.abs() < 359.999).then_some(deg)
+            });
+        if let Some(turn_deg) = resolved_turn_deg {
             let dx = eu - su;
             let dy = ev - sv;
             let chord = dx.hypot(dy);
@@ -4376,14 +4907,21 @@ fn extract_parametric_family_spec(
             eval_simple_expr(&to_val, default_vars),
         ) {
             let extracted = extract_sketch_polygon_loops(sk, default_vars);
+            let exact_curve_loops = extract_bimc_sketch_curve_loops(sk, default_vars);
             let exact_curves = extract_bimc_sketch_curves(sk, default_vars).map(|(jc, _)| jc);
-            if extracted.used_arc_or_circle {
+            let lossless_curves_preserved = exact_curve_loops.as_ref().is_some_and(|cl| {
+                cl.all_lines_and_arcs
+                    && cl.all_segments_chained
+                    && !cl.solids.is_empty()
+                    && cl.solids.len() == extracted.solids.len()
+            });
+            if extracted.used_arc_or_circle && !lossless_curves_preserved {
                 diagnostics_out.push(json!({
                     "filter": "bimmux-bimcraft",
                     "level": "warn",
                     "code": "BIMCRAFT_FORM_CURVE_TESSELLATED",
                     "message": format!(
-                        "Family '{}' form '{}' contains arc/circle sketch segments; tessellated to a polygon_extrusion approximation.",
+                        "Family '{}' form '{}' contains unsupported curved sketch segments that could not be preserved as lossless line/arc loops; tessellated to a polygon_extrusion approximation.",
                         fam_name, form_id
                     ),
                     "metrics": { "family": fam_name, "form_id": form_id }
@@ -4424,6 +4962,40 @@ fn extract_parametric_family_spec(
             }
 
             let multi = extracted.solids.len() > 1;
+            let mut matched_curve_solids: Vec<Option<usize>> = vec![None; extracted.solids.len()];
+            if let Some(ref cl) = exact_curve_loops {
+                if cl.all_lines_and_arcs && cl.all_segments_chained && cl.solids.len() == extracted.solids.len() {
+                    let mut used_cs = vec![false; cl.solids.len()];
+                    for (s_idx, solid) in extracted.solids.iter().enumerate() {
+                        let s_area = polygon_area_xy_mm2(&solid.outer.pts);
+                        let s_cx = solid.outer.pts.iter().map(|p| p[0]).sum::<f64>()
+                            / (solid.outer.pts.len().max(1) as f64);
+                        let s_cy = solid.outer.pts.iter().map(|p| p[1]).sum::<f64>()
+                            / (solid.outer.pts.len().max(1) as f64);
+                        let mut best: Option<(usize, f64)> = None;
+                        for (c_idx, cs) in cl.solids.iter().enumerate() {
+                            if used_cs[c_idx] {
+                                continue;
+                            }
+                            let c_area = polygon_area_xy_mm2(&cs.outer_sampled);
+                            let c_cx = cs.outer_sampled.iter().map(|p| p[0]).sum::<f64>()
+                                / (cs.outer_sampled.len().max(1) as f64);
+                            let c_cy = cs.outer_sampled.iter().map(|p| p[1]).sum::<f64>()
+                                / (cs.outer_sampled.len().max(1) as f64);
+                            let score = (c_cx - s_cx).hypot(c_cy - s_cy)
+                                + (c_area - s_area).abs() / (s_area.max(1.0));
+                            if best.is_none_or(|(_, bs)| score < bs) {
+                                best = Some((c_idx, score));
+                            }
+                        }
+                        if let Some((c_idx, _)) = best {
+                            used_cs[c_idx] = true;
+                            matched_curve_solids[s_idx] = Some(c_idx);
+                        }
+                    }
+                }
+            }
+
             for (s_idx, solid) in extracted.solids.iter().enumerate() {
                 let Some(raw_mesh) =
                     build_polygon_extrusion_raw_mesh_in_frame(solid, &frame, from_v, to_v)
@@ -4496,16 +5068,34 @@ fn extract_parametric_family_spec(
                         .collect();
                     fo.insert("holes".to_string(), Value::Array(holes_json));
                 }
-                if let Some(ref curves_arr) = exact_curves {
-                    if s_idx == 0 {
-                        if extracted.used_arc_or_circle || multi || custom_plane_guid.is_some() {
-                            fo.insert("curves".to_string(), Value::Array(curves_arr.clone()));
+                if let (Some(ref cl), Some(c_idx)) = (&exact_curve_loops, matched_curve_solids[s_idx]) {
+                    let cs = &cl.solids[c_idx];
+                    if extracted.used_arc_or_circle || multi || custom_plane_guid.is_some() {
+                        fo.insert("curves".to_string(), Value::Array(cs.outer_curves.clone()));
+                        if !cs.void_loops.is_empty() {
+                            let vl_json: Vec<Value> = cs
+                                .void_loops
+                                .iter()
+                                .map(|vl| Value::Array(vl.clone()))
+                                .collect();
+                            fo.insert("void_loops".to_string(), Value::Array(vl_json));
                         }
-                    } else {
-                        fo.insert(
-                            "curves_merged_into".to_string(),
-                            json!(format!("{}_0", form_id)),
-                        );
+                    }
+                } else if !extracted.used_arc_or_circle {
+                    // Only attach fallback `exact_curves` for straight-line multi-solid / custom-plane
+                    // sketches; never attach raw un-chained or non-circular curves when
+                    // `BIMCRAFT_FORM_CURVE_TESSELLATED` was emitted.
+                    if let Some(ref curves_arr) = exact_curves {
+                        if s_idx == 0 {
+                            if multi || custom_plane_guid.is_some() {
+                                fo.insert("curves".to_string(), Value::Array(curves_arr.clone()));
+                            }
+                        } else {
+                            fo.insert(
+                                "curves_merged_into".to_string(),
+                                json!(format!("{}_0", form_id)),
+                            );
+                        }
                     }
                 }
                 fo.insert("from".to_string(), json!(f_expr));
@@ -5375,6 +5965,8 @@ pub fn convert_bimc_project_with_drawings(
     let mut referenced_project_window_types: BTreeSet<String> = BTreeSet::new();
     let mut face_hosted_families: BTreeSet<String> = BTreeSet::new();
     let mut cell_families = CellFamilies::default();
+    let mut curtain_fam_to_orig: HashMap<String, String> = HashMap::new();
+    let mut curtain_variants_by_orig: HashMap<String, BTreeSet<String>> = HashMap::new();
     let families_in = root.get("families").and_then(Value::as_object);
     let project_door_fam_name = pick_project_opening_family_name("door", families_in);
     let project_window_fam_name = pick_project_opening_family_name("window", families_in);
@@ -6086,7 +6678,19 @@ pub fn convert_bimc_project_with_drawings(
                     let (fam_name, type_name) = match (cell, curtain_plans.get(host_guid)) {
                         (Some(c), Some(plan)) => {
                             let fam_val = families_in.and_then(|f| f.get(&fam_name));
-                            cell_families.add(&fam_name, fam_val, &type_name, &c, plan.thickness)
+                            let (cw_fam, cw_ty) = cell_families.add(
+                                &fam_name,
+                                fam_val,
+                                &type_name,
+                                &c,
+                                plan.thickness,
+                            );
+                            curtain_fam_to_orig.insert(cw_fam.clone(), fam_name.clone());
+                            curtain_variants_by_orig
+                                .entry(fam_name.clone())
+                                .or_default()
+                                .insert(cw_fam.clone());
+                            (cw_fam, cw_ty)
                         }
                         _ => {
                             if !is_project_opening {
@@ -6099,18 +6703,26 @@ pub fn convert_bimc_project_with_drawings(
 
                     let flip_facing = el.get("flip_facing").and_then(Value::as_bool).unwrap_or(false);
                     let flip_hand = el.get("flip_hand").and_then(Value::as_bool).unwrap_or(false);
-                    // Wall exterior normal is left of start->end = (-uy, ux).
-                    // Door/window hinge sign convention:
-                    //   - BIMCraft (`render.rs`, `family.rs`): `flip_hand = false` places the hinge
-                    //     at the wall-start jamb (`-u` from opening center, local `-X`), and
-                    //     `flip_hand = true` mirrors the hinge to the wall-end jamb (`+u`, local `+X`).
-                    //   - Revit / IR (`M_Single-Flush`, `Metric Door.rft`, `HandOrientation`):
-                    //     `hand` points TOWARD the physical hinge jamb (e.g. on a West->East south
-                    //     wall `u = [+1, 0]`, `hand = [+1, 0, 0]` hinges at the East / `+u` jamb).
-                    // Therefore: `flip_hand = false` -> hinge at `-u` -> `hand = -u`;
-                    //            `flip_hand = true`  -> hinge at `+u` -> `hand = +u`.
+                    let is_mirrored = el.get("mirrored").and_then(Value::as_bool).unwrap_or(false);
+                    // Right-handed vs mirrored convention for hosted doors/windows (ARC-248):
+                    //   - Wall direction u = (ux, uy), exterior normal n = (-uy, ux), with u x n = +Z.
+                    //   - `facing = [-uy * f_sign, ux * f_sign, 0.0]`.
+                    //   - For unmirrored openings (`mirrored == false`), emit the right-handed `hand`
+                    //     aligned with `facing`: `hand = [facing_y, -facing_x, 0.0]` (`hand x facing = +Z`)
+                    //     so Revit places the instance unmirrored (`Mirrored == false`, never calling an
+                    //     unbalanced `flipHand()`).
+                    //   - When explicit `mirrored == true` is set, negate `hand` to `[-facing_y, facing_x, 0.0]`
+                    //     (`hand x facing = -Z`) and emit `mirrored: true` so Revit mirrors the instance.
+                    //   - BIMCraft hinge/swing side (`flip_hand`) is preserved in `extensions.hinge_side`
+                    //     ("start" / "end") and `extensions.bimcraft_flip_hand` for lossless round-trip.
                     let f_sign = if flip_facing { -1.0 } else { 1.0 };
-                    let h_sign = if flip_hand { 1.0 } else { -1.0 };
+                    let facing_x = -uy * f_sign;
+                    let facing_y = ux * f_sign;
+                    let (hand_x, hand_y) = if is_mirrored {
+                        (-facing_y, facing_x)
+                    } else {
+                        (facing_y, -facing_x)
+                    };
                     let sk = rt_sync_key.unwrap_or_else(|| format!("bimcraft/{}/{}", cat, slug));
 
                     let mut obj = Map::new();
@@ -6129,14 +6741,19 @@ pub fn convert_bimc_project_with_drawings(
                     } else {
                         obj.insert("sill_height".to_string(), json!(sill_above_level));
                     }
-                    obj.insert("facing".to_string(), json!([-uy * f_sign, ux * f_sign, 0.0]));
-                    obj.insert("hand".to_string(), json!([ux * h_sign, uy * h_sign, 0.0]));
+                    obj.insert("facing".to_string(), json!([facing_x, facing_y, 0.0]));
+                    obj.insert("hand".to_string(), json!([hand_x, hand_y, 0.0]));
+                    if is_mirrored {
+                        obj.insert("mirrored".to_string(), json!(true));
+                    }
                     attach_bimcraft_params(&mut obj, el, &guid_to_name);
                     attach_revit_adoption_hint(&mut obj, rt_unique_id.as_deref());
                     let mut op_ext = json!({
                         "bimcraft_id": id_str,
                         "bimcraft_guid": guid,
-                        "bimcraft_category": cat
+                        "bimcraft_category": cat,
+                        "hinge_side": if flip_hand { "end" } else { "start" },
+                        "bimcraft_flip_hand": flip_hand
                     });
                     if is_project_opening {
                         op_ext["bimcraft_project_type"] = json!(true);
@@ -7600,6 +8217,53 @@ pub fn convert_bimc_project_with_drawings(
         }
     }
 
+    // ARC-248: Only keep the `" (curtain)"` suffix when a wall-hosted / non-curtain family
+    // with the exact same name also exists in the model (or when multiple curtain-wall
+    // thickness variants exist for the same base family). When used exclusively inside
+    // curtain wall cells as a single variant, keep the clean original `family_name`.
+    let mut rename_curtain_family: HashMap<String, String> = HashMap::new();
+    let mut clean_curtain_only_families: BTreeSet<String> = BTreeSet::new();
+    for (curtain_name, orig_fam) in &curtain_fam_to_orig {
+        let variant_count = curtain_variants_by_orig
+            .get(orig_fam)
+            .map_or(0, BTreeSet::len);
+        let collides_with_hosted = referenced_families.contains(orig_fam)
+            || (!referenced_project_door_types.is_empty() && orig_fam == &project_door_fam_name)
+            || (!referenced_project_window_types.is_empty() && orig_fam == &project_window_fam_name);
+        if !collides_with_hosted && variant_count == 1 && curtain_name != orig_fam {
+            rename_curtain_family.insert(curtain_name.clone(), orig_fam.clone());
+            clean_curtain_only_families.insert(orig_fam.clone());
+        }
+    }
+    if !rename_curtain_family.is_empty() {
+        for el in &mut elements_out {
+            let Some(obj) = el.as_object_mut() else {
+                continue;
+            };
+            if obj.get("kind").and_then(Value::as_str) != Some("family_instance") {
+                continue;
+            }
+            let Some(cur_fam) = obj
+                .get("family_name")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+            else {
+                continue;
+            };
+            if let Some(clean_name) = rename_curtain_family.get(&cur_fam) {
+                let clean_ref = format!("{}/{}", source_id, sanitize_key_token(clean_name));
+                let ty_name = obj
+                    .get("type_name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Default")
+                    .to_string();
+                obj.insert("family_name".to_string(), json!(clean_name));
+                obj.insert("family_ref".to_string(), json!(clean_ref));
+                obj.insert("name".to_string(), json!(format!("{} {}", clean_name, ty_name)));
+            }
+        }
+    }
+
     // 5. Build decoupled `family_definitions[]` in post-order DAG (leaves -> parents),
     //    unifying `shared == true` nested families (`Family::unify_shared` semantics).
     let mut family_defs_out: Vec<Value> = Vec::new();
@@ -7625,6 +8289,9 @@ pub fn convert_bimc_project_with_drawings(
         }
 
         for fam_name in fam_names {
+            if clean_curtain_only_families.contains(fam_name) {
+                continue;
+            }
             if !include_unused_families && !referenced_families.contains(fam_name) {
                 continue;
             }
@@ -7646,9 +8313,13 @@ pub fn convert_bimc_project_with_drawings(
             )?;
         }
 
-        for (fam_name, fam_val) in
+        for (raw_fam_name, fam_val) in
             cell_families.definitions(fams_obj, |f, t| strip_family_prefix(f, t).to_string())
         {
+            let fam_name = rename_curtain_family
+                .get(&raw_fam_name)
+                .cloned()
+                .unwrap_or(raw_fam_name);
             let def_key = format!("{}/{}", source_id, sanitize_key_token(&fam_name));
             emit_family_definition_recursive(
                 &fam_name,
@@ -7824,6 +8495,18 @@ pub fn convert_bimc_project_with_drawings(
         None
     };
 
+    // BIMCraft keeps a property line flat on its level; the site boundary runs on the terrain.
+    bimmux_geom::drape_property_lines(&mut elements_out, 1.0);
+    // ARC-244: Stamp structured `lossy` metadata on elements that underwent genuine lossy
+    // simplification during read, and emit a single grouped `BIMCRAFT_LOSSY_SUMMARY`.
+    stamp_lossy_tags_and_summary(
+        root,
+        &guid_to_name,
+        &system_types_out,
+        &mut elements_out,
+        &mut diagnostics_out,
+    );
+
     let mut ir = Map::new();
     let emit_v04 = drawings_export.is_some();
     ir.insert(
@@ -7857,8 +8540,6 @@ pub fn convert_bimc_project_with_drawings(
         ir.insert("drawings".to_string(), drw.drawings_doc);
         diagnostics_out.extend(drw.diagnostics);
     }
-    // BIMCraft keeps a property line flat on its level; the site boundary runs on the terrain.
-    bimmux_geom::drape_property_lines(&mut elements_out, 1.0);
     ir.insert("elements".to_string(), Value::Array(elements_out));
     if !diagnostics_out.is_empty() {
         ir.insert("diagnostics".to_string(), Value::Array(diagnostics_out));
@@ -7873,6 +8554,293 @@ pub fn convert_bimc_project_with_drawings(
     }
 
     Ok(ir_val)
+}
+
+const LOSSY_SIMPLIFICATION_CODES: &[&str] = &[
+    "BIMCRAFT_FORM_CURVE_TESSELLATED",
+    "BIMCRAFT_WALL_PROFILE_UNSUPPORTED",
+    "BIMCRAFT_ROOF_SLOPE_UNSUPPORTED",
+    "BIMCRAFT_FAMILY_PARAMETRIC_DROPPED",
+    "BIMCRAFT_UNSUPPORTED_FAMILY_FORM",
+    "BIMCRAFT_CURTAIN_MULLION_SHIFT",
+    "BIMCRAFT_CURTAIN_MIXED_MULLIONS",
+    "BIMCRAFT_CURTAIN_SIMPLIFIED",
+    "BIMCRAFT_RAILING_EXTRA_HOSTS_UNSUPPORTED",
+    "BIMCRAFT_RAILING_SURFACE_HOST_UNSUPPORTED",
+    "BIMCRAFT_RAILING_STAIR_HOST_APPROXIMATED",
+];
+
+fn collect_mullion_names_in_curtain_layout(
+    layout: &Value,
+    guid_to_name: &HashMap<String, String>,
+    out: &mut BTreeSet<String>,
+) {
+    let resolve = |raw: &str| -> String {
+        guid_to_name
+            .get(raw)
+            .cloned()
+            .unwrap_or_else(|| raw.to_string())
+    };
+    for grid_key in ["vertical", "horizontal"] {
+        if let Some(rows) = layout.get(grid_key).and_then(Value::as_array) {
+            for row in rows {
+                if let Some(cells) = row.as_array() {
+                    for cell in cells {
+                        if let Some(t) = cell.get("type").and_then(Value::as_str) {
+                            out.insert(resolve(t));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(borders) = layout.get("borders").and_then(Value::as_object) {
+        for side_val in borders.values() {
+            if let Some(t) = side_val.get("type").and_then(Value::as_str) {
+                out.insert(resolve(t));
+            }
+        }
+    }
+}
+
+fn stamp_lossy_tags_and_summary(
+    root: &Map<String, Value>,
+    guid_to_name: &HashMap<String, String>,
+    system_types_out: &[Value],
+    elements_out: &mut [Value],
+    diagnostics_out: &mut Vec<Value>,
+) {
+    let mut by_sync_key: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut by_bimc_id: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut by_fam_name: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut by_fam_key: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut by_curtain_wall_type: HashMap<String, Vec<usize>> = HashMap::new();
+
+    for (idx, el) in elements_out.iter().enumerate() {
+        if let Some(sk) = el.get("sync_key").and_then(Value::as_str) {
+            by_sync_key.entry(sk.to_string()).or_default().push(idx);
+        }
+        if let Some(ext) = el.get("extensions").and_then(Value::as_object) {
+            if let Some(bid) = ext.get("bimcraft_id").and_then(Value::as_str) {
+                by_bimc_id.entry(bid.to_string()).or_default().push(idx);
+            }
+            if let Some(bf) = ext.get("bimcraft_family").and_then(Value::as_str) {
+                by_fam_name.entry(bf.to_string()).or_default().push(idx);
+            }
+        }
+        if let Some(fname) = el.get("family_name").and_then(Value::as_str) {
+            by_fam_name.entry(fname.to_string()).or_default().push(idx);
+        }
+        if let Some(fref) = el.get("family_ref").and_then(Value::as_str) {
+            by_fam_key.entry(fref.to_string()).or_default().push(idx);
+        }
+        if el.get("kind").and_then(Value::as_str) == Some("wall")
+            && el.get("curtain").is_some()
+        {
+            if let Some(tn) = el.get("type_name").and_then(Value::as_str) {
+                by_curtain_wall_type
+                    .entry(tn.to_string())
+                    .or_default()
+                    .push(idx);
+            }
+        }
+    }
+
+    // Map each BIMCraft mullion type name -> set of curtain wall type names that use it.
+    let mut mullion_to_wall_types: HashMap<String, BTreeSet<String>> = HashMap::new();
+    if let Some(wtypes) = root
+        .get("types")
+        .and_then(|t| t.get("wall"))
+        .and_then(Value::as_object)
+    {
+        for (wt_name, wt_val) in wtypes {
+            if let Some(layout) = wt_val.get("curtain").filter(|v| v.is_object()) {
+                let mut mnames = BTreeSet::new();
+                collect_mullion_names_in_curtain_layout(layout, guid_to_name, &mut mnames);
+                for mn in mnames {
+                    mullion_to_wall_types
+                        .entry(mn)
+                        .or_default()
+                        .insert(wt_name.clone());
+                }
+            }
+        }
+    }
+    for st in system_types_out {
+        if st.get("kind").and_then(Value::as_str) != Some("wall") {
+            continue;
+        }
+        let Some(wt_name) = st.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        if let Some(mulls) = st
+            .get("curtain")
+            .and_then(|c| c.get("mullions"))
+            .and_then(Value::as_object)
+        {
+            for mval in mulls.values().filter_map(Value::as_str) {
+                mullion_to_wall_types
+                    .entry(mval.to_string())
+                    .or_default()
+                    .insert(wt_name.to_string());
+                if let Some((base, _)) = mval.rsplit_once(" (") {
+                    mullion_to_wall_types
+                        .entry(base.to_string())
+                        .or_default()
+                        .insert(wt_name.to_string());
+                }
+            }
+        }
+    }
+
+    let mut per_element_reasons: BTreeMap<usize, BTreeSet<String>> = BTreeMap::new();
+    let mut per_element_messages: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+
+    for diag in diagnostics_out.iter() {
+        let Some(code) = diag.get("code").and_then(Value::as_str) else {
+            continue;
+        };
+        if !LOSSY_SIMPLIFICATION_CODES.contains(&code) {
+            continue;
+        }
+        let msg = diag
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or(code)
+            .trim()
+            .to_string();
+        let metrics = diag.get("metrics").and_then(Value::as_object);
+        let mut targets: BTreeSet<usize> = BTreeSet::new();
+
+        if let Some(sk) = metrics
+            .and_then(|m| m.get("sync_key"))
+            .and_then(Value::as_str)
+            .or_else(|| diag.get("sync_key").and_then(Value::as_str))
+        {
+            if let Some(idxs) = by_sync_key.get(sk) {
+                targets.extend(idxs.iter().copied());
+            }
+        }
+        if targets.is_empty() {
+            if let Some(bid) = metrics
+                .and_then(|m| m.get("bimcraft_id"))
+                .and_then(Value::as_str)
+            {
+                if let Some(idxs) = by_bimc_id.get(bid) {
+                    targets.extend(idxs.iter().copied());
+                }
+            }
+        }
+
+        if matches!(
+            code,
+            "BIMCRAFT_FORM_CURVE_TESSELLATED"
+                | "BIMCRAFT_FAMILY_PARAMETRIC_DROPPED"
+                | "BIMCRAFT_UNSUPPORTED_FAMILY_FORM"
+        ) {
+            if let Some(fkey) = metrics
+                .and_then(|m| m.get("family_key"))
+                .and_then(Value::as_str)
+            {
+                if let Some(idxs) = by_fam_key.get(fkey) {
+                    targets.extend(idxs.iter().copied());
+                }
+            }
+            for k in ["family", "family_name"] {
+                if let Some(fname) = metrics.and_then(|m| m.get(k)).and_then(Value::as_str) {
+                    if let Some(idxs) = by_fam_name.get(fname) {
+                        targets.extend(idxs.iter().copied());
+                    }
+                }
+            }
+        } else if code == "BIMCRAFT_CURTAIN_MULLION_SHIFT" {
+            if let Some(mtypes) = metrics
+                .and_then(|m| m.get("types"))
+                .and_then(Value::as_array)
+            {
+                for mt in mtypes.iter().filter_map(Value::as_str) {
+                    if let Some(wtypes) = mullion_to_wall_types.get(mt) {
+                        for wt in wtypes {
+                            if let Some(idxs) = by_curtain_wall_type.get(wt) {
+                                targets.extend(idxs.iter().copied());
+                            }
+                        }
+                    }
+                }
+            }
+        } else if code == "BIMCRAFT_CURTAIN_MIXED_MULLIONS" {
+            if let Some(wtypes) = metrics
+                .and_then(|m| m.get("types"))
+                .and_then(Value::as_array)
+            {
+                for wt in wtypes.iter().filter_map(Value::as_str) {
+                    if let Some(idxs) = by_curtain_wall_type.get(wt) {
+                        targets.extend(idxs.iter().copied());
+                    }
+                }
+            }
+        }
+
+        for idx in targets {
+            per_element_reasons
+                .entry(idx)
+                .or_default()
+                .insert(code.to_string());
+            let msgs = per_element_messages.entry(idx).or_default();
+            if !msg.is_empty() && !msgs.contains(&msg) {
+                msgs.push(msg.clone());
+            }
+        }
+    }
+
+    if per_element_reasons.is_empty() {
+        return;
+    }
+
+    let mut counts_by_reason: BTreeMap<String, usize> = BTreeMap::new();
+    for (&idx, reasons) in &per_element_reasons {
+        for r in reasons {
+            *counts_by_reason.entry(r.clone()).or_insert(0) += 1;
+        }
+        let reasons_vec: Vec<String> = reasons.iter().cloned().collect();
+        let summary = per_element_messages
+            .get(&idx)
+            .map(|m| m.join("; "))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| reasons_vec.join(", "));
+        let lossy_obj = json!({
+            "reasons": reasons_vec,
+            "summary": summary,
+        });
+        if let Some(obj) = elements_out.get_mut(idx).and_then(Value::as_object_mut) {
+            obj.insert("lossy".to_string(), lossy_obj.clone());
+            let ext_entry = obj
+                .entry("extensions".to_string())
+                .or_insert_with(|| Value::Object(Map::new()));
+            if let Some(ext_obj) = ext_entry.as_object_mut() {
+                ext_obj.insert("lossy".to_string(), lossy_obj);
+            }
+        }
+    }
+
+    let total_simplified = per_element_reasons.len();
+    let breakdown = counts_by_reason
+        .iter()
+        .map(|(code, count)| format!("{code}: {count}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    diagnostics_out.push(json!({
+        "filter": "bimmux-bimcraft",
+        "level": "warn",
+        "code": "BIMCRAFT_LOSSY_SUMMARY",
+        "message": format!(
+            "Simplified {total_simplified} element(s) during BIMCraft -> IR conversion ({breakdown})."
+        ),
+        "metrics": {
+            "simplified_elements": total_simplified,
+            "counts_by_reason": counts_by_reason,
+        }
+    }));
 }
 
 pub(crate) fn is_roundtrip_meta_param(name: &str) -> bool {
@@ -11975,7 +12943,15 @@ fn build_bimc_forms_from_ir_def(
                         .and_then(expr_json_from_ir)
                         .unwrap_or_else(|| json!(0.0));
                     let sketch = if let Some(curves) = pf.get("curves").and_then(Value::as_array) {
-                        ir_curves_to_bimc_sketch(curves)
+                        let mut s = ir_curves_to_bimc_sketch(curves);
+                        if let Some(vloops) = pf.get("void_loops").and_then(Value::as_array) {
+                            for vl in vloops {
+                                if let Some(v_arr) = vl.as_array() {
+                                    s.extend(ir_curves_to_bimc_sketch(v_arr));
+                                }
+                            }
+                        }
+                        s
                     } else if let Some(prof) = pf.get("profile").and_then(Value::as_array) {
                         ir_profile_to_bimc_sketch(
                             prof,

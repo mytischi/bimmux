@@ -800,6 +800,16 @@ namespace Bimmux.RevitDaemon
             bool mirrored = JsonCodec.GetBool(el, "mirrored", false);
             XYZ desiredFacing = TryReadDirectionVector(b.Ctx, el, "facing");
             XYZ desiredHand = TryReadDirectionVector(b.Ctx, el, "hand");
+            // ARC-248: For hosted openings with an explicit `mirrored` flag and `facing` but no
+            // explicit `hand` vector, derive right-handed (`mirrored == false`) or left-handed
+            // (`mirrored == true`) hand so Revit mirrors ONLY when `mirrored == true`.
+            if (host != null && desiredFacing != null && desiredHand == null && el.ContainsKey("mirrored"))
+            {
+                var (hx, hy, hz) = ComputeHostedHandFromFacing(desiredFacing.X, desiredFacing.Y, mirrored);
+                var derived = new XYZ(hx, hy, hz);
+                if (derived.GetLength() > 1e-6)
+                    desiredHand = derived;
+            }
 
             // Curtain wall door/window: fills a cell of the host's grid instead of cutting a hole at a point
             if (JsonCodec.FindObject(el, "cell") != null)
@@ -1675,6 +1685,31 @@ namespace Bimmux.RevitDaemon
             {
                 return null;
             }
+        }
+
+        /// <summary>
+        /// Pure-managed hosted door/window <c>hand</c> vector derived from <c>facing</c> (ARC-248):
+        /// - Unmirrored (<c>mirrored == false</c>): right-handed <c>(facingY, -facingX, 0)</c> so
+        ///   <c>hand x facing = +Z</c> and Revit places the instance with <c>Mirrored == false</c>.
+        /// - Mirrored (<c>mirrored == true</c>): left-handed <c>(-facingY, facingX, 0)</c> so
+        ///   <c>hand x facing = -Z</c> and Revit mirrors the instance (<c>Mirrored == true</c>).
+        /// </summary>
+        internal static (double X, double Y, double Z) ComputeHostedHandFromFacing(
+            double facingX, double facingY, bool mirrored)
+        {
+            return mirrored
+                ? (-facingY, facingX, 0.0)
+                : (facingY, -facingX, 0.0);
+        }
+
+        /// <summary>
+        /// Returns true when the 2D XY frame <c>(hand, facing)</c> is right-handed
+        /// (<c>hand x facing = +Z</c>), matching an unmirrored Revit hosted family instance.
+        /// </summary>
+        internal static bool IsHostedFrameRightHanded(
+            double handX, double handY, double facingX, double facingY)
+        {
+            return (handX * facingY - handY * facingX) > 1e-9;
         }
 
         private static void ApplyFacingAndHand(FamilyInstance inst, XYZ desiredFacing, XYZ desiredHand)
