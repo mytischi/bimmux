@@ -862,12 +862,26 @@ fn arc107_warns_on_blend_sweep_revolve_and_tessellates_circle_arc_with_warn() {
     let ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
     let diags = ir["diagnostics"].as_array().unwrap();
     let warns: Vec<&Value> = diags.iter().filter(|d| d["level"] == "warn").collect();
-    // ARC-123: F_Blend is now natively supported as kind="blend" (no unsupported warning, exact frustum volume!)
+    // ARC-123: F_Blend is natively supported as kind="blend" (no unsupported warning, exact frustum volume).
+    // ARC-237: F_Circ and F_Arc are preserved losslessly as true `arc` segments in `curves` (no BIMCRAFT_FORM_CURVE_TESSELLATED).
     assert!(warns.iter().any(|w| w["message"].as_str().unwrap().contains("F_Sweep")), "diags={:?}", diags);
-    assert!(warns.iter().any(|w| w["message"].as_str().unwrap().contains("F_Circ")), "diags={:?}", diags);
-    assert!(warns.iter().any(|w| w["message"].as_str().unwrap().contains("F_Arc")), "diags={:?}", diags);
+    assert!(
+        !warns.iter().any(|w| w["code"] == "BIMCRAFT_FORM_CURVE_TESSELLATED"),
+        "standard 2D arcs and full circles must not emit BIMCRAFT_FORM_CURVE_TESSELLATED: {:?}",
+        diags
+    );
 
     let fdefs = ir["family_definitions"].as_array().unwrap();
+    let f_circ_def = fdefs.iter().find(|f| f["name"] == "F_Circ").unwrap();
+    let circ_curves = f_circ_def["parametric"]["forms"][0]["curves"].as_array().unwrap();
+    assert_eq!(circ_curves.len(), 2, "full circle must split into two 180-deg arcs");
+    assert!(circ_curves.iter().all(|c| c["type"] == "arc" && c.get("mid").is_some()));
+
+    let f_arc_def = fdefs.iter().find(|f| f["name"] == "F_Arc").unwrap();
+    let arc_curves = f_arc_def["parametric"]["forms"][0]["curves"].as_array().unwrap();
+    assert_eq!(arc_curves.len(), 2, "line + 180-deg arc must both be preserved in curves");
+    assert_eq!(arc_curves.iter().filter(|c| c["type"] == "arc").count(), 1);
+    assert!(arc_curves.iter().any(|c| c["type"] == "arc" && c.get("mid").is_some()));
     let f_blend = fdefs.iter().find(|f| f["name"] == "F_Blend").unwrap();
     let fb_forms = f_blend["parametric"]["forms"].as_array().unwrap();
     assert_eq!(fb_forms.len(), 1);
@@ -5905,25 +5919,42 @@ fn p1_door_hinge_side_consistent_across_all_four_wall_directions_and_roundtrip()
         "elements": elements
     });
 
-    // 1. bimcraft read -> verify IR `hand` points toward the true physical hinge jamb
+    // 1. bimcraft read -> ARC-248: unmirrored doors emit right-handed `hand = [facing_y, -facing_x, 0]`
+    //    aligned with `facing` (`hand x facing = +Z`, so Revit places them unmirrored), while preserving
+    //    BIMCraft hinge side in `extensions.hinge_side` ("start" / "end") and `extensions.bimcraft_flip_hand`.
     let ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
     let ir_elems = ir["elements"].as_array().unwrap();
     for (name, _s, _e, u) in walls {
-        for (flip_hand, tag, exp_sign) in [(false, "start", -1.0), (true, "end", 1.0)] {
+        for (flip_hand, tag) in [(false, "start"), (true, "end")] {
             let guid = format!("door-{name}-{tag}");
             let d = ir_elems
                 .iter()
                 .find(|el| el["extensions"]["bimcraft_guid"] == guid)
                 .expect("door exported");
+            let facing = d["facing"].as_array().unwrap();
+            let fx = facing[0].as_f64().unwrap();
+            let fy = facing[1].as_f64().unwrap();
             let hand = d["hand"].as_array().unwrap();
             let hx = hand[0].as_f64().unwrap();
             let hy = hand[1].as_f64().unwrap();
             assert!(
-                (hx - u[0] * exp_sign).abs() < 1e-6 && (hy - u[1] * exp_sign).abs() < 1e-6,
-                "wall={name} flip_hand={flip_hand}: expected hand=[{}, {}], got [{hx}, {hy}]",
-                u[0] * exp_sign,
-                u[1] * exp_sign
+                (hx - fy).abs() < 1e-6 && (hy - (-fx)).abs() < 1e-6,
+                "wall={name} flip_hand={flip_hand}: expected right-handed hand=[{fy}, {}], got [{hx}, {hy}]",
+                -fx
             );
+            assert!(
+                (hx - u[0]).abs() < 1e-6 && (hy - u[1]).abs() < 1e-6,
+                "wall={name} flip_hand={flip_hand}: unflipped facing must align hand with +u=[{}, {}], got [{hx}, {hy}]",
+                u[0],
+                u[1]
+            );
+            assert!(
+                hx * fy - hy * fx > 0.99,
+                "wall={name} flip_hand={flip_hand}: (hand, facing) must be right-handed"
+            );
+            assert_eq!(d.get("mirrored"), None, "unmirrored door must not set mirrored: true");
+            assert_eq!(d["extensions"]["hinge_side"], json!(tag));
+            assert_eq!(d["extensions"]["bimcraft_flip_hand"], json!(flip_hand));
         }
     }
 
@@ -8252,4 +8283,456 @@ fn arc234_room_bounding_roundtrip_across_walls_slabs_columns_and_base_clear() {
     // Unchanged elements stay room_bounding: false
     assert_eq!(find_bimc(&updated.project, "cl-rb-false").get("room_bounding"), Some(&json!(false)));
     assert_eq!(find_bimc(&updated.project, "rf-rb-false").get("room_bounding"), Some(&json!(false)));
+}
+
+#[test]
+fn arc237_family_sketch_preserves_cw_ccw_arcs_inner_hole_and_full_circle_without_tessellation_warn() {
+    let project = json!({
+        "uid": 23701,
+        "library": {
+            "1": { "kind": "family", "name": "Pilaster_Arc", "guid": "fam-pilaster" },
+            "2": { "kind": "family-type", "name": "Pilaster_Arc: Standard", "guid": "ft-pilaster" }
+        },
+        "families": {
+            "Pilaster_Arc": {
+                "category": "generic",
+                "types": { "Standard": {} },
+                "forms": [
+                    {
+                        // Outer loop with both CCW (+180) and CW (-180) arcs + inner circular hole
+                        "host": { "plane": "9e3c0a10-1f0b-4d8c-8a5e-0000000000a1" },
+                        "sketch": [
+                            { "start": [0.0, 0.0], "end": [400.0, 0.0] },
+                            { "start": [400.0, 0.0], "end": [400.0, 200.0], "turn": 180.0 },
+                            { "start": [400.0, 200.0], "end": [260.0, 200.0] },
+                            { "start": [260.0, 200.0], "end": [140.0, 200.0], "turn": -180.0 },
+                            { "start": [140.0, 200.0], "end": [0.0, 200.0] },
+                            { "start": [0.0, 200.0], "end": [0.0, 0.0] },
+                            { "centre": [200.0, 70.0], "radius": 35.0 }
+                        ],
+                        "from": 0.0,
+                        "to": 2500.0
+                    },
+                    {
+                        // Standalone full circle medallion
+                        "host": { "plane": "9e3c0a10-1f0b-4d8c-8a5e-0000000000a1" },
+                        "sketch": [
+                            { "centre": [800.0, 100.0], "radius": 100.0 }
+                        ],
+                        "from": 0.0,
+                        "to": 500.0
+                    }
+                ]
+            }
+        },
+        "elements": {
+            "1": { "guid": "lvl-1", "category": "level", "name": "Level 1", "elevation": 0.0 },
+            "2": {
+                "guid": "comp-pilaster-1",
+                "category": "component",
+                "family": "fam-pilaster",
+                "type": "ft-pilaster",
+                "level": "lvl-1",
+                "at": [0.0, 0.0]
+            }
+        }
+    });
+
+    let mut ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+    validate_and_enrich_ir(&mut ir).expect("ARC-237 IR must validate against schema v0.3");
+    let mut ir_v04 = ir.clone();
+    ir_v04["schema_version"] = json!("0.4");
+    validate_and_enrich_ir(&mut ir_v04).expect("ARC-237 IR must validate against schema v0.4");
+
+    // No BIMCRAFT_FORM_CURVE_TESSELLATED or BIMCRAFT_LOSSY_SUMMARY for lossless 2D arcs & circles
+    let diags = ir.get("diagnostics").and_then(Value::as_array).cloned().unwrap_or_default();
+    assert!(
+        !diags.iter().any(|d| d["code"] == "BIMCRAFT_FORM_CURVE_TESSELLATED"),
+        "lossless circular arcs/circles must not emit BIMCRAFT_FORM_CURVE_TESSELLATED: {diags:?}"
+    );
+    assert!(
+        !diags.iter().any(|d| d["code"] == "BIMCRAFT_LOSSY_SUMMARY"),
+        "clean arc family must not emit BIMCRAFT_LOSSY_SUMMARY: {diags:?}"
+    );
+    let comp_el = ir["elements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["extensions"]["bimcraft_guid"] == "comp-pilaster-1")
+        .unwrap();
+    assert!(comp_el.get("lossy").is_none(), "lossless arc family instance must not be tagged lossy");
+
+    let fdef = ir["family_definitions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["name"] == "Pilaster_Arc")
+        .unwrap();
+    let forms = fdef["parametric"]["forms"].as_array().unwrap();
+    assert_eq!(forms.len(), 2);
+
+    // Form 0: outer loop (4 lines + 1 CCW arc + 1 CW arc) + 1 inner void_loop (2x 180-deg arcs)
+    let f0 = &forms[0];
+    let f0_curves = f0["curves"].as_array().expect("form 0 must preserve curves");
+    assert_eq!(f0_curves.len(), 6);
+    let f0_arcs: Vec<&Value> = f0_curves.iter().filter(|c| c["type"] == "arc").collect();
+    assert_eq!(f0_arcs.len(), 2, "outer loop must preserve both CCW and CW arcs");
+    assert!(f0_arcs.iter().all(|a| a.get("start").is_some() && a.get("mid").is_some() && a.get("end").is_some()));
+    let turns: Vec<f64> = f0_arcs
+        .iter()
+        .filter_map(|a| a["turn_deg"].as_str().and_then(|s| s.parse::<f64>().ok()).or_else(|| a["turn_deg"].as_f64()))
+        .collect();
+    assert!(turns.iter().any(|&t| t > 179.0), "expected CCW +180 arc, got {turns:?}");
+    assert!(turns.iter().any(|&t| t < -179.0), "expected CW -180 arc, got {turns:?}");
+
+    let f0_voids = f0["void_loops"].as_array().expect("form 0 must preserve circular hole in void_loops");
+    assert_eq!(f0_voids.len(), 1);
+    let hole_loop = f0_voids[0].as_array().unwrap();
+    assert_eq!(hole_loop.len(), 2, "circular hole must split into two 180-deg arcs");
+    for seg in hole_loop {
+        assert_eq!(seg["type"], "arc");
+        assert!(seg.get("mid").is_some());
+        assert_ne!(seg["start"], seg["end"], "split circle arcs must have distinct start/end");
+    }
+
+    // Tessellated profile, holes, and fallback_mesh remain intact with accurate volume
+    assert!(f0["profile"].as_array().unwrap().len() >= 10);
+    assert_eq!(f0["holes"].as_array().unwrap().len(), 1);
+    let expected_area = 400.0 * 200.0
+        + 0.5 * std::f64::consts::PI * 100.0 * 100.0
+        - 0.5 * std::f64::consts::PI * 60.0 * 60.0
+        - std::f64::consts::PI * 35.0 * 35.0;
+    let expected_vol0 = expected_area * 2500.0;
+    let got_vol0 = signed_mesh_volume(&f0["fallback_mesh"]);
+    assert!(
+        ((got_vol0 - expected_vol0) / expected_vol0).abs() < 0.03,
+        "form 0 volume mismatch: got {got_vol0}, expected {expected_vol0}"
+    );
+
+    // Form 1: standalone full circle split into two 180-deg arcs
+    let f1 = &forms[1];
+    let f1_curves = f1["curves"].as_array().expect("form 1 full circle must preserve curves");
+    assert_eq!(f1_curves.len(), 2);
+    assert!(f1_curves.iter().all(|c| c["type"] == "arc" && c.get("mid").is_some() && c["start"] != c["end"]));
+    let expected_vol1 = std::f64::consts::PI * 100.0 * 100.0 * 500.0;
+    let got_vol1 = signed_mesh_volume(&f1["fallback_mesh"]);
+    assert!(
+        ((got_vol1 - expected_vol1) / expected_vol1).abs() < 0.03,
+        "form 1 circle volume mismatch: got {got_vol1}, expected {expected_vol1}"
+    );
+
+    // Round-trip write preserves outer arcs + inner hole arcs back into BIMCraft sketch
+    let written = convert_ir_to_bimc_project_with_diagnostics(&ir, None, None).unwrap();
+    let rt_forms = written.project["families"]["Pilaster_Arc"]["forms"].as_array().unwrap();
+    assert_eq!(rt_forms.len(), 2);
+    let rt_f0_sketch = rt_forms[0]["sketch"].as_array().unwrap();
+    // 6 outer segments + 2 inner hole arc segments = 8 segments with 4 arcs total
+    assert_eq!(rt_f0_sketch.len(), 8);
+    assert_eq!(
+        rt_f0_sketch.iter().filter(|s| s.get("turn").is_some()).count(),
+        4
+    );
+}
+
+#[test]
+fn arc248_hosted_door_window_right_handed_hand_explicit_mirrored_and_conditional_curtain_suffix() {
+    let door_fam = json!({
+        "category": "door",
+        "parameters": [
+            { "name": "Width", "kind": "length", "value": 900.0 },
+            { "name": "Height", "kind": "length", "value": 2100.0 }
+        ],
+        "types": { "Standard": { "Width": 900.0, "Height": 2100.0 } },
+        "forms": [{
+            "host": { "plane": "9e3c0a10-1f0b-4d8c-8a5e-0000000000a1" },
+            "sketch": [
+                { "start": ["-Width/2", -25.0], "end": ["Width/2", -25.0] },
+                { "start": ["Width/2", -25.0], "end": ["Width/2", 25.0] },
+                { "start": ["Width/2", 25.0], "end": ["-Width/2", 25.0] },
+                { "start": ["-Width/2", 25.0], "end": ["-Width/2", -25.0] }
+            ],
+            "from": 0.0,
+            "to": "Height"
+        }]
+    });
+
+    let project = json!({
+        "uid": 24801,
+        "types": {
+            "mullion": { "M50": { "profile": { "kind": "rectangular", "width": 50.0, "depth": 120.0 } } },
+            "curtain_panel": { "Glazed": { "thickness": 24.0 } },
+            "wall": {
+                "Wall_200": { "thickness": 200.0 },
+                "CW_Grid": {
+                    "thickness": 120.0,
+                    "curtain": {
+                        "columns": { "segments": [1000.0, 1000.0, 1000.0] },
+                        "rows": { "segments": [2400.0] },
+                        "panels": [["Glazed", "Glazed", "Glazed"]],
+                        "vertical": [[{ "type": "M50" }, { "type": "M50" }, { "type": "M50" }]],
+                        "horizontal": [[{ "type": "M50" }, { "type": "M50" }, { "type": "M50" }]],
+                        "borders": {
+                            "left": { "type": "M50" }, "right": { "type": "M50" },
+                            "bottom": { "type": "M50" }, "top": { "type": "M50" }
+                        }
+                    }
+                }
+            }
+        },
+        "library": {
+            "1": { "kind": "type:wall", "name": "Wall_200", "guid": "wt-solid" },
+            "2": { "kind": "type:wall", "name": "CW_Grid", "guid": "wt-cw" },
+            "3": { "kind": "family", "name": "Door_Single", "guid": "fam-dual" },
+            "4": { "kind": "family-type", "name": "Door_Single: Standard", "guid": "ft-dual" },
+            "5": { "kind": "family", "name": "Door_Curtain", "guid": "fam-cw-only" },
+            "6": { "kind": "family-type", "name": "Door_Curtain: Standard", "guid": "ft-cw-only" }
+        },
+        "families": {
+            "Door_Single": door_fam.clone(),
+            "Door_Curtain": door_fam
+        },
+        "elements": {
+            "1": { "guid": "lvl-1", "category": "level", "name": "Level 1", "elevation": 0.0 },
+            "2": {
+                "guid": "w-solid", "category": "wall", "type": "wt-solid", "level": "lvl-1",
+                "start": [0.0, 0.0], "end": [8000.0, 0.0], "height": 3000.0
+            },
+            "3": {
+                "guid": "w-cw", "category": "wall", "type": "wt-cw", "level": "lvl-1",
+                "start": [0.0, 4000.0], "end": [3000.0, 4000.0], "height": 2400.0,
+                "curtain": { "openings": [[0, 0], [2, 0]] }
+            },
+            // Unmirrored, flip_facing=false, flip_hand=false -> facing=[0,1,0], hand=[1,0,0]
+            "4": {
+                "guid": "d-normal", "category": "door", "family": "fam-dual", "type": "ft-dual",
+                "host": "w-solid", "offset": 1500.0, "sill": 0.0, "flip_facing": false, "flip_hand": false
+            },
+            // Unmirrored, flip_facing=true, flip_hand=false -> facing=[0,-1,0], hand=[-1,0,0] (180 deg rotation, right-handed)
+            "5": {
+                "guid": "d-flip-face", "category": "door", "family": "fam-dual", "type": "ft-dual",
+                "host": "w-solid", "offset": 3500.0, "sill": 0.0, "flip_facing": true, "flip_hand": false
+            },
+            // Explicitly mirrored=true, flip_facing=false -> facing=[0,1,0], hand=[-1,0,0] (left-handed), mirrored=true
+            "6": {
+                "guid": "d-mirrored", "category": "door", "family": "fam-dual", "type": "ft-dual",
+                "host": "w-solid", "offset": 5500.0, "sill": 0.0, "flip_facing": false, "flip_hand": true, "mirrored": true
+            },
+            // Curtain cell using Door_Single (ALSO used in solid wall!) -> must get "Door_Single (curtain)"
+            "7": {
+                "guid": "d-cw-dual", "category": "door", "family": "fam-dual", "type": "ft-dual",
+                "host": "w-cw", "cell": { "column": 0, "row": 0 }, "flip_facing": false, "flip_hand": false
+            },
+            // Curtain cell using Door_Curtain (used ONLY in curtain wall!) -> must keep clean "Door_Curtain"
+            "8": {
+                "guid": "d-cw-only", "category": "door", "family": "fam-cw-only", "type": "ft-cw-only",
+                "host": "w-cw", "cell": { "column": 2, "row": 0 }, "flip_facing": false, "flip_hand": true
+            }
+        }
+    });
+
+    let mut ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+    validate_and_enrich_ir(&mut ir).expect("ARC-248 IR must validate");
+    let els = ir["elements"].as_array().unwrap();
+    let by_guid = |g: &str| els.iter().find(|e| e["extensions"]["bimcraft_guid"] == g).unwrap();
+
+    // 1. Unmirrored normal door: right-handed hand=[1,0,0], facing=[0,1,0], hinge_side="start"
+    let d_norm = by_guid("d-normal");
+    assert_eq!(d_norm["facing"], json!([0.0, 1.0, 0.0]));
+    assert_eq!(d_norm["hand"], json!([1.0, 0.0, 0.0]));
+    assert!(d_norm.get("mirrored").is_none());
+    assert_eq!(d_norm["extensions"]["hinge_side"], json!("start"));
+
+    // 2. Unmirrored flip_facing=true door: right-handed hand=[-1,0,0], facing=[0,-1,0] (hand x facing = +1)
+    let d_ff = by_guid("d-flip-face");
+    assert_eq!(d_ff["facing"], json!([0.0, -1.0, 0.0]));
+    assert_eq!(d_ff["hand"], json!([-1.0, 0.0, 0.0]));
+    assert!(d_ff.get("mirrored").is_none());
+    assert_eq!(d_ff["extensions"]["hinge_side"], json!("start"));
+
+    // 3. Explicitly mirrored=true door: left-handed hand=[-1,0,0], facing=[0,1,0], mirrored=true
+    let d_mir = by_guid("d-mirrored");
+    assert_eq!(d_mir["facing"], json!([0.0, 1.0, 0.0]));
+    assert_eq!(d_mir["hand"], json!([-1.0, 0.0, 0.0]));
+    assert_eq!(d_mir["mirrored"], json!(true));
+    assert_eq!(d_mir["extensions"]["hinge_side"], json!("end"));
+
+    // 4. Conditional "(curtain)" suffix:
+    //    - Door_Single is used in both solid wall and curtain wall -> curtain cell gets "Door_Single (curtain)"
+    //    - Door_Curtain is used exclusively in curtain wall -> keeps clean "Door_Curtain" without "(curtain)"
+    assert_eq!(d_norm["family_name"], json!("Door_Single"));
+    let d_cw_dual = by_guid("d-cw-dual");
+    assert_eq!(d_cw_dual["family_name"], json!("Door_Single (curtain)"));
+    let d_cw_only = by_guid("d-cw-only");
+    assert_eq!(d_cw_only["family_name"], json!("Door_Curtain"));
+    assert_eq!(d_cw_only["extensions"]["hinge_side"], json!("end"));
+    assert_eq!(d_cw_only["facing"], json!([0.0, 1.0, 0.0]));
+    assert_eq!(d_cw_only["hand"], json!([1.0, 0.0, 0.0]));
+
+    let fdefs = ir["family_definitions"].as_array().unwrap();
+    assert!(fdefs.iter().any(|f| f["name"] == "Door_Single" && f["hosting"] == "wall_opening"));
+    assert!(fdefs.iter().any(|f| f["name"] == "Door_Single (curtain)" && f["hosting"] == "curtain_panel"));
+    assert!(fdefs.iter().any(|f| f["name"] == "Door_Curtain" && f["hosting"] == "curtain_panel"));
+    assert!(
+        !fdefs.iter().any(|f| f["name"] == "Door_Curtain (curtain)"),
+        "curtain-only family must not get unnecessary '(curtain)' suffix"
+    );
+}
+
+#[test]
+fn arc244_lossy_tags_and_grouped_summary_diagnostic_schema_valid() {
+    let project = json!({
+        "uid": 24401,
+        "types": {
+            "mullion": {
+                "M_Shifted": {
+                    "profile": { "kind": "rectangular", "width": 50.0, "depth": 120.0 },
+                    "offset_x": 15.0
+                }
+            },
+            "curtain_panel": { "Glazed": { "thickness": 24.0 } },
+            "wall": {
+                "Wall_200": { "thickness": 200.0 },
+                "CW_Shifted": {
+                    "thickness": 120.0,
+                    "curtain": {
+                        "columns": { "segments": [1500.0, 1500.0] },
+                        "rows": { "segments": [3000.0] },
+                        "panels": [["Glazed", "Glazed"]],
+                        "vertical": [[{ "type": "M_Shifted" }, { "type": "M_Shifted" }]],
+                        "horizontal": [[{ "type": "M_Shifted" }, { "type": "M_Shifted" }]],
+                        "borders": {
+                            "left": { "type": "M_Shifted" }, "right": { "type": "M_Shifted" },
+                            "bottom": { "type": "M_Shifted" }, "top": { "type": "M_Shifted" }
+                        }
+                    }
+                }
+            },
+            "roof": { "Roof_250": { "thickness": 250.0 } }
+        },
+        "library": {
+            "1": { "kind": "type:wall", "name": "Wall_200", "guid": "wt-200" },
+            "2": { "kind": "type:wall", "name": "CW_Shifted", "guid": "wt-cw" },
+            "3": { "kind": "type:roof", "name": "Roof_250", "guid": "rt-250" },
+            "4": { "kind": "family", "name": "F_Ellipse", "guid": "fam-ell" },
+            "5": { "kind": "family-type", "name": "F_Ellipse: A", "guid": "ft-ell" },
+            "6": { "kind": "family", "name": "F_Sweep_Dropped", "guid": "fam-sw" },
+            "7": { "kind": "family-type", "name": "F_Sweep_Dropped: A", "guid": "ft-sw" }
+        },
+        "families": {
+            // Elliptical arc in polygon_extrusion -> genuinely tessellated (BIMCRAFT_FORM_CURVE_TESSELLATED)
+            "F_Ellipse": {
+                "category": "generic",
+                "types": { "A": {} },
+                "forms": [{
+                    "host": { "plane": "9e3c0a10-1f0b-4d8c-8a5e-0000000000a1" },
+                    "sketch": [{ "centre": [0.0, 0.0], "rx": 200.0, "ry": 100.0, "start_deg": 0.0, "end_deg": 360.0 }],
+                    "from": 0.0,
+                    "to": 500.0
+                }]
+            },
+            // Unsupported sweep -> BIMCRAFT_FAMILY_PARAMETRIC_DROPPED + BIMCRAFT_UNSUPPORTED_FAMILY_FORM
+            "F_Sweep_Dropped": {
+                "category": "generic",
+                "types": { "A": {} },
+                "forms": [{
+                    "host": { "plane": "9e3c0a10-1f0b-4d8c-8a5e-0000000000a1" },
+                    "sketch": [{ "start": [0.0, 0.0], "end": [400.0, 0.0] }],
+                    "sweep": { "profile": [{ "start": [-20.0, -20.0], "end": [20.0, -20.0] }] },
+                    "from": 0.0,
+                    "to": 0.0
+                }]
+            }
+        },
+        "elements": {
+            "1": { "guid": "lvl-1", "category": "level", "name": "Level 1", "elevation": 0.0 },
+            // Clean plain wall -> must NOT be tagged lossy
+            "2": {
+                "guid": "w-clean", "category": "wall", "type": "wt-200", "level": "lvl-1",
+                "start": [0.0, 0.0], "end": [4000.0, 0.0], "height": 3000.0
+            },
+            // Curved wall with profile -> BIMCRAFT_WALL_PROFILE_UNSUPPORTED
+            "3": {
+                "guid": "w-bad-prof", "category": "wall", "type": "wt-200", "level": "lvl-1",
+                "start": [0.0, 3000.0], "end": [4000.0, 3000.0], "arc": 45.0, "height": 3000.0,
+                "profile": { "loops": [[[0.0, 0.0], [4000.0, 0.0], [4000.0, 3000.0], [0.0, 2000.0]]] }
+            },
+            // Curtain wall using shifted mullion -> BIMCRAFT_CURTAIN_MULLION_SHIFT
+            "4": {
+                "guid": "w-cw-shift", "category": "wall", "type": "wt-cw", "level": "lvl-1",
+                "start": [0.0, 6000.0], "end": [3000.0, 6000.0], "height": 3000.0
+            },
+            // Roof with courtyard -> BIMCRAFT_ROOF_SLOPE_UNSUPPORTED
+            "5": {
+                "guid": "rf-bad", "category": "roof", "type": "rt-250", "level": "lvl-1",
+                "offset": 3000.0,
+                "boundary": [[0.0, 0.0], [6000.0, 0.0], [6000.0, 6000.0], [0.0, 6000.0]],
+                "slope": 25.0,
+                "courtyards": [[[2000.0, 2000.0], [4000.0, 2000.0], [4000.0, 4000.0], [2000.0, 4000.0]]]
+            },
+            // Component referencing F_Ellipse -> BIMCRAFT_FORM_CURVE_TESSELLATED
+            "6": {
+                "guid": "c-ell", "category": "component", "family": "fam-ell", "type": "ft-ell",
+                "level": "lvl-1", "at": [1000.0, 1000.0]
+            },
+            // Component referencing F_Sweep_Dropped -> BIMCRAFT_FAMILY_PARAMETRIC_DROPPED
+            "7": {
+                "guid": "c-sw", "category": "component", "family": "fam-sw", "type": "ft-sw",
+                "level": "lvl-1", "at": [2000.0, 1000.0]
+            }
+        }
+    });
+
+    let mut ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+    validate_and_enrich_ir(&mut ir).expect("ARC-244 IR must validate against v0.3 schema");
+    let mut ir_v04 = ir.clone();
+    ir_v04["schema_version"] = json!("0.4");
+    validate_and_enrich_ir(&mut ir_v04).expect("ARC-244 IR must validate against v0.4 schema");
+
+    let els = ir["elements"].as_array().unwrap();
+    let by_guid = |g: &str| els.iter().find(|e| e["extensions"]["bimcraft_guid"] == g).unwrap();
+
+    // Clean wall must NOT carry lossy tag
+    assert!(by_guid("w-clean").get("lossy").is_none());
+    assert!(by_guid("w-clean")["extensions"].get("lossy").is_none());
+
+    // Every simplified element carries both top-level `lossy` and `extensions.lossy`
+    let assert_lossy = |guid: &str, expected_code: &str| {
+        let el = by_guid(guid);
+        let top_lossy = el.get("lossy").unwrap_or_else(|| panic!("{guid} missing top-level lossy"));
+        let ext_lossy = el["extensions"]
+            .get("lossy")
+            .unwrap_or_else(|| panic!("{guid} missing extensions.lossy"));
+        assert_eq!(top_lossy, ext_lossy);
+        let reasons = top_lossy["reasons"].as_array().unwrap();
+        assert!(
+            reasons.iter().any(|r| r == expected_code),
+            "{guid} expected reason {expected_code}, got {reasons:?}"
+        );
+        assert!(
+            !top_lossy["summary"].as_str().unwrap_or("").is_empty(),
+            "{guid} lossy summary must be non-empty"
+        );
+    };
+
+    assert_lossy("w-bad-prof", "BIMCRAFT_WALL_PROFILE_UNSUPPORTED");
+    assert_lossy("w-cw-shift", "BIMCRAFT_CURTAIN_MULLION_SHIFT");
+    assert_lossy("rf-bad", "BIMCRAFT_ROOF_SLOPE_UNSUPPORTED");
+    assert_lossy("c-ell", "BIMCRAFT_FORM_CURVE_TESSELLATED");
+    assert_lossy("c-sw", "BIMCRAFT_FAMILY_PARAMETRIC_DROPPED");
+
+    // Exactly one grouped BIMCRAFT_LOSSY_SUMMARY diagnostic with exact counts
+    let diags = ir["diagnostics"].as_array().unwrap();
+    let summaries: Vec<&Value> = diags
+        .iter()
+        .filter(|d| d["code"] == "BIMCRAFT_LOSSY_SUMMARY")
+        .collect();
+    assert_eq!(summaries.len(), 1, "must emit exactly one BIMCRAFT_LOSSY_SUMMARY");
+    let metrics = &summaries[0]["metrics"];
+    assert_eq!(metrics["simplified_elements"], json!(5));
+    let counts = metrics["counts_by_reason"].as_object().unwrap();
+    assert_eq!(counts["BIMCRAFT_WALL_PROFILE_UNSUPPORTED"], json!(1));
+    assert_eq!(counts["BIMCRAFT_CURTAIN_MULLION_SHIFT"], json!(1));
+    assert_eq!(counts["BIMCRAFT_ROOF_SLOPE_UNSUPPORTED"], json!(1));
+    assert_eq!(counts["BIMCRAFT_FORM_CURVE_TESSELLATED"], json!(1));
+    assert_eq!(counts["BIMCRAFT_FAMILY_PARAMETRIC_DROPPED"], json!(1));
 }
