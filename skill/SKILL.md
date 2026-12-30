@@ -157,8 +157,10 @@ Shared parameters (`--shared-params`) and project information (`project_info`):
 - Top-level `project_info.parameters` writes project-level parameters to Revit `ProjectInformation` (skipped with `--only`). `pull` always writes `project_info`: before you apply a pulled IR to another document, remove `project_info` from it, or it overwrites the project name, number, client, and address there.
 - Bare numbers: lengths use the document `units`, areas are m2, volumes are m3, angles are degrees. IR files pulled by version 0.8.7 or older hold angle parameters as bare radians: pull them again before you apply them.
 
-Levels, grids, and Project Base Point:
+Levels, grids, Copy/Monitor protection, and Project Base Point:
 - An untracked level or grid with the same name is adopted. A level tracked under another `sync_key` of the same `source.id` with the same name and elevation is adopted and re-keyed cleanly (`LEVEL_NAME_CONFLICT` stays for other sources or different elevations). `--prune` never deletes an element adopted or updated under a new key in the same run (including across batched apply parts and resume).
+- Copy/Monitored Revit levels are protected automatically: when an incoming IR `level` differs by more than 0.5 mm from a monitored Revit level, `plan` emits `MONITORED_LEVEL_PROTECTED` and `apply` skips moving the level's elevation.
+- Pass `--keep-existing-levels` on `plan` and `apply` to keep all existing Revit level elevations untouched (monitored and unmonitored) and automatically compensate per-level Z deltas into dependent wall (`base_offset`, `top_offset`), floor/ceiling/roof (`offset`), column (`base_offset`, `top_offset`), and hosted door/window (`sill_height`) offsets while reporting `kept_levels` deltas in the summary.
 - When the document's Project Base Point has a non-zero shift or rotation, `plan` and `apply` warn with `PROJECT_BASE_POINT_SHIFTED` and name the input IR's `origin` (`internal` vs `project_base`). `plan` also warns with `LEVEL_ELEVATION_CONSTANT_SHIFT` when IR levels differ from same-named Revit levels by a constant value. Zero shift produces no extra messages.
 
 `--prune` never deletes loaded families or native Revit elements adopted into bimmux (`origin_owner = adopted_native`): adopted native elements missing from the file are kept and reported with a `PRUNE_SKIPPED_ADOPTED_NATIVE` warning (elements adopted before ownership tracking was added have no owner record and can still be deleted). Without `--only`, `--prune` deletes every other tracked element of the same `source.id` that is missing from the file: **never use `--prune` without `--only` on a partial IR** (one floor, a few changed elements).
@@ -173,6 +175,17 @@ Native family protection (`--families`) and lossy simplification gate (`--allow-
   ```powershell
   bimmux --target 2026 --doc MyModel plan model.ir.json --families existing
   bimmux --target 2026 --doc MyModel apply model.ir.json --families existing --allow-lossy
+  ```
+
+Diff-only sync against existing Revit models (`--baseline`, `--delete-keys`, `--keep-existing-levels`):
+- Pull a snapshot of the existing Revit model (`bimmux pull --out baseline.ir.json`) and pass `--baseline baseline.ir.json` to `plan` and `apply`:
+  - Matches incoming elements against the baseline in priority order (`revit.unique_id` -> `revit.element_id` -> `sync_key` -> spatial + semantic type signature within 10 mm) and classifies them as `unchanged`, `changed`, `added`, or `removed`.
+  - `unchanged` elements are skipped completely without touching Revit or writing ExtensibleStorage.
+  - `changed` elements adopt their matched Revit element in place (preserving tags, dimensions, and rooms), update only changed fields (fast parameter-only updates when geometry is untouched), and preserve omitted or lossy-simplified fields (`curtain.panels`, `curtain.mullion_types`, `parameters`, `workset`).
+  - `removed` baseline elements are reported in `plan` (`baseline_diff`) and are never deleted unless their `sync_key` or `unique_id` is explicitly passed in `--delete-keys <KEY>` (repeatable or comma-separated).
+  ```powershell
+  bimmux --target 2026 --doc MyModel plan model.ir.json --baseline baseline.ir.json --keep-existing-levels
+  bimmux --target 2026 --doc MyModel apply model.ir.json --baseline baseline.ir.json --keep-existing-levels --delete-keys wall/old_1
   ```
 
 **Storefronts with doors.** Model a storefront as a curtain wall and put each door in a cell of its grid, not as one big family:

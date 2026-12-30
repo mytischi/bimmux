@@ -142,6 +142,18 @@ pub enum Commands {
         /// Policy for existing unowned native Revit families: existing (reuse as-is, default), new (block on collision), or replace (explicitly overwrite)
         #[arg(long, value_enum, default_value_t = FamilyPolicy::Existing)]
         families: FamilyPolicy,
+
+        /// Optional baseline Scene/BIM IR file (e.g. from `bimmux pull`) for diff-only sync planning
+        #[arg(long)]
+        baseline: Option<PathBuf>,
+
+        /// Explicit opt-in sync_key or Revit UniqueId values (repeatable or comma-separated) authorized for deletion against --baseline
+        #[arg(long = "delete-keys")]
+        delete_keys: Vec<String>,
+
+        /// Keep existing Revit level elevations untouched and compensate Z deltas into dependent element offsets
+        #[arg(long)]
+        keep_existing_levels: bool,
     },
 
     /// Idempotently apply Scene/BIM IR to the active Revit document
@@ -201,6 +213,18 @@ pub enum Commands {
         /// Allow applying IR elements marked as lossy/simplified (blocked before any Revit write by default)
         #[arg(long)]
         allow_lossy: bool,
+
+        /// Optional baseline Scene/BIM IR file (e.g. from `bimmux pull`) for diff-only sync against an existing Revit model
+        #[arg(long)]
+        baseline: Option<PathBuf>,
+
+        /// Explicit opt-in sync_key or Revit UniqueId values (repeatable or comma-separated) authorized for deletion against --baseline
+        #[arg(long = "delete-keys")]
+        delete_keys: Vec<String>,
+
+        /// Keep existing Revit level elevations untouched and compensate Z deltas into dependent element offsets
+        #[arg(long)]
+        keep_existing_levels: bool,
     },
 
     /// Verify live Revit geometry, volumes, materials, presence, and (--drawings) 2D drawing QA against Revit (read-only)

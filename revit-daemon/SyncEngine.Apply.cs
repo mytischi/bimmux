@@ -27,8 +27,13 @@ namespace Bimmux.RevitDaemon
             string sharedParamsPath = null,
             bool bisectOnRollback = false,
             string familyPolicy = NativeFamilyPolicyHelper.PolicyExisting,
-            bool allowLossy = false)
+            bool allowLossy = false,
+            Dictionary<string, object> baselineIr = null,
+            IList<string> explicitDeleteKeys = null,
+            bool keepExistingLevels = false)
         {
+            using (BimBuilder.EnterKeepExistingLevelsScope(keepExistingLevels))
+            {
             batch ??= new ApplyBatch(0, null);
             ValidateSchemaVersion(ir);
             string normalizedFamilyPolicy = NativeFamilyPolicyHelper.NormalizePolicyOrThrow(familyPolicy);
@@ -41,6 +46,7 @@ namespace Bimmux.RevitDaemon
             var sourceId = JsonCodec.GetString(sourceObj, "id", "default") ?? "default";
 
             var ctx = new CoordContext(doc, ir);
+            double applyUnitsToMm = ctx.ToFeet(1.0) * 304.8;
             var basePointInfoApply = PipeServer.ReadProjectBasePointInfo(doc);
             if (batch.NextIndex == 0)
             {
@@ -52,9 +58,100 @@ namespace Bimmux.RevitDaemon
             if (batch.NextIndex == 0)
                 ValidateOnlyPatternsAgainstTracked(unmatchedIrOnlyPatterns, tracked, sourceId);
 
+            // ARC-249: Compute per-level elevation deltas and compensate dependent element offsets when --keep-existing-levels is active
+            LevelCompensationResult levelCompensationApply = null;
+            if (keepExistingLevels)
+            {
+                var revitElevMmByName = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+                var revitElevMmBySyncKey = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+                var monitoredByName = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+                foreach (var lvl in new FilteredElementCollector(doc).OfClass(typeof(Level)).Cast<Level>())
+                {
+                    double elevMm = lvl.ProjectElevation * 304.8;
+                    bool isMon = BimBuilder.IsMonitoredLevel(lvl, out _);
+                    if (!string.IsNullOrEmpty(lvl.Name) && !revitElevMmByName.ContainsKey(lvl.Name))
+                    {
+                        revitElevMmByName[lvl.Name] = elevMm;
+                        monitoredByName[lvl.Name] = isMon;
+                    }
+                }
+                foreach (var kv in tracked)
+                {
+                    if (kv.Value?.Element is Level trLvl && trLvl.IsValidObject)
+                        revitElevMmBySyncKey[kv.Key] = trLvl.ProjectElevation * 304.8;
+                }
+                var levelDeltasMm = BaselineDiffHelper.ComputeLevelDeltasMm(
+                    elements,
+                    revitElevMmByName,
+                    revitElevMmBySyncKey,
+                    monitoredByName,
+                    applyUnitsToMm,
+                    ctx.OriginFeet.Z * 304.8,
+                    out var deltaInfos);
+                levelCompensationApply = BaselineDiffHelper.CompensateLevelDeltas(
+                    elements,
+                    levelDeltasMm,
+                    applyUnitsToMm,
+                    deltaInfos);
+                elements = levelCompensationApply.CompensatedElements;
+            }
+
+            // ARC-243: Optional baseline diff (4-tier matching, skip unchanged, protect omitted/lossy fields, gate deletions)
+            BaselineDiffResult baselineDiff = null;
+            if (baselineIr != null)
+            {
+                var baselineElements = ExtractElements(baselineIr);
+                double baselineUnitsToMm = BaselineDiffHelper.UnitsToMm(JsonCodec.GetString(baselineIr, "units", "mm"));
+                baselineDiff = BaselineDiffHelper.ComputeDiff(
+                    elements,
+                    baselineElements,
+                    explicitDeleteKeys,
+                    incomingUnitsToMm: applyUnitsToMm,
+                    baselineUnitsToMm: baselineUnitsToMm,
+                    applyAnnotations: applyAnnotations,
+                    keepExistingLevels: keepExistingLevels);
+                if (batch.NextIndex == 0)
+                {
+                    foreach (var bw in baselineDiff.Warnings)
+                        warnings.Add(bw);
+                }
+            }
+
             var results = new List<object>();
             var seenKeys = new HashSet<string>(StringComparer.Ordinal);
             var seenElementIds = new HashSet<long>(batch.ProtectedElementIds);
+            if (baselineDiff != null)
+            {
+                foreach (var unch in baselineDiff.Unchanged)
+                {
+                    var liveUnch = TryResolveBaselineRevitElement(doc, unch.BaselineUniqueId, unch.BaselineElementId, unch.SyncKey, tracked, unch.BaselineSyncKey);
+                    if (liveUnch != null)
+                    {
+                        seenElementIds.Add(liveUnch.Id.Value);
+                        batch.ProtectElementId(liveUnch.Id.Value);
+                    }
+                    else if (unch.BaselineElementId.HasValue && unch.BaselineElementId.Value > 0)
+                    {
+                        seenElementIds.Add(unch.BaselineElementId.Value);
+                        batch.ProtectElementId(unch.BaselineElementId.Value);
+                    }
+                }
+                foreach (var rem in baselineDiff.Removed)
+                {
+                    if (rem.WillDelete) continue;
+                    var liveRem = TryResolveBaselineRevitElement(doc, rem.UniqueId, rem.ElementId, rem.SyncKey, tracked);
+                    if (liveRem != null)
+                    {
+                        seenElementIds.Add(liveRem.Id.Value);
+                        batch.ProtectElementId(liveRem.Id.Value);
+                    }
+                    else if (rem.ElementId.HasValue && rem.ElementId.Value > 0)
+                    {
+                        seenElementIds.Add(rem.ElementId.Value);
+                        batch.ProtectElementId(rem.ElementId.Value);
+                    }
+                }
+            }
             var mepCurveIds = new List<ElementId>();
             var mepEquipIds = new List<ElementId>();
             int mepFittingsCreated = 0;
@@ -62,8 +159,46 @@ namespace Bimmux.RevitDaemon
             var trackedUniqueIds = new HashSet<string>(
                 tracked.Values.Where(v => !string.IsNullOrEmpty(v.UniqueId)).Select(v => v.UniqueId),
                 StringComparer.Ordinal);
+            var claimedBaselineUidsApply = new HashSet<string>(StringComparer.Ordinal);
             if (batch.NextIndex == 0)
-                PrescanAdoptedNativeKeys(doc, elements, tracked, trackedUniqueIds, batch);
+            {
+                var prescanElements = elements;
+                if (baselineDiff != null)
+                {
+                    prescanElements = new List<Dictionary<string, object>>(elements.Count);
+                    for (int i = 0; i < elements.Count; i++)
+                    {
+                        var bd = baselineDiff.GetForIncomingIndex(i);
+                        prescanElements.Add(bd != null && bd.Status == BaselineDiffHelper.StatusChanged && bd.ProtectedElement != null
+                            ? bd.ProtectedElement
+                            : elements[i]);
+                    }
+                }
+                PrescanAdoptedNativeKeys(doc, prescanElements, tracked, trackedUniqueIds, batch);
+                if (baselineDiff != null)
+                {
+                    var prescanClaimedUids = new HashSet<string>(StringComparer.Ordinal);
+                    foreach (var ch in baselineDiff.Changed)
+                    {
+                        if (string.IsNullOrEmpty(ch.SyncKey) || tracked.ContainsKey(ch.SyncKey))
+                            continue;
+                        var rekeyRec = TryResolveBaselineTrackedRecord(doc, ch, ch.Kind, tracked, prescanClaimedUids);
+                        if (rekeyRec != null)
+                        {
+                            if (!string.IsNullOrEmpty(rekeyRec.UniqueId))
+                                prescanClaimedUids.Add(rekeyRec.UniqueId);
+                            if (ElementTracker.IsAdoptedNativeOwner(rekeyRec.OriginOwner))
+                                batch.PreserveAdoptedNativeKey(ch.SyncKey);
+                            continue;
+                        }
+                        var elIdRec = ch.ProtectedElement != null
+                            ? TryAdoptByElementId(doc, ch.ProtectedElement, ch.SyncKey, ch.Kind, trackedUniqueIds)
+                            : null;
+                        if (elIdRec != null && ElementTracker.IsAdoptedNativeOwner(elIdRec.OriginOwner))
+                            batch.PreserveAdoptedNativeKey(ch.SyncKey);
+                    }
+                }
+            }
 
             var pass0Summary = new Dictionary<string, object>(StringComparer.Ordinal);
             Dictionary<string, object> projectInfoResult = null;
@@ -83,22 +218,31 @@ namespace Bimmux.RevitDaemon
             {
                 var preflightPairs = new List<(Dictionary<string, object> Element, string PlannedAction)>(elements.Count);
                 double preflightDocUnitsToFeet = ctx.ToFeet(1.0);
-                foreach (var el in elements)
+                for (int preIdx = 0; preIdx < elements.Count; preIdx++)
                 {
+                    var el = elements[preIdx];
                     if (NativeFamilyPolicyHelper.TryExtractElementLossy(el) == null)
                         continue;
+                    var preBdiff = baselineDiff?.GetForIncomingIndex(preIdx);
+                    if (preBdiff != null && preBdiff.Status == BaselineDiffHelper.StatusUnchanged)
+                    {
+                        preflightPairs.Add((el, "noop"));
+                        continue;
+                    }
                     string sk = JsonCodec.GetString(el, "sync_key", string.Empty);
                     string kind = (JsonCodec.GetString(el, "kind", string.Empty) ?? string.Empty).ToLowerInvariant();
                     var hashes = ElementTracker.ComputeHashes(el, includeAnnotationWriteParams: applyAnnotations);
                     tracked.TryGetValue(sk, out var existing);
                     bool hasLive = existing != null && existing.Element != null && IsElementAlive(doc, existing.Element);
-                    string planned = ClassifyTrackedAction(
-                        hasLiveElement: hasLive,
-                        storedHashEncoded: hasLive ? existing.ContentHash : null,
-                        currentHashes: hashes,
-                        applyAnnotations: applyAnnotations,
-                        hasWriteParams: ElementTracker.HasWriteParameters(el),
-                        colorsRequested: false);
+                    string planned = (preBdiff != null && preBdiff.Status == BaselineDiffHelper.StatusChanged)
+                        ? (preBdiff.ParamsOnly ? "updated_params_only" : "update")
+                        : ClassifyTrackedAction(
+                            hasLiveElement: hasLive,
+                            storedHashEncoded: hasLive ? existing.ContentHash : null,
+                            currentHashes: hashes,
+                            applyAnnotations: applyAnnotations,
+                            hasWriteParams: ElementTracker.HasWriteParameters(el),
+                            colorsRequested: false);
                     if (planned == "noop" && hasLive &&
                         (BimBuilder.HasIncompleteOwnRailingType(doc, existing.Element) ||
                          BimBuilder.NeedsThicknessTypeRebind(doc, existing.Element, kind, el, fallbackTypes, preflightDocUnitsToFeet * 304.8)))
@@ -193,6 +337,29 @@ namespace Bimmux.RevitDaemon
                     batch.ProjectInfoDone = true;
                 }
 
+                void RegisterResolvedBatchElement(Element liveEl, string key)
+                {
+                    if (liveEl == null || !IsElementAlive(doc, liveEl))
+                        return;
+                    long liveId = liveEl.Id.Value;
+                    seenElementIds.Add(liveId);
+                    batch.ProtectElementId(liveId);
+                    if (!string.IsNullOrEmpty(key))
+                    {
+                        buildCtx.ElementsBySyncKey[key] = liveEl;
+                        if (liveEl is Level lvl)
+                        {
+                            buildCtx.LevelsBySyncKey[key] = lvl;
+                            if (!string.IsNullOrEmpty(lvl.Name))
+                                buildCtx.LevelsByName[lvl.Name] = lvl;
+                        }
+                    }
+                    if (liveEl is MEPCurve)
+                        mepCurveIds.Add(liveEl.Id);
+                    else if (liveEl is FamilyInstance fi && fi.MEPModel?.ConnectorManager != null)
+                        mepEquipIds.Add(fi.Id);
+                }
+
                 double applyDocUnitsToFeet = ctx.ToFeet(1.0);
                 progress?.SetPhase("elements");
                 int processedIdx = 0;
@@ -203,17 +370,41 @@ namespace Bimmux.RevitDaemon
                         break;
                     if (processedIdx < resumeIndex)
                     {
-                        // Finished by an earlier call: only keep its identity for prune and MEP connections.
+                        // Finished by an earlier call: preserve host/level/MEP/prune identity across batch boundaries,
+                        // including unchanged untracked baseline elements that were intentionally never stamped.
                         var doneKey = JsonCodec.GetString(el, "sync_key", string.Empty);
                         seenKeys.Add(doneKey);
+                        Element liveDone = null;
                         if (tracked.TryGetValue(doneKey, out var done) && IsElementAlive(doc, done.Element))
                         {
-                            seenElementIds.Add(done.ElementId);
-                            batch.ProtectElementId(done.ElementId);
-                            if (done.Element is MEPCurve)
-                                mepCurveIds.Add(done.Element.Id);
-                            else if (done.Element is FamilyInstance doneFi && doneFi.MEPModel?.ConnectorManager != null)
-                                mepEquipIds.Add(doneFi.Id);
+                            liveDone = done.Element;
+                            if (!string.IsNullOrEmpty(done.UniqueId))
+                                claimedBaselineUidsApply.Add(done.UniqueId);
+                        }
+                        else if (baselineDiff != null)
+                        {
+                            var doneBdiff = baselineDiff.GetForIncomingIndex(processedIdx);
+                            if (doneBdiff != null)
+                            {
+                                liveDone = TryResolveBaselineRevitElement(
+                                    doc,
+                                    doneBdiff.BaselineUniqueId,
+                                    doneBdiff.BaselineElementId,
+                                    doneKey,
+                                    tracked,
+                                    doneBdiff.BaselineSyncKey);
+                                if (liveDone == null && doneBdiff.BaselineElementId.HasValue && doneBdiff.BaselineElementId.Value > 0)
+                                {
+                                    seenElementIds.Add(doneBdiff.BaselineElementId.Value);
+                                    batch.ProtectElementId(doneBdiff.BaselineElementId.Value);
+                                }
+                            }
+                        }
+                        if (liveDone != null)
+                        {
+                            RegisterResolvedBatchElement(liveDone, doneKey);
+                            if (!string.IsNullOrEmpty(liveDone.UniqueId))
+                                claimedBaselineUidsApply.Add(liveDone.UniqueId);
                         }
                         processedIdx++;
                         continue;
@@ -230,23 +421,84 @@ namespace Bimmux.RevitDaemon
                     batchProcessedEnd = processedIdx;
                     batch.AdvanceTo(processedIdx);
                     progress?.SetElementsProcessed(processedIdx);
-                    var syncKey = JsonCodec.GetString(el, "sync_key", string.Empty);
-                    var kind = (JsonCodec.GetString(el, "kind", string.Empty) ?? string.Empty).ToLowerInvariant();
+                    var bdiff = baselineDiff?.GetForIncomingIndex(currentElementIndex);
+                    var workEl = (bdiff != null && bdiff.Status == BaselineDiffHelper.StatusChanged && bdiff.ProtectedElement != null)
+                        ? bdiff.ProtectedElement
+                        : el;
+                    var syncKey = JsonCodec.GetString(workEl, "sync_key", string.Empty);
+                    var kind = (JsonCodec.GetString(workEl, "kind", string.Empty) ?? string.Empty).ToLowerInvariant();
                     txContext.SetCurrentElement(syncKey, kind, currentElementIndex, elements.Count);
-                    var hashes = ElementTracker.ComputeHashes(el, includeAnnotationWriteParams: applyAnnotations);
                     seenKeys.Add(syncKey);
 
+                    // ARC-243: Unchanged baseline elements MUST NOT be touched, modified, or stamped in Revit
+                    if (bdiff != null && bdiff.Status == BaselineDiffHelper.StatusUnchanged)
+                    {
+                        var liveUnch = TryResolveBaselineRevitElement(doc, bdiff.BaselineUniqueId, bdiff.BaselineElementId, syncKey, tracked, bdiff.BaselineSyncKey);
+                        if (liveUnch != null)
+                        {
+                            RegisterResolvedBatchElement(liveUnch, syncKey);
+                            if (!string.IsNullOrEmpty(liveUnch.UniqueId))
+                                claimedBaselineUidsApply.Add(liveUnch.UniqueId);
+                        }
+                        else if (bdiff.BaselineElementId.HasValue && bdiff.BaselineElementId.Value > 0)
+                        {
+                            seenElementIds.Add(bdiff.BaselineElementId.Value);
+                            batch.ProtectElementId(bdiff.BaselineElementId.Value);
+                        }
+                        skipped++;
+                        var unchRes = new Dictionary<string, object>(StringComparer.Ordinal)
+                        {
+                            ["sync_key"] = syncKey,
+                            ["kind"] = kind,
+                            ["action"] = "noop",
+                            ["baseline_status"] = BaselineDiffHelper.StatusUnchanged,
+                            ["element_id"] = liveUnch != null ? liveUnch.Id.Value : bdiff.BaselineElementId,
+                            ["unique_id"] = liveUnch?.UniqueId ?? bdiff.BaselineUniqueId ?? string.Empty
+                        };
+                        if (!string.IsNullOrEmpty(bdiff.MatchedBy))
+                            unchRes["matched_by"] = bdiff.MatchedBy;
+                        results.Add(unchRes);
+                        continue;
+                    }
+
+                    var hashes = ElementTracker.ComputeHashes(workEl, includeAnnotationWriteParams: applyAnnotations);
+
                     tracked.TryGetValue(syncKey, out var existing);
+                    if (existing != null && !string.IsNullOrEmpty(existing.UniqueId))
+                        claimedBaselineUidsApply.Add(existing.UniqueId);
                     bool adoptedThisElement = false;
                     if (existing == null)
                     {
-                        var adoptedRec = TryAdoptByUniqueId(doc, el, syncKey, kind, tracked, trackedUniqueIds);
+                        var rekeyedTracked = (bdiff != null && bdiff.Status == BaselineDiffHelper.StatusChanged)
+                            ? TryResolveBaselineTrackedRecord(doc, bdiff, kind, tracked, claimedBaselineUidsApply)
+                            : null;
+                        if (rekeyedTracked != null)
+                        {
+                            existing = rekeyedTracked;
+                            if (!string.IsNullOrEmpty(rekeyedTracked.SyncKey))
+                                seenKeys.Add(rekeyedTracked.SyncKey);
+                            if (!string.IsNullOrEmpty(rekeyedTracked.UniqueId))
+                                claimedBaselineUidsApply.Add(rekeyedTracked.UniqueId);
+                            seenElementIds.Add(rekeyedTracked.ElementId);
+                            batch.ProtectElementId(rekeyedTracked.ElementId);
+                            tracked[syncKey] = rekeyedTracked;
+                            buildCtx.ElementsBySyncKey[syncKey] = rekeyedTracked.Element;
+                            elementIdToSyncKey[rekeyedTracked.ElementId] = syncKey;
+                            txContext.RegisterCreatedElement(rekeyedTracked.ElementId, syncKey);
+                        }
+                    }
+                    if (existing == null)
+                    {
+                        var adoptedRec = TryAdoptByUniqueId(doc, workEl, syncKey, kind, tracked, trackedUniqueIds)
+                            ?? TryAdoptByElementId(doc, workEl, syncKey, kind, trackedUniqueIds);
                         if (adoptedRec != null)
                         {
                             existing = adoptedRec;
                             adoptedThisElement = true;
                             tracked[syncKey] = adoptedRec;
                             trackedUniqueIds.Add(adoptedRec.UniqueId);
+                            if (!string.IsNullOrEmpty(adoptedRec.UniqueId))
+                                claimedBaselineUidsApply.Add(adoptedRec.UniqueId);
                             buildCtx.ElementsBySyncKey[syncKey] = adoptedRec.Element;
                             elementIdToSyncKey[adoptedRec.ElementId] = syncKey;
                             txContext.RegisterCreatedElement(adoptedRec.ElementId, syncKey);
@@ -275,23 +527,31 @@ namespace Bimmux.RevitDaemon
                         existing = null;
                     }
 
-                    var winningColor = applyColors ? BimBuilder.ResolveWinningAnnotationColor(el) : null;
+                    var winningColor = applyColors ? BimBuilder.ResolveWinningAnnotationColor(workEl) : null;
                     bool colorsRequested = winningColor != null &&
                         BimBuilder.NeedsAnnotationColor(buildCtx, existing?.Element, winningColor.Value);
-                    bool hasWriteParams = ElementTracker.HasWriteParameters(el);
-                    string plannedAction = ClassifyTrackedAction(
-                        hasLiveElement: existing != null && existing.Element != null,
-                        storedHashEncoded: existing?.ContentHash,
-                        currentHashes: hashes,
-                        applyAnnotations: applyAnnotations,
-                        hasWriteParams: hasWriteParams,
-                        colorsRequested: colorsRequested);
+                    bool hasWriteParams = ElementTracker.HasWriteParameters(workEl);
+                    string plannedAction;
+                    if (bdiff != null && bdiff.Status == BaselineDiffHelper.StatusChanged && existing?.Element != null)
+                    {
+                        plannedAction = bdiff.ParamsOnly ? "updated_params_only" : "upsert";
+                    }
+                    else
+                    {
+                        plannedAction = ClassifyTrackedAction(
+                            hasLiveElement: existing != null && existing.Element != null,
+                            storedHashEncoded: existing?.ContentHash,
+                            currentHashes: hashes,
+                            applyAnnotations: applyAnnotations,
+                            hasWriteParams: hasWriteParams,
+                            colorsRequested: colorsRequested);
+                    }
 
                     if (plannedAction == "noop" &&
                         existing?.Element != null &&
-                        (BimBuilder.NeedsRailingTypeRebind(buildCtx, existing.Element, el) ||
+                        (BimBuilder.NeedsRailingTypeRebind(buildCtx, existing.Element, workEl) ||
                          BimBuilder.NeedsThicknessTypeRebind(
-                             doc, existing.Element, kind, el, buildCtx.FallbackTypes, applyDocUnitsToFeet * 304.8)))
+                             doc, existing.Element, kind, workEl, buildCtx.FallbackTypes, applyDocUnitsToFeet * 304.8)))
                     {
                         plannedAction = "update";
                     }
@@ -301,8 +561,8 @@ namespace Bimmux.RevitDaemon
                     // Also trigger metadata-only update when --shared-params supplies missing/empty parameters.
                     if (plannedAction == "noop" &&
                         existing?.Element != null &&
-                        (BimBuilder.NeedsIfcExportUpdate(doc, existing.Element, el) ||
-                         BimBuilder.NeedsSharedParamMetadataUpdate(doc, existing.Element, el, applyAnnotations, buildCtx.SharedParams, buildCtx.SharedParams?.LastPlan, applyDocUnitsToFeet, buildCtx.CurtainInsertCellsByWall)))
+                        (BimBuilder.NeedsIfcExportUpdate(doc, existing.Element, workEl) ||
+                         BimBuilder.NeedsSharedParamMetadataUpdate(doc, existing.Element, workEl, applyAnnotations, buildCtx.SharedParams, buildCtx.SharedParams?.LastPlan, applyDocUnitsToFeet, buildCtx.CurtainInsertCellsByWall)))
                     {
                         plannedAction = "updated_params_only";
                     }
@@ -335,7 +595,7 @@ namespace Bimmux.RevitDaemon
                         // Case B — Params / Annotations / Colors Only In-Place Update (NO Geometry Rebuild!)
                         if (plannedAction == "updated_params_only")
                         {
-                            BimBuilder.ApplyParametersAndAnnotations(buildCtx, existing.Element, el, applyAnnotations, applyColors);
+                            BimBuilder.ApplyParametersAndAnnotations(buildCtx, existing.Element, workEl, applyAnnotations, applyColors);
                             ElementTracker.Write(existing.Element, syncKey, sourceId, hashes.Encoded, existing.OriginOwner);
                             existing.ContentHash = hashes.Encoded;
                             seenElementIds.Add(existing.ElementId);
@@ -345,7 +605,7 @@ namespace Bimmux.RevitDaemon
                             txContext.RecordElementMutated();
                             updated++;
 
-                            results.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                            var paramsRes = new Dictionary<string, object>(StringComparer.Ordinal)
                             {
                                 ["sync_key"] = syncKey,
                                 ["kind"] = kind,
@@ -353,13 +613,24 @@ namespace Bimmux.RevitDaemon
                                 ["element_id"] = existing.ElementId,
                                 ["unique_id"] = existing.UniqueId,
                                 ["used_mesh_fallback"] = false
-                            });
+                            };
+                            if (bdiff != null)
+                            {
+                                paramsRes["baseline_status"] = bdiff.Status;
+                                if (!string.IsNullOrEmpty(bdiff.MatchedBy))
+                                    paramsRes["matched_by"] = bdiff.MatchedBy;
+                                if (bdiff.ChangedFields.Count > 0)
+                                    paramsRes["changed_fields"] = bdiff.ChangedFields.Cast<object>().ToList();
+                                if (bdiff.ProtectedFields.Count > 0)
+                                    paramsRes["protected_fields"] = bdiff.ProtectedFields.Cast<object>().ToList();
+                            }
+                            results.Add(paramsRes);
                             continue;
                         }
 
                         // Case C — Create or Full Upsert (including SketchEditScope in-place updates & UniqueId adoption)
                         txContext.BeginElement();
-                        var itemRes = BimBuilder.Upsert(buildCtx, el, existing, applyAnnotations, applyColors);
+                        var itemRes = BimBuilder.Upsert(buildCtx, workEl, existing, applyAnnotations, applyColors);
                         // Register ElementId -> sync_key BEFORE Regenerate/Commit so any Revit failure raised
                         // during regeneration or rollback can resolve sync_key before elements are invalidated.
                         if (itemRes?.Element != null)
@@ -440,7 +711,7 @@ namespace Bimmux.RevitDaemon
                         else if (reportedAction == "updated_in_place") updated++;
                         else if (reportedAction == "recreated") recreated++;
 
-                        results.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                        var appliedItemDict = new Dictionary<string, object>(StringComparer.Ordinal)
                         {
                             ["sync_key"] = syncKey,
                             ["kind"] = kind,
@@ -448,7 +719,18 @@ namespace Bimmux.RevitDaemon
                             ["element_id"] = itemRes.Element.Id.Value,
                             ["unique_id"] = itemRes.Element.UniqueId,
                             ["used_mesh_fallback"] = itemRes.UsedMeshFallback
-                        });
+                        };
+                        if (bdiff != null)
+                        {
+                            appliedItemDict["baseline_status"] = bdiff.Status;
+                            if (!string.IsNullOrEmpty(bdiff.MatchedBy))
+                                appliedItemDict["matched_by"] = bdiff.MatchedBy;
+                            if (bdiff.ChangedFields.Count > 0)
+                                appliedItemDict["changed_fields"] = bdiff.ChangedFields.Cast<object>().ToList();
+                            if (bdiff.ProtectedFields.Count > 0)
+                                appliedItemDict["protected_fields"] = bdiff.ProtectedFields.Cast<object>().ToList();
+                        }
+                        results.Add(appliedItemDict);
                     }
                     catch (Exception ex)
                     {
@@ -482,6 +764,67 @@ namespace Bimmux.RevitDaemon
                         if (!string.IsNullOrWhiteSpace(be.Hint)) resRec["hint"] = be.Hint;
                         if (be.Context != null && be.Context.Count > 0) resRec["context"] = be.Context;
                         results.Add(resRec);
+                    }
+                }
+
+                // ARC-243: Explicit opt-in baseline deletions (--delete-keys). Removed baseline elements
+                // NOT listed in --delete-keys are never deleted.
+                if (batch.Complete && baselineDiff != null)
+                {
+                    foreach (var rem in baselineDiff.Removed)
+                    {
+                        if (!rem.WillDelete)
+                            continue;
+                        try
+                        {
+                            var doomed = TryResolveBaselineRevitElement(doc, rem.UniqueId, rem.ElementId, rem.SyncKey, tracked);
+                            if (doomed != null)
+                            {
+                                long doomedId = doomed.Id.Value;
+                                if (doomed is Area)
+                                    BimBuilder.DeleteOwnedAreaBoundaryLines(doc, rem.SyncKey);
+                                var deletedHostWall = (doomed as FamilyInstance)?.Host as Wall;
+                                if (BimBuilder.RemoveCurtainInsertOrDelete(doc, doomed) &&
+                                    deletedHostWall != null &&
+                                    deletedHostWall.IsValidObject)
+                                {
+                                    buildCtx.CurtainWallsNeedingPartParamRefresh.Add(deletedHostWall.Id.Value);
+                                }
+                                // Mark explicitly deleted element as handled so --prune never double-deletes it
+                                // or emits a false PRUNE_SKIPPED_ADOPTED_NATIVE warning.
+                                if (!string.IsNullOrEmpty(rem.SyncKey))
+                                {
+                                    seenKeys.Add(rem.SyncKey);
+                                    tracked.Remove(rem.SyncKey);
+                                }
+                                seenElementIds.Add(doomedId);
+                                foreach (var staleKey in tracked.Where(kv => kv.Value != null && kv.Value.ElementId == doomedId).Select(kv => kv.Key).ToList())
+                                {
+                                    seenKeys.Add(staleKey);
+                                    tracked.Remove(staleKey);
+                                }
+                                deleted++;
+                                results.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                                {
+                                    ["sync_key"] = rem.SyncKey,
+                                    ["kind"] = rem.Kind,
+                                    ["action"] = "deleted",
+                                    ["baseline_status"] = BaselineDiffHelper.StatusRemoved,
+                                    ["explicit_delete"] = true,
+                                    ["element_id"] = doomedId
+                                });
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                            {
+                                ["source"] = "baseline_delete",
+                                ["severity"] = "warning",
+                                ["sync_key"] = rem.SyncKey,
+                                ["message"] = "Failed deleting explicitly authorized baseline element: " + ex.Message
+                            });
+                        }
                     }
                 }
 
@@ -726,6 +1069,7 @@ namespace Bimmux.RevitDaemon
                 ["document"] = doc.Title ?? string.Empty,
                 ["source_id"] = sourceId,
                 ["origin"] = ctx.OriginMode,
+                ["keep_existing_levels"] = keepExistingLevels,
                 ["summary"] = new Dictionary<string, object>(StringComparer.Ordinal)
                 {
                     ["created"] = created,
@@ -740,6 +1084,10 @@ namespace Bimmux.RevitDaemon
                 },
                 ["results"] = results
             };
+            if (baselineDiff != null)
+                applyRes["baseline_diff"] = baselineDiff.ToDictionary();
+            if (levelCompensationApply != null)
+                applyRes["kept_levels"] = levelCompensationApply.ToSummaryDictionary();
             if (sharedParamsCreatedList != null && sharedParamsCreatedList.Count > 0)
                 applyRes["shared_params_created"] = sharedParamsCreatedList;
             if (projectInfoResult != null)
@@ -753,6 +1101,7 @@ namespace Bimmux.RevitDaemon
             if (batch.Enabled)
                 applyRes["batch"] = batch.ToResult(elements.Count);
             return applyRes;
+            }
             }
         }
 

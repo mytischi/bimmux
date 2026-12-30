@@ -11,6 +11,148 @@ namespace Bimmux.RevitDaemon
 {
     internal static partial class SyncEngine
     {
+        private static TrackRecord TryAdoptByElementId(
+            Document doc,
+            Dictionary<string, object> el,
+            string syncKey,
+            string kind,
+            HashSet<string> trackedUniqueIds)
+        {
+            long? elId = BaselineDiffHelper.ExtractElementId(el);
+            if (!elId.HasValue || elId.Value <= 0)
+                return null;
+
+            Element candidate = null;
+            try { candidate = doc.GetElement(new ElementId(elId.Value)); } catch { }
+            if (candidate == null || !IsElementAlive(doc, candidate))
+                return null;
+            if (!string.IsNullOrEmpty(candidate.UniqueId) && trackedUniqueIds.Contains(candidate.UniqueId))
+                return null;
+            if (!IsRevitElementCompatibleWithIrKind(candidate, kind))
+                return null;
+
+            bool hadPriorTrack = ElementTracker.TryRead(candidate) != null;
+            string existingOwner = ElementTracker.TryReadOriginOwner(candidate);
+            string originOwner = hadPriorTrack
+                ? existingOwner
+                : ElementTracker.ResolveEffectiveOriginOwner(existingOwner, ElementTracker.OriginOwnerAdoptedNative);
+
+            return new TrackRecord
+            {
+                SyncKey = syncKey,
+                SourceId = string.Empty,
+                ContentHash = string.Empty,
+                OriginOwner = originOwner,
+                ElementId = candidate.Id.Value,
+                UniqueId = candidate.UniqueId ?? string.Empty,
+                Element = candidate
+            };
+        }
+
+        private static TrackRecord TryResolveBaselineTrackedRecord(
+            Document doc,
+            BaselineElementDiff bdiff,
+            string kind,
+            Dictionary<string, TrackRecord> tracked,
+            HashSet<string> claimedUidsThisRun)
+        {
+            if (doc == null || bdiff == null || tracked == null || tracked.Count == 0)
+                return null;
+
+            TrackRecord candidate = null;
+            if (!string.IsNullOrEmpty(bdiff.BaselineSyncKey) &&
+                tracked.TryGetValue(bdiff.BaselineSyncKey, out var byKey) &&
+                byKey != null)
+            {
+                candidate = byKey;
+            }
+
+            if (candidate == null && !string.IsNullOrEmpty(bdiff.BaselineUniqueId))
+            {
+                foreach (var rec in tracked.Values)
+                {
+                    if (rec != null && string.Equals(rec.UniqueId, bdiff.BaselineUniqueId, StringComparison.Ordinal))
+                    {
+                        candidate = rec;
+                        break;
+                    }
+                }
+            }
+
+            if (candidate == null && bdiff.BaselineElementId.HasValue && bdiff.BaselineElementId.Value > 0)
+            {
+                long targetId = bdiff.BaselineElementId.Value;
+                foreach (var rec in tracked.Values)
+                {
+                    if (rec != null && rec.ElementId == targetId)
+                    {
+                        candidate = rec;
+                        break;
+                    }
+                }
+            }
+
+            if (candidate == null)
+                return null;
+
+            bool alive = IsElementAlive(doc, candidate.Element);
+            bool catOk = alive && IsRevitElementCompatibleWithIrKind(candidate.Element, kind);
+            if (!BaselineDiffHelper.CanRekeyBaselineTrackedElement(
+                hasDirectSyncKeyMatch: false,
+                matchedRecordAlive: alive,
+                categoryCompatible: catOk,
+                candidateUniqueId: candidate.UniqueId,
+                claimedUidsThisRun: claimedUidsThisRun))
+            {
+                return null;
+            }
+
+            return candidate;
+        }
+
+        private static Element TryResolveBaselineRevitElement(
+            Document doc,
+            string uniqueId,
+            long? elementId,
+            string syncKey,
+            Dictionary<string, TrackRecord> tracked,
+            string altSyncKey = null)
+        {
+            if (doc == null) return null;
+
+            if (!string.IsNullOrWhiteSpace(uniqueId))
+            {
+                try
+                {
+                    var byUid = doc.GetElement(uniqueId.Trim());
+                    if (byUid != null && IsElementAlive(doc, byUid))
+                        return byUid;
+                }
+                catch { }
+            }
+
+            if (elementId.HasValue && elementId.Value > 0)
+            {
+                try
+                {
+                    var byId = doc.GetElement(new ElementId(elementId.Value));
+                    if (byId != null && IsElementAlive(doc, byId))
+                        return byId;
+                }
+                catch { }
+            }
+
+            if (tracked != null)
+            {
+                if (!string.IsNullOrEmpty(syncKey) && tracked.TryGetValue(syncKey, out var tr) && IsElementAlive(doc, tr?.Element))
+                    return tr.Element;
+                if (!string.IsNullOrEmpty(altSyncKey) && tracked.TryGetValue(altSyncKey, out var trAlt) && IsElementAlive(doc, trAlt?.Element))
+                    return trAlt.Element;
+            }
+
+            return null;
+        }
+
         public static Dictionary<string, object> Plan(
             Document doc,
             Dictionary<string, object> ir,
@@ -20,7 +162,10 @@ namespace Bimmux.RevitDaemon
             IList<string> onlyPatterns = null,
             IList<string> unmatchedIrOnlyPatterns = null,
             string sharedParamsPath = null,
-            string familyPolicy = NativeFamilyPolicyHelper.PolicyExisting)
+            string familyPolicy = NativeFamilyPolicyHelper.PolicyExisting,
+            Dictionary<string, object> baselineIr = null,
+            IList<string> explicitDeleteKeys = null,
+            bool keepExistingLevels = false)
         {
             ValidateSchemaVersion(ir);
             string normalizedFamilyPolicy = NativeFamilyPolicyHelper.NormalizePolicyOrThrow(familyPolicy);
@@ -303,14 +448,66 @@ namespace Bimmux.RevitDaemon
 
             var levelsByNamePlan = new Dictionary<string, Level>(StringComparer.OrdinalIgnoreCase);
             var revitLevelElevMmByName = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+            var revitLevelElevMmBySyncKey = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+            var monitoredByNamePlan = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+            var monitoredLinkIdsByLevelId = new Dictionary<long, List<long>>();
             foreach (var lvl in new FilteredElementCollector(doc).OfClass(typeof(Level)).Cast<Level>())
             {
+                double elevMm = lvl.ProjectElevation * 304.8;
+                bool isMon = BimBuilder.IsMonitoredLevel(lvl, out var monLinkIds);
+                if (isMon)
+                    monitoredLinkIdsByLevelId[lvl.Id.Value] = monLinkIds;
                 if (!string.IsNullOrEmpty(lvl.Name) && !levelsByNamePlan.ContainsKey(lvl.Name))
                 {
                     levelsByNamePlan[lvl.Name] = lvl;
-                    revitLevelElevMmByName[lvl.Name] = lvl.ProjectElevation * 304.8;
+                    revitLevelElevMmByName[lvl.Name] = elevMm;
+                    monitoredByNamePlan[lvl.Name] = isMon;
                 }
             }
+            foreach (var kv in tracked)
+            {
+                if (kv.Value?.Element is Level trLvl && trLvl.IsValidObject)
+                    revitLevelElevMmBySyncKey[kv.Key] = trLvl.ProjectElevation * 304.8;
+            }
+
+            // ARC-249: Compute per-level deltas and compensate dependent element offsets when --keep-existing-levels is active
+            LevelCompensationResult levelCompensationPlan = null;
+            if (keepExistingLevels)
+            {
+                var levelDeltasMm = BaselineDiffHelper.ComputeLevelDeltasMm(
+                    sortedElements,
+                    revitLevelElevMmByName,
+                    revitLevelElevMmBySyncKey,
+                    monitoredByNamePlan,
+                    planUnitsToMm,
+                    planCtx.OriginFeet.Z * 304.8,
+                    out var deltaInfos);
+                levelCompensationPlan = BaselineDiffHelper.CompensateLevelDeltas(
+                    sortedElements,
+                    levelDeltasMm,
+                    planUnitsToMm,
+                    deltaInfos);
+                sortedElements = levelCompensationPlan.CompensatedElements;
+            }
+
+            // ARC-243: Optional baseline diff (4-tier matching, field-level change detection, omitted/lossy protection)
+            BaselineDiffResult baselineDiff = null;
+            if (baselineIr != null)
+            {
+                var baselineElements = ExtractElements(baselineIr);
+                double baselineUnitsToMm = BaselineDiffHelper.UnitsToMm(JsonCodec.GetString(baselineIr, "units", "mm"));
+                baselineDiff = BaselineDiffHelper.ComputeDiff(
+                    sortedElements,
+                    baselineElements,
+                    explicitDeleteKeys,
+                    incomingUnitsToMm: planUnitsToMm,
+                    baselineUnitsToMm: baselineUnitsToMm,
+                    applyAnnotations: applyAnnotations,
+                    keepExistingLevels: keepExistingLevels);
+                foreach (var bw in baselineDiff.Warnings)
+                    planWarnings.Add(bw);
+            }
+
             var irLevelsForShift = new List<(string Name, double TargetInternalZMm)>();
             foreach (var el in elements)
             {
@@ -334,6 +531,29 @@ namespace Bimmux.RevitDaemon
                 planWarnings.Add(levelShiftWarn);
             var seenKeys = new HashSet<string>(StringComparer.Ordinal);
             var seenElementIds = new HashSet<long>();
+            var warnedMonitoredLevelKeys = new HashSet<string>(StringComparer.Ordinal);
+
+            if (baselineDiff != null)
+            {
+                // Protect unchanged and non-authorized removed baseline elements from accidental prune deletion
+                foreach (var unch in baselineDiff.Unchanged)
+                {
+                    var liveUnch = TryResolveBaselineRevitElement(doc, unch.BaselineUniqueId, unch.BaselineElementId, unch.SyncKey, tracked, unch.BaselineSyncKey);
+                    if (liveUnch != null)
+                        seenElementIds.Add(liveUnch.Id.Value);
+                    else if (unch.BaselineElementId.HasValue && unch.BaselineElementId.Value > 0)
+                        seenElementIds.Add(unch.BaselineElementId.Value);
+                }
+                foreach (var rem in baselineDiff.Removed)
+                {
+                    if (rem.WillDelete) continue;
+                    var liveRem = TryResolveBaselineRevitElement(doc, rem.UniqueId, rem.ElementId, rem.SyncKey, tracked);
+                    if (liveRem != null)
+                        seenElementIds.Add(liveRem.Id.Value);
+                    else if (rem.ElementId.HasValue && rem.ElementId.Value > 0)
+                        seenElementIds.Add(rem.ElementId.Value);
+                }
+            }
 
             var sharedParamPlan = sharedParamSession != null
                 ? BimBuilder.PlanSharedParametersForIr(doc, ir, sortedElements, sharedParamSession, tracked, applyAnnotations, onlyPatterns, famSymbols)
@@ -347,13 +567,95 @@ namespace Bimmux.RevitDaemon
             var trackedUniqueIdsPlan = new HashSet<string>(
                 tracked.Values.Where(v => !string.IsNullOrEmpty(v.UniqueId)).Select(v => v.UniqueId),
                 StringComparer.Ordinal);
+            var claimedBaselineUidsPlan = new HashSet<string>(StringComparer.Ordinal);
 
-            foreach (var el in sortedElements)
+            void RecordMonitoredLevelProtectionPlan(string levelSyncKey, Level lvl, double irElevMm)
             {
+                if (lvl == null || !lvl.IsValidObject) return;
+                double revitElevMm = lvl.ProjectElevation * 304.8;
+                double deltaMm = irElevMm - revitElevMm;
+                bool isMon = monitoredLinkIdsByLevelId.TryGetValue(lvl.Id.Value, out var monIds);
+                if (!isMon)
+                    isMon = BimBuilder.IsMonitoredLevel(lvl, out monIds);
+                if (!BaselineDiffHelper.ShouldProtectMonitoredLevelElevation(isMon, monIds?.Count ?? 0, deltaMm))
+                    return;
+                if (!warnedMonitoredLevelKeys.Add(levelSyncKey + "#" + lvl.Id.Value))
+                    return;
+
+                var warn = BaselineDiffHelper.BuildMonitoredLevelProtectedWarning(
+                    levelSyncKey,
+                    lvl.Name ?? string.Empty,
+                    lvl.Id.Value,
+                    irElevMm,
+                    revitElevMm,
+                    monIds,
+                    compensatedByKeepExistingLevels: keepExistingLevels);
+                planWarnings.Add(warn);
+
+                if (!keepExistingLevels)
+                {
+                    conflicts.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["sync_key"] = levelSyncKey,
+                        ["kind"] = "level",
+                        ["code"] = BaselineDiffHelper.CodeMonitoredLevelProtected,
+                        ["message"] = warn["message"],
+                        ["hint"] = warn["hint"],
+                        ["context"] = new Dictionary<string, object>(StringComparer.Ordinal)
+                        {
+                            ["level_name"] = lvl.Name ?? string.Empty,
+                            ["element_id"] = lvl.Id.Value,
+                            ["ir_elevation_mm"] = warn["ir_elevation_mm"],
+                            ["revit_elevation_mm"] = warn["revit_elevation_mm"],
+                            ["delta_z_mm"] = warn["delta_z_mm"]
+                        }
+                    });
+                }
+            }
+
+            for (int elIdx = 0; elIdx < sortedElements.Count; elIdx++)
+            {
+                var rawEl = sortedElements[elIdx];
+                var bdiff = baselineDiff?.GetForIncomingIndex(elIdx);
+                var el = (bdiff != null && bdiff.Status == BaselineDiffHelper.StatusChanged && bdiff.ProtectedElement != null)
+                    ? bdiff.ProtectedElement
+                    : rawEl;
                 var syncKey = JsonCodec.GetString(el, "sync_key", string.Empty);
                 var kind = (JsonCodec.GetString(el, "kind", string.Empty) ?? string.Empty).ToLowerInvariant();
                 var hashes = ElementTracker.ComputeHashes(el, includeAnnotationWriteParams: applyAnnotations);
                 seenKeys.Add(syncKey);
+
+                // ARC-243: Unchanged baseline elements are skipped completely without touching Revit
+                if (bdiff != null && bdiff.Status == BaselineDiffHelper.StatusUnchanged)
+                {
+                    var liveUnch = TryResolveBaselineRevitElement(doc, bdiff.BaselineUniqueId, bdiff.BaselineElementId, syncKey, tracked, bdiff.BaselineSyncKey);
+                    long? unchId = liveUnch != null ? liveUnch.Id.Value : bdiff.BaselineElementId;
+                    if (unchId.HasValue && unchId.Value > 0)
+                        seenElementIds.Add(unchId.Value);
+                    if (kind == "level" && liveUnch is Level unchLvl && el.TryGetValue("elevation", out var uEv) && uEv != null)
+                    {
+                        try
+                        {
+                            double irElevMm = (planCtx.ToFeet(Convert.ToDouble(uEv)) + planCtx.OriginFeet.Z) * 304.8;
+                            RecordMonitoredLevelProtectionPlan(syncKey, unchLvl, irElevMm);
+                        }
+                        catch { }
+                    }
+                    noopCount++;
+                    var unchChange = new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["sync_key"] = syncKey,
+                        ["kind"] = kind,
+                        ["action"] = "noop",
+                        ["element_id"] = unchId,
+                        ["content_hash"] = hashes.FullHash,
+                        ["baseline_status"] = BaselineDiffHelper.StatusUnchanged
+                    };
+                    if (!string.IsNullOrEmpty(bdiff.MatchedBy))
+                        unchChange["matched_by"] = bdiff.MatchedBy;
+                    changes.Add(unchChange);
+                    continue;
+                }
 
                 // Preflight level/type checks
                 var reqLevel = JsonCodec.GetString(el, "level");
@@ -439,21 +741,71 @@ namespace Bimmux.RevitDaemon
                 }
                 else if (!tracked.TryGetValue(syncKey, out var rec) || rec.Element == null)
                 {
-                    var adoptedRec = TryAdoptByUniqueId(doc, el, syncKey, kind, tracked, trackedUniqueIdsPlan);
+                    var rekeyedTracked = (bdiff != null && bdiff.Status == BaselineDiffHelper.StatusChanged)
+                        ? TryResolveBaselineTrackedRecord(doc, bdiff, kind, tracked, claimedBaselineUidsPlan)
+                        : null;
+                    if (rekeyedTracked != null)
+                    {
+                        existingId = rekeyedTracked.ElementId;
+                        if (!string.IsNullOrEmpty(rekeyedTracked.UniqueId))
+                            claimedBaselineUidsPlan.Add(rekeyedTracked.UniqueId);
+                        if (!string.IsNullOrEmpty(rekeyedTracked.SyncKey))
+                            seenKeys.Add(rekeyedTracked.SyncKey);
+                        if (kind == "level" && rekeyedTracked.Element is Level rekeyedLvl && el.TryGetValue("elevation", out var rEv) && rEv != null)
+                        {
+                            try
+                            {
+                                double irElevMm = (planCtx.ToFeet(Convert.ToDouble(rEv)) + planCtx.OriginFeet.Z) * 304.8;
+                                RecordMonitoredLevelProtectionPlan(syncKey, rekeyedLvl, irElevMm);
+                            }
+                            catch { }
+                        }
+                        action = bdiff.ParamsOnly ? "update_params" : "update";
+                        updateCount++;
+                    }
+                    else
+                    {
+                    var adoptedRec = TryAdoptByUniqueId(doc, el, syncKey, kind, tracked, trackedUniqueIdsPlan)
+                        ?? TryAdoptByElementId(doc, el, syncKey, kind, trackedUniqueIdsPlan);
                     if (adoptedRec != null)
                     {
-                        action = "adopt";
                         existingId = adoptedRec.ElementId;
-                        adoptCount++;
                         trackedUniqueIdsPlan.Add(adoptedRec.UniqueId);
+                        if (!string.IsNullOrEmpty(adoptedRec.UniqueId))
+                            claimedBaselineUidsPlan.Add(adoptedRec.UniqueId);
+                        if (kind == "level" && adoptedRec.Element is Level adoptedLvl && el.TryGetValue("elevation", out var aEv) && aEv != null)
+                        {
+                            try
+                            {
+                                double irElevMm = (planCtx.ToFeet(Convert.ToDouble(aEv)) + planCtx.OriginFeet.Z) * 304.8;
+                                RecordMonitoredLevelProtectionPlan(syncKey, adoptedLvl, irElevMm);
+                            }
+                            catch { }
+                        }
+                        if (bdiff != null && bdiff.Status == BaselineDiffHelper.StatusChanged && bdiff.ParamsOnly)
+                        {
+                            action = "update_params";
+                            updateCount++;
+                        }
+                        else
+                        {
+                            action = "adopt";
+                            adoptCount++;
+                        }
                     }
                     else
                     {
                         var datum = kind == "level" || kind == "grid"
-                            ? BimBuilder.PlanNamedDatum(doc, el, kind, syncKey, planCtx, levelsByNamePlan, sourceId)
+                            ? BimBuilder.PlanNamedDatum(doc, el, kind, syncKey, planCtx, levelsByNamePlan, sourceId, keepExistingLevels)
                             : null;
                         action = datum?.Action ?? "create";
                         existingId = datum?.ElementId;
+                        if (datum != null && datum.MonitoredProtected && existingId.HasValue &&
+                            doc.GetElement(new ElementId(existingId.Value)) is Level monDatumLvl &&
+                            datum.IrElevationMm.HasValue)
+                        {
+                            RecordMonitoredLevelProtectionPlan(syncKey, monDatumLvl, datum.IrElevationMm.Value);
+                        }
                         if (action == "adopt")
                         {
                             adoptCount++;
@@ -476,35 +828,55 @@ namespace Bimmux.RevitDaemon
                             createCount++;
                         }
                     }
+                    }
                 }
                 else
                 {
                     existingId = rec.ElementId;
-                    action = PlanActionForTracked(rec.ContentHash, el, hashes, applyAnnotations);
-                    if (action == "noop")
-                        noopCount++;
-                    else
-                        updateCount++;
-
-                    // apply builds an incomplete railing type again and replaces a type of another thickness,
-                    // even when the element itself has not changed.
-                    if (action == "noop" &&
-                        (BimBuilder.HasIncompleteOwnRailingType(doc, rec.Element) ||
-                         BimBuilder.NeedsThicknessTypeRebind(doc, rec.Element, kind, el, fallbackTypes, planDocUnitsToFeet * 304.8)))
+                    if (!string.IsNullOrEmpty(rec.UniqueId))
+                        claimedBaselineUidsPlan.Add(rec.UniqueId);
+                    if (kind == "level" && rec.Element is Level trackedLvl && el.TryGetValue("elevation", out var tEv) && tEv != null)
                     {
-                        action = "update";
-                        noopCount--;
+                        try
+                        {
+                            double irElevMm = (planCtx.ToFeet(Convert.ToDouble(tEv)) + planCtx.OriginFeet.Z) * 304.8;
+                            RecordMonitoredLevelProtectionPlan(syncKey, trackedLvl, irElevMm);
+                        }
+                        catch { }
+                    }
+                    if (bdiff != null && bdiff.Status == BaselineDiffHelper.StatusChanged)
+                    {
+                        action = bdiff.ParamsOnly ? "update_params" : "update";
                         updateCount++;
                     }
-
-                    if (action == "noop" &&
-                        rec.Element != null &&
-                        (BimBuilder.NeedsIfcExportUpdate(doc, rec.Element, el) ||
-                         BimBuilder.NeedsSharedParamMetadataUpdate(doc, rec.Element, el, applyAnnotations, sharedParamSession, sharedParamPlan, planDocUnitsToFeet, claimedCellsByWallPlan)))
+                    else
                     {
-                        action = "update_params";
-                        noopCount--;
-                        updateCount++;
+                        action = PlanActionForTracked(rec.ContentHash, el, hashes, applyAnnotations);
+                        if (action == "noop")
+                            noopCount++;
+                        else
+                            updateCount++;
+
+                        // apply builds an incomplete railing type again and replaces a type of another thickness,
+                        // even when the element itself has not changed.
+                        if (action == "noop" &&
+                            (BimBuilder.HasIncompleteOwnRailingType(doc, rec.Element) ||
+                             BimBuilder.NeedsThicknessTypeRebind(doc, rec.Element, kind, el, fallbackTypes, planDocUnitsToFeet * 304.8)))
+                        {
+                            action = "update";
+                            noopCount--;
+                            updateCount++;
+                        }
+
+                        if (action == "noop" &&
+                            rec.Element != null &&
+                            (BimBuilder.NeedsIfcExportUpdate(doc, rec.Element, el) ||
+                             BimBuilder.NeedsSharedParamMetadataUpdate(doc, rec.Element, el, applyAnnotations, sharedParamSession, sharedParamPlan, planDocUnitsToFeet, claimedCellsByWallPlan)))
+                        {
+                            action = "update_params";
+                            noopCount--;
+                            updateCount++;
+                        }
                     }
                 }
 
@@ -521,7 +893,44 @@ namespace Bimmux.RevitDaemon
                 };
                 if (moveMm.HasValue)
                     change["move_mm"] = moveMm.Value;
+                if (bdiff != null)
+                {
+                    change["baseline_status"] = bdiff.Status;
+                    if (!string.IsNullOrEmpty(bdiff.MatchedBy))
+                        change["matched_by"] = bdiff.MatchedBy;
+                    if (bdiff.ChangedFields.Count > 0)
+                        change["changed_fields"] = bdiff.ChangedFields.Cast<object>().ToList();
+                    if (bdiff.ProtectedFields.Count > 0)
+                        change["protected_fields"] = bdiff.ProtectedFields.Cast<object>().ToList();
+                }
                 changes.Add(change);
+            }
+
+            if (baselineDiff != null)
+            {
+                foreach (var rem in baselineDiff.Removed)
+                {
+                    if (!rem.WillDelete)
+                        continue;
+                    var doomed = TryResolveBaselineRevitElement(doc, rem.UniqueId, rem.ElementId, rem.SyncKey, tracked);
+                    long? doomedId = doomed != null ? doomed.Id.Value : rem.ElementId;
+                    // Mark explicitly authorized deletion as already handled so --prune does not double-count
+                    // it or emit a contradictory PRUNE_SKIPPED_ADOPTED_NATIVE warning.
+                    if (!string.IsNullOrEmpty(rem.SyncKey))
+                        seenKeys.Add(rem.SyncKey);
+                    if (doomedId.HasValue && doomedId.Value > 0)
+                        seenElementIds.Add(doomedId.Value);
+                    deleteCount++;
+                    changes.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["sync_key"] = rem.SyncKey,
+                        ["kind"] = string.IsNullOrWhiteSpace(rem.Kind) ? (doomed?.Category?.Name ?? "baseline") : rem.Kind,
+                        ["action"] = "delete",
+                        ["element_id"] = doomedId,
+                        ["baseline_status"] = BaselineDiffHelper.StatusRemoved,
+                        ["explicit_delete"] = true
+                    });
+                }
             }
 
             if (prune && !string.IsNullOrEmpty(sourceId))
@@ -581,6 +990,7 @@ namespace Bimmux.RevitDaemon
                 ["prune"] = prune,
                 ["fallback_types"] = fallbackTypes,
                 ["family_policy"] = normalizedFamilyPolicy,
+                ["keep_existing_levels"] = keepExistingLevels,
                 ["has_changes"] = (createCount + updateCount + adoptCount + deleteCount + conflicts.Count + sharedParamPlan.Actions.Count) > 0 || projInfoHasChanges || drawingsHasChanges,
                 ["summary"] = new Dictionary<string, object>(StringComparer.Ordinal)
                 {
@@ -599,6 +1009,10 @@ namespace Bimmux.RevitDaemon
                 ["warnings"] = planWarnings,
                 ["changes"] = changes
             };
+            if (baselineDiff != null)
+                planRes["baseline_diff"] = baselineDiff.ToDictionary();
+            if (levelCompensationPlan != null)
+                planRes["kept_levels"] = levelCompensationPlan.ToSummaryDictionary();
             if (drawingsPlan != null)
                 planRes["drawings"] = drawingsPlan;
             if (sharedParamPlan.Actions.Count > 0)

@@ -846,6 +846,45 @@ namespace Bimmux.RevitDaemon
             return res.Count > 0 ? res : null;
         }
 
+        private static Dictionary<string, object> ResolveBaselinePayload(
+            Dictionary<string, object> paramObj,
+            out string tempFileToCleanup)
+        {
+            tempFileToCleanup = null;
+            if (paramObj == null)
+                return null;
+
+            string baselinePath = JsonCodec.GetString(paramObj, "baseline_path", string.Empty);
+            if (!string.IsNullOrWhiteSpace(baselinePath))
+            {
+                baselinePath = baselinePath.Trim();
+                if (!File.Exists(baselinePath))
+                    throw new FileNotFoundException($"Out-of-band baseline IR file not found: '{baselinePath}'.", baselinePath);
+
+                if (JsonCodec.GetBool(paramObj, "baseline_delete_after_read", false))
+                    tempFileToCleanup = baselinePath;
+
+                string raw = File.ReadAllText(baselinePath, Encoding.UTF8);
+                return ParseIrOrNdjson(raw);
+            }
+
+            var baselineIr = JsonCodec.FindObject(paramObj, "baseline_ir");
+            if (baselineIr != null)
+                return baselineIr;
+
+            if (paramObj.TryGetValue("baseline_elements", out var elObj) && elObj is IList<object> elList)
+            {
+                return new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["schema_version"] = "0.3",
+                    ["units"] = JsonCodec.GetString(paramObj, "baseline_units", "mm") ?? "mm",
+                    ["elements"] = elList
+                };
+            }
+
+            return null;
+        }
+
         private async Task<Dictionary<string, object>> HandlePlanAsync(
             string reqId,
             Dictionary<string, object> paramObj,
@@ -858,16 +897,21 @@ namespace Bimmux.RevitDaemon
             string expectedDoc = JsonCodec.GetString(paramObj, "expected_doc", string.Empty);
             string sharedParamsPath = JsonCodec.GetString(paramObj, "shared_params", string.Empty);
             string familyPolicy = JsonCodec.GetString(paramObj, "family_policy", NativeFamilyPolicyHelper.PolicyExisting);
+            bool keepExistingLevels = JsonCodec.GetBool(paramObj, "keep_existing_levels", false);
             var onlyPatterns = ExtractStringListParam(paramObj, "only_patterns");
             var unmatchedIrOnlyPatterns = ExtractStringListParam(paramObj, "unmatched_ir_only_patterns");
+            var explicitDeleteKeys = ExtractStringListParam(paramObj, "explicit_delete_keys");
 
             string tempFileToCleanup = null;
+            string baselineTempToCleanup = null;
             try
             {
                 Dictionary<string, object> ir;
+                Dictionary<string, object> baselineIr;
                 try
                 {
                     ir = ResolveIrPayload(paramObj, out tempFileToCleanup);
+                    baselineIr = ResolveBaselinePayload(paramObj, out baselineTempToCleanup);
                 }
                 catch (Exception ex)
                 {
@@ -877,7 +921,7 @@ namespace Bimmux.RevitDaemon
                         ex.Message,
                         null,
                         sw,
-                        hint: "Ensure 'ir' is a valid Scene/BIM IR object or 'ir_path' points to a readable UTF-8 JSON/NDJSON file.");
+                        hint: "Ensure 'ir' and optional 'baseline_ir'/'baseline_path' are valid Scene/BIM IR payloads.");
                 }
 
                 var outcome = await _executor.ExecuteAsync((uiapp, warnings) =>
@@ -886,7 +930,7 @@ namespace Bimmux.RevitDaemon
                     if (doc == null)
                         throw new InvalidOperationException("No active Revit document is open.");
                     GuardPolicy.AssertExpectedDocument(doc, expectedDoc);
-                    return SyncEngine.Plan(doc, ir, prune, fallbackTypes, applyAnnotations, onlyPatterns, unmatchedIrOnlyPatterns, sharedParamsPath, familyPolicy);
+                    return SyncEngine.Plan(doc, ir, prune, fallbackTypes, applyAnnotations, onlyPatterns, unmatchedIrOnlyPatterns, sharedParamsPath, familyPolicy, baselineIr, explicitDeleteKeys, keepExistingLevels);
                 }, timeoutMs: timeoutMs, suppressDialogs: false).ConfigureAwait(false);
 
                 return outcome.Ok
@@ -896,6 +940,7 @@ namespace Bimmux.RevitDaemon
             finally
             {
                 TryDeleteTempFile(tempFileToCleanup);
+                TryDeleteTempFile(baselineTempToCleanup);
             }
         }
 
@@ -915,16 +960,21 @@ namespace Bimmux.RevitDaemon
             string familyPolicy = JsonCodec.GetString(paramObj, "family_policy", NativeFamilyPolicyHelper.PolicyExisting);
             bool allowLossy = JsonCodec.GetBool(paramObj, "allow_lossy", false);
             bool bisectOnRollback = JsonCodec.GetBool(paramObj, "bisect_on_rollback", false);
+            bool keepExistingLevels = JsonCodec.GetBool(paramObj, "keep_existing_levels", false);
             var onlyPatterns = ExtractStringListParam(paramObj, "only_patterns");
             var unmatchedIrOnlyPatterns = ExtractStringListParam(paramObj, "unmatched_ir_only_patterns");
+            var explicitDeleteKeys = ExtractStringListParam(paramObj, "explicit_delete_keys");
 
             string tempFileToCleanup = null;
+            string baselineTempToCleanup = null;
             try
             {
                 Dictionary<string, object> ir;
+                Dictionary<string, object> baselineIr;
                 try
                 {
                     ir = ResolveIrPayload(paramObj, out tempFileToCleanup);
+                    baselineIr = ResolveBaselinePayload(paramObj, out baselineTempToCleanup);
                 }
                 catch (Exception ex)
                 {
@@ -934,7 +984,7 @@ namespace Bimmux.RevitDaemon
                         ex.Message,
                         null,
                         sw,
-                        hint: "Ensure 'ir' is a valid Scene/BIM IR object or 'ir_path' points to a readable UTF-8 JSON/NDJSON file.");
+                        hint: "Ensure 'ir' and optional 'baseline_ir'/'baseline_path' are valid Scene/BIM IR payloads.");
                 }
 
                 int clampedTimeoutMs = Math.Max(1000, timeoutMs);
@@ -946,7 +996,7 @@ namespace Bimmux.RevitDaemon
                         throw new InvalidOperationException("No active Revit document is open.");
                     GuardPolicy.AssertExpectedDocument(doc, expectedDoc);
                     GuardPolicy.AssertWritable(doc, Process.GetCurrentProcess().Id, uiapp.Application.VersionNumber);
-                    return SyncEngine.Apply(doc, ir, prune, fallbackTypes, applyAnnotations, applyColors, baseDir, warnings, progress, ApplyBatch.FromParams(paramObj), onlyPatterns, unmatchedIrOnlyPatterns, sharedParamsPath, bisectOnRollback, familyPolicy, allowLossy);
+                    return SyncEngine.Apply(doc, ir, prune, fallbackTypes, applyAnnotations, applyColors, baseDir, warnings, progress, ApplyBatch.FromParams(paramObj), onlyPatterns, unmatchedIrOnlyPatterns, sharedParamsPath, bisectOnRollback, familyPolicy, allowLossy, baselineIr, explicitDeleteKeys, keepExistingLevels);
                 }, timeoutMs: clampedTimeoutMs, suppressDialogs: true, progress: progress).ConfigureAwait(false);
 
                 return outcome.Ok
@@ -956,6 +1006,7 @@ namespace Bimmux.RevitDaemon
             finally
             {
                 TryDeleteTempFile(tempFileToCleanup);
+                TryDeleteTempFile(baselineTempToCleanup);
             }
         }
 
