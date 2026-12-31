@@ -44,9 +44,9 @@ pub(super) fn map_revit_category_to_bimcraft(revit_cat: &str) -> &'static str {
         "OST_Doors" => "door",
         "OST_Windows" => "window",
         "OST_Columns" => "column",
-        "OST_StructuralColumns" => "structural_column",
-        "OST_StructuralFraming" => "structural_framing",
-        "OST_StructuralFoundation" => "structural_foundation",
+        "OST_StructuralColumns" => "structuralcolumn",
+        "OST_StructuralFraming" => "beam",
+        "OST_StructuralFoundation" => "generic",
         "OST_Furniture" | "OST_FurnitureSystems" => "furniture",
         "OST_Casework" => "casework",
         "OST_PlumbingFixtures" => "plumbing",
@@ -54,63 +54,62 @@ pub(super) fn map_revit_category_to_bimcraft(revit_cat: &str) -> &'static str {
         "OST_PipeAccessory" => "pipeaccessory",
         "OST_DuctFitting" => "ductfitting",
         "OST_DuctAccessory" => "ductaccessory",
+        "OST_DuctTerminal" => "airterminal",
+        "OST_CableTrayFitting" => "cabletrayfitting",
+        "OST_ConduitFitting" => "conduitfitting",
+        "OST_AudioVisualDevices" => "audiovisual",
+        "OST_FireProtection" => "fireprotection",
+        "OST_FireAlarmDevices" => "firealarm",
+        "OST_Sprinklers" => "irrigationsprinkler",
         "OST_LightingFixtures" => "lighting",
         "OST_MechanicalEquipment" => "mechanical",
-        "OST_ElectricalEquipment" => "electrical",
-        "OST_ElectricalFixtures" => "electrical_fixture",
+        "OST_ElectricalEquipment" => "equipment",
+        "OST_ElectricalFixtures" => "outlet",
         "OST_SpecialityEquipment" => "specialty",
         "OST_Planting" => "planting",
-        "OST_Site" => "site",
+        "OST_Site" | "OST_Parking" => "site",
         "OST_Entourage" => "entourage",
-        "OST_Parking" => "parking",
-        "OST_DuctTerminal" => "airterminal",
         "OST_ProfileFamilies" => "profile",
         "OST_GenericModel" => "generic",
         _ => "generic",
     }
 }
 
+/// Exact canonical lowercase tokens accepted by upstream BIMCraft `family::Category` serde enum.
 pub(super) fn is_valid_bimc_family_category(cat: &str) -> bool {
-    let norm = cat.trim().to_ascii_lowercase().replace(['-', ' '], "_");
     matches!(
-        norm.as_str(),
+        cat,
         "column"
-            | "structural_column"
-            | "structural_framing"
-            | "structural_foundation"
+            | "structuralcolumn"
+            | "beam"
             | "furniture"
             | "casework"
             | "plumbing"
-            | "plumbing_fixture"
-            | "plumbing_fixtures"
             | "drain"
             | "pipefitting"
             | "pipeaccessory"
             | "ductfitting"
             | "ductaccessory"
+            | "airterminal"
+            | "cabletrayfitting"
+            | "conduitfitting"
+            | "audiovisual"
+            | "fireprotection"
+            | "firealarm"
+            | "irrigationsprinkler"
+            | "irrigationvalve"
             | "mechanical"
-            | "mechanical_equipment"
             | "equipment"
-            | "electrical"
-            | "electrical_equipment"
-            | "electrical_fixture"
-            | "electrical_fixtures"
-            | "specialty"
-            | "specialty_equipment"
-            | "planting"
-            | "site"
-            | "entourage"
-            | "parking"
             | "outlet"
             | "switch"
-            | "airterminal"
             | "earthing"
             | "inspectionbox"
             | "lighting"
-            | "lighting_fixture"
-            | "lighting_fixtures"
+            | "specialty"
+            | "planting"
+            | "site"
+            | "entourage"
             | "generic"
-            | "generic_model"
             | "dataoutlet"
             | "voiceoutlet"
             | "patchpanel"
@@ -118,6 +117,51 @@ pub(super) fn is_valid_bimc_family_category(cat: &str) -> bool {
             | "door"
             | "window"
     )
+}
+
+fn normalize_bimc_component_category_token(raw: &str) -> Option<&'static str> {
+    let norm = raw.trim().to_ascii_lowercase().replace(['-', ' '], "_");
+    let canonical = match norm.as_str() {
+        "column" | "columns" => "column",
+        "structuralcolumn" | "structural_column" | "structural_columns" => "structuralcolumn",
+        "beam" | "beams" | "structural_framing" | "structuralframing" => "beam",
+        "furniture" | "furniture_system" | "furniture_systems" => "furniture",
+        "casework" => "casework",
+        "plumbing" | "plumbing_fixture" | "plumbing_fixtures" => "plumbing",
+        "drain" => "drain",
+        "pipefitting" | "pipe_fitting" | "pipe_fittings" => "pipefitting",
+        "pipeaccessory" | "pipe_accessory" | "pipe_accessories" => "pipeaccessory",
+        "ductfitting" | "duct_fitting" | "duct_fittings" => "ductfitting",
+        "ductaccessory" | "duct_accessory" | "duct_accessories" => "ductaccessory",
+        "airterminal" | "air_terminal" | "air_terminals" => "airterminal",
+        "cabletrayfitting" | "cable_tray_fitting" | "cable_tray_fittings" => "cabletrayfitting",
+        "conduitfitting" | "conduit_fitting" | "conduit_fittings" => "conduitfitting",
+        "audiovisual" | "audio_visual" => "audiovisual",
+        "fireprotection" | "fire_protection" => "fireprotection",
+        "firealarm" | "fire_alarm" => "firealarm",
+        "irrigationsprinkler" | "irrigation_sprinkler" => "irrigationsprinkler",
+        "irrigationvalve" | "irrigation_valve" => "irrigationvalve",
+        "mechanical" | "mechanical_equipment" | "mechanicalequipment" => "mechanical",
+        "equipment" | "electrical" | "electrical_equipment" | "electricalequipment" => "equipment",
+        "outlet" | "electrical_fixture" | "electrical_fixtures" | "electricalfixture"
+        | "electricalfixtures" => "outlet",
+        "switch" => "switch",
+        "earthing" => "earthing",
+        "inspectionbox" => "inspectionbox",
+        "lighting" | "lighting_fixture" | "lighting_fixtures" => "lighting",
+        "specialty" | "specialty_equipment" | "speciality" | "speciality_equipment" => "specialty",
+        "planting" => "planting",
+        "site" | "parking" => "site",
+        "entourage" => "entourage",
+        "dataoutlet" => "dataoutlet",
+        "voiceoutlet" => "voiceoutlet",
+        "patchpanel" => "patchpanel",
+        "rack" => "rack",
+        "generic" | "generic_model" | "generic_models" | "structural_foundation"
+        | "foundation" => "generic",
+        _ => return None,
+    };
+    is_valid_bimc_family_category(canonical).then_some(canonical)
 }
 
 pub(super) fn resolve_bimc_component_category(fdef: Option<&Value>) -> &'static str {
@@ -128,43 +172,9 @@ pub(super) fn resolve_bimc_component_category(fdef: Option<&Value>) -> &'static 
             .and_then(Value::as_str)
             .map(str::trim)
         {
-            let norm = bc.to_ascii_lowercase().replace(['-', ' '], "_");
             // Never return door/window/annotation/title_block/profile for a placed Component.
-            if is_valid_bimc_family_category(&norm) && !matches!(norm.as_str(), "door" | "window") {
-                return match norm.as_str() {
-                    "column" => "column",
-                    "structural_column" => "structural_column",
-                    "structural_framing" => "structural_framing",
-                    "structural_foundation" => "structural_foundation",
-                    "furniture" => "furniture",
-                    "casework" => "casework",
-                    "plumbing" | "plumbing_fixture" | "plumbing_fixtures" => "plumbing",
-                    "drain" => "drain",
-                    "pipefitting" => "pipefitting",
-                    "pipeaccessory" => "pipeaccessory",
-                    "ductfitting" => "ductfitting",
-                    "ductaccessory" => "ductaccessory",
-                    "mechanical" | "mechanical_equipment" => "mechanical",
-                    "equipment" => "equipment",
-                    "electrical" | "electrical_equipment" => "electrical",
-                    "electrical_fixture" | "electrical_fixtures" => "electrical_fixture",
-                    "specialty" | "specialty_equipment" => "specialty",
-                    "planting" => "planting",
-                    "site" => "site",
-                    "entourage" => "entourage",
-                    "parking" => "parking",
-                    "outlet" => "outlet",
-                    "switch" => "switch",
-                    "airterminal" => "airterminal",
-                    "earthing" => "earthing",
-                    "inspectionbox" => "inspectionbox",
-                    "lighting" | "lighting_fixture" | "lighting_fixtures" => "lighting",
-                    "dataoutlet" => "dataoutlet",
-                    "voiceoutlet" => "voiceoutlet",
-                    "patchpanel" => "patchpanel",
-                    "rack" => "rack",
-                    _ => "generic",
-                };
+            if let Some(canonical) = normalize_bimc_component_category_token(bc) {
+                return canonical;
             }
         }
         if let Some(rc) = fd.get("category").and_then(Value::as_str) {

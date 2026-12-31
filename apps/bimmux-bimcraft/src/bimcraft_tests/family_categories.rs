@@ -1,6 +1,8 @@
 use super::*;
 use crate::bimcraft::family_emit::map_bimcraft_family_category;
-use crate::bimcraft::family_write::{map_revit_category_to_bimcraft, resolve_bimc_component_category};
+use crate::bimcraft::family_write::{
+    is_valid_bimc_family_category, map_revit_category_to_bimcraft, resolve_bimc_component_category,
+};
 
 fn make_box_family(category: &str) -> Value {
     json!({
@@ -31,6 +33,8 @@ fn arc257_maps_all_bimcraft_loadable_family_categories_without_fallback_warning(
     let cases: &[(&str, &str, &str)] = &[
         ("Column_Custom", "column", "OST_Columns"),
         ("StructCol_Custom", "structural_column", "OST_StructuralColumns"),
+        ("StructCol_Exact", "structuralcolumn", "OST_StructuralColumns"),
+        ("Beam_Custom", "beam", "OST_StructuralFraming"),
         ("AHU_Unit", "mechanical", "OST_MechanicalEquipment"),
         ("Chiller_Unit", "mechanical_equipment", "OST_MechanicalEquipment"),
         ("Desk_Unit", "furniture", "OST_Furniture"),
@@ -46,10 +50,19 @@ fn arc257_maps_all_bimcraft_loadable_family_categories_without_fallback_warning(
         ("Lamp_Unit", "lighting", "OST_LightingFixtures"),
         ("Sconce_Unit", "lighting_fixture", "OST_LightingFixtures"),
         ("Track_Unit", "lighting_fixtures", "OST_LightingFixtures"),
+        ("Board_Unit", "equipment", "OST_ElectricalEquipment"),
         ("Panel_Unit", "electrical", "OST_ElectricalEquipment"),
         ("Switchgear_Unit", "electrical_equipment", "OST_ElectricalEquipment"),
+        ("Outlet_Unit", "outlet", "OST_ElectricalFixtures"),
         ("Socket_Unit", "electrical_fixture", "OST_ElectricalFixtures"),
         ("Dimmer_Unit", "electrical_fixtures", "OST_ElectricalFixtures"),
+        ("CableTrayFit_Unit", "cabletrayfitting", "OST_CableTrayFitting"),
+        ("ConduitFit_Unit", "conduitfitting", "OST_ConduitFitting"),
+        ("AV_Unit", "audiovisual", "OST_AudioVisualDevices"),
+        ("FireProt_Unit", "fireprotection", "OST_FireProtection"),
+        ("FireAlarm_Unit", "firealarm", "OST_FireAlarmDevices"),
+        ("Sprinkler_Unit", "irrigationsprinkler", "OST_Sprinklers"),
+        ("Valve_Unit", "irrigationvalve", "OST_PipeAccessory"),
         ("Generic_Box", "generic", "OST_GenericModel"),
         ("Generic_Model_Box", "generic_model", "OST_GenericModel"),
     ];
@@ -143,6 +156,11 @@ fn arc257_emits_structured_warning_on_unmapped_family_category_and_not_on_empty(
             "Uncategorized_Part": {
                 "types": { "Default": {} },
                 "forms": []
+            },
+            "Baluster_Part": {
+                "category": "baluster",
+                "types": { "Default": {} },
+                "forms": []
             }
         },
         "elements": {
@@ -166,10 +184,14 @@ fn arc257_emits_structured_warning_on_unmapped_family_category_and_not_on_empty(
         }
     });
 
-    let mut ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+    let mut ir = convert_bimc_project(&project, None, None, "internal", None, true).unwrap();
     validate_and_enrich_ir(&mut ir).unwrap();
 
     let fdefs = ir["family_definitions"].as_array().unwrap();
+    assert!(
+        fdefs.iter().all(|f| f["name"] != "Baluster_Part"),
+        "baluster families should be skipped without emitting family_definitions or fallback warnings"
+    );
     let mystery = fdefs
         .iter()
         .find(|f| f["name"] == "Mystery_Part")
@@ -199,28 +221,46 @@ fn arc257_bidirectional_roundtrip_revit_ost_to_bimcraft_and_back() {
         ("OST_Doors", "door"),
         ("OST_Windows", "window"),
         ("OST_Columns", "column"),
-        ("OST_StructuralColumns", "structural_column"),
+        ("OST_StructuralColumns", "structuralcolumn"),
+        ("OST_StructuralFraming", "beam"),
         ("OST_MechanicalEquipment", "mechanical"),
         ("OST_Furniture", "furniture"),
         ("OST_Casework", "casework"),
         ("OST_PlumbingFixtures", "plumbing"),
+        ("OST_DuctFitting", "ductfitting"),
+        ("OST_DuctAccessory", "ductaccessory"),
+        ("OST_DuctTerminal", "airterminal"),
+        ("OST_CableTrayFitting", "cabletrayfitting"),
+        ("OST_ConduitFitting", "conduitfitting"),
+        ("OST_AudioVisualDevices", "audiovisual"),
+        ("OST_FireProtection", "fireprotection"),
+        ("OST_FireAlarmDevices", "firealarm"),
+        ("OST_Sprinklers", "irrigationsprinkler"),
         ("OST_SpecialityEquipment", "specialty"),
         ("OST_Planting", "planting"),
         ("OST_Site", "site"),
         ("OST_Entourage", "entourage"),
         ("OST_LightingFixtures", "lighting"),
-        ("OST_ElectricalEquipment", "electrical"),
-        ("OST_ElectricalFixtures", "electrical_fixture"),
+        ("OST_ElectricalEquipment", "equipment"),
+        ("OST_ElectricalFixtures", "outlet"),
         ("OST_GenericModel", "generic"),
     ];
 
     for (ost, expected_bc) in roundtrip_ost {
         let bc = map_revit_category_to_bimcraft(ost);
         assert_eq!(bc, expected_bc, "OST -> BIMCraft mismatch for {ost}");
+        assert!(
+            is_valid_bimc_family_category(bc),
+            "emitted BIMCraft token '{bc}' for {ost} must be a valid BIMCraft Category variant"
+        );
         let (back_ost, _, mapped) = map_bimcraft_family_category(bc);
         assert!(mapped, "BIMCraft '{bc}' must map without fallback");
         assert_eq!(back_ost, ost, "round-trip mismatch for {ost} -> {bc}");
     }
+
+    // Categories without dedicated BIMCraft variants map to valid BIMCraft tokens (never invalid serde strings)
+    assert_eq!(map_revit_category_to_bimcraft("OST_StructuralFoundation"), "generic");
+    assert_eq!(map_revit_category_to_bimcraft("OST_Parking"), "site");
 
     // Verify full IR -> BIMCraft write -> IR read roundtrip for component families
     let ir_in = json!({
@@ -237,12 +277,28 @@ fn arc257_bidirectional_roundtrip_revit_ost_to_bimcraft_and_back() {
                 "baked": { "Default": { "mesh": { "vertices": [[0,0,0],[300,0,0],[300,300,0],[0,300,0],[0,0,3000],[300,0,3000],[300,300,3000],[0,300,3000]], "faces": [[0,1,2],[0,2,3],[4,5,6],[4,6,7]] } } }
             },
             {
+                "key": "sample/StructCol_Custom",
+                "name": "StructCol_Custom",
+                "category": "OST_StructuralColumns",
+                "hosting": "level",
+                "types": [{ "key": "Default", "name": "Default", "values": {} }],
+                "baked": { "Default": { "mesh": { "vertices": [[0,0,0],[400,0,0],[400,400,0],[0,400,0],[0,0,3000],[400,0,3000],[400,400,3000],[0,400,3000]], "faces": [[0,1,2],[0,2,3],[4,5,6],[4,6,7]] } } }
+            },
+            {
                 "key": "sample/AHU_Unit",
                 "name": "AHU_Unit",
                 "category": "OST_MechanicalEquipment",
                 "hosting": "level",
                 "types": [{ "key": "Default", "name": "Default", "values": {} }],
                 "baked": { "Default": { "mesh": { "vertices": [[0,0,0],[1000,0,0],[1000,800,0],[0,800,0],[0,0,600],[1000,0,600],[1000,800,600],[0,800,600]], "faces": [[0,1,2],[0,2,3],[4,5,6],[4,6,7]] } } }
+            },
+            {
+                "key": "sample/Panel_Unit",
+                "name": "Panel_Unit",
+                "category": "OST_ElectricalEquipment",
+                "hosting": "level",
+                "types": [{ "key": "Default", "name": "Default", "values": {} }],
+                "baked": { "Default": { "mesh": { "vertices": [[0,0,0],[600,0,0],[600,250,0],[0,250,0],[0,0,800],[600,0,800],[600,250,800],[0,250,800]], "faces": [[0,1,2],[0,2,3],[4,5,6],[4,6,7]] } } }
             },
             {
                 "key": "sample/Kitchen_Hood",
@@ -256,23 +312,48 @@ fn arc257_bidirectional_roundtrip_revit_ost_to_bimcraft_and_back() {
         "elements": [
             { "sync_key": "lvl/1", "kind": "level", "name": "Level 1", "elevation": 0.0 },
             { "sync_key": "el/col", "kind": "family_instance", "family_ref": "sample/Column_Custom", "family_name": "Column_Custom", "type_name": "Default", "level": "Level 1", "location": [0.0, 0.0, 0.0] },
+            { "sync_key": "el/scol", "kind": "family_instance", "family_ref": "sample/StructCol_Custom", "family_name": "StructCol_Custom", "type_name": "Default", "level": "Level 1", "location": [1000.0, 0.0, 0.0] },
             { "sync_key": "el/ahu", "kind": "family_instance", "family_ref": "sample/AHU_Unit", "family_name": "AHU_Unit", "type_name": "Default", "level": "Level 1", "location": [2000.0, 0.0, 0.0] },
+            { "sync_key": "el/panel", "kind": "family_instance", "family_ref": "sample/Panel_Unit", "family_name": "Panel_Unit", "type_name": "Default", "level": "Level 1", "location": [3000.0, 0.0, 0.0] },
             { "sync_key": "el/hood", "kind": "family_instance", "family_ref": "sample/Kitchen_Hood", "family_name": "Kitchen_Hood", "type_name": "Default", "level": "Level 1", "location": [4000.0, 0.0, 0.0] }
         ]
     });
 
     let (bimc, _, _) = convert_ir_to_bimc_project(&ir_in, None, Some("Roundtrip")).unwrap();
     assert_eq!(bimc["families"]["Column_Custom"]["category"], "column");
+    assert_eq!(bimc["families"]["StructCol_Custom"]["category"], "structuralcolumn");
     assert_eq!(bimc["families"]["AHU_Unit"]["category"], "mechanical");
+    assert_eq!(bimc["families"]["Panel_Unit"]["category"], "equipment");
     assert_eq!(bimc["families"]["Kitchen_Hood"]["category"], "specialty");
 
-    // And resolve_bimc_component_category preserves explicit source_meta.bimcraft_category
+    // resolve_bimc_component_category preserves canonical tokens and normalizes aliases to valid BIMCraft tokens
     assert_eq!(
         resolve_bimc_component_category(Some(&json!({
             "category": "OST_MechanicalEquipment",
             "source_meta": { "bimcraft_category": "mechanical" }
         }))),
         "mechanical"
+    );
+    assert_eq!(
+        resolve_bimc_component_category(Some(&json!({
+            "category": "OST_StructuralColumns",
+            "source_meta": { "bimcraft_category": "structural_column" }
+        }))),
+        "structuralcolumn"
+    );
+    assert_eq!(
+        resolve_bimc_component_category(Some(&json!({
+            "category": "OST_ElectricalEquipment",
+            "source_meta": { "bimcraft_category": "electrical_equipment" }
+        }))),
+        "equipment"
+    );
+    assert_eq!(
+        resolve_bimc_component_category(Some(&json!({
+            "category": "OST_ElectricalFixtures",
+            "source_meta": { "bimcraft_category": "electrical_fixture" }
+        }))),
+        "outlet"
     );
     assert_eq!(
         resolve_bimc_component_category(Some(&json!({
@@ -288,8 +369,16 @@ fn arc257_bidirectional_roundtrip_revit_ost_to_bimcraft_and_back() {
         "OST_Columns"
     );
     assert_eq!(
+        fdefs_back.iter().find(|f| f["name"] == "StructCol_Custom").unwrap()["category"],
+        "OST_StructuralColumns"
+    );
+    assert_eq!(
         fdefs_back.iter().find(|f| f["name"] == "AHU_Unit").unwrap()["category"],
         "OST_MechanicalEquipment"
+    );
+    assert_eq!(
+        fdefs_back.iter().find(|f| f["name"] == "Panel_Unit").unwrap()["category"],
+        "OST_ElectricalEquipment"
     );
     assert_eq!(
         fdefs_back.iter().find(|f| f["name"] == "Kitchen_Hood").unwrap()["category"],

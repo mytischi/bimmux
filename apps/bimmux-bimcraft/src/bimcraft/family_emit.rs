@@ -51,17 +51,26 @@ pub(super) fn map_bimcraft_family_category(cat: &str) -> (&'static str, &'static
         "airterminal" | "air_terminal" | "air_terminals" | "duct_terminal" => {
             ("OST_DuctTerminal", "level", true)
         }
+        "cabletrayfitting" | "cable_tray_fitting" | "cable_tray_fittings" => {
+            ("OST_CableTrayFitting", "level", true)
+        }
+        "conduitfitting" | "conduit_fitting" | "conduit_fittings" => {
+            ("OST_ConduitFitting", "level", true)
+        }
+        "audiovisual" | "audio_visual" => ("OST_AudioVisualDevices", "level", true),
+        "fireprotection" | "fire_protection" => ("OST_FireProtection", "level", true),
+        "firealarm" | "fire_alarm" => ("OST_FireAlarmDevices", "level", true),
+        "irrigationsprinkler" | "irrigation_sprinkler" => ("OST_Sprinklers", "level", true),
+        "irrigationvalve" | "irrigation_valve" => ("OST_PipeAccessory", "level", true),
         "lighting"
         | "lighting_fixture"
         | "lighting_fixtures"
         | "lightingfixture"
         | "lightingfixtures" => ("OST_LightingFixtures", "level", true),
-        "mechanical"
-        | "mechanical_equipment"
-        | "mechanicalequipment"
-        | "equipment"
-        | "rack" => ("OST_MechanicalEquipment", "level", true),
-        "electrical" | "electrical_equipment" | "electricalequipment" => {
+        "mechanical" | "mechanical_equipment" | "mechanicalequipment" | "rack" => {
+            ("OST_MechanicalEquipment", "level", true)
+        }
+        "equipment" | "electrical" | "electrical_equipment" | "electricalequipment" => {
             ("OST_ElectricalEquipment", "level", true)
         }
         "electrical_fixture"
@@ -644,7 +653,10 @@ pub(super) fn emit_family_definition_recursive(
     } else {
         raw_bc_cat
     };
-    if bc_cat.eq_ignore_ascii_case("title_block") || bc_cat.eq_ignore_ascii_case("annotation") {
+    if bc_cat.eq_ignore_ascii_case("title_block")
+        || bc_cat.eq_ignore_ascii_case("annotation")
+        || bc_cat.eq_ignore_ascii_case("baluster")
+    {
         return Ok(());
     }
 
