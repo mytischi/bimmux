@@ -157,5 +157,38 @@ namespace Bimmux.RevitDaemon.Tests
             Assert.Equal(2.0, negFlipped.Start, 6);
             Assert.Equal(10.0, negFlipped.End, 6);
         }
+
+        [Fact]
+        public void TryValidateForRevit_AcceptsHorizontalDownward_AndRejectsTiltedOrUpward()
+        {
+            // Valid horizontal normal + default downward thickness_side -> accepted
+            var validEl = MakeBarrelVaultRoofEl();
+            Assert.True(RoofExtrusionHelper.TryParse(validEl, out var validSpec, out _));
+            Assert.True(RoofExtrusionHelper.TryValidateForRevit(validSpec, out var okCode, out var okErr, out _), okErr);
+            Assert.Null(okCode);
+
+            // Tilted normal [0, 0.707, 0.707] -> rejected with UNSUPPORTED_ROOF_EXTRUSION_NORMAL
+            var tiltedEl = MakeBarrelVaultRoofEl();
+            ((Dictionary<string, object>)tiltedEl["extrusion"])["normal"] = new List<object> { 0.0, 0.7071, 0.7071 };
+            Assert.True(RoofExtrusionHelper.TryParse(tiltedEl, out var tiltedSpec, out _));
+            Assert.False(RoofExtrusionHelper.TryValidateForRevit(tiltedSpec, out var tiltCode, out var tiltErr, out _));
+            Assert.Equal("UNSUPPORTED_ROOF_EXTRUSION_NORMAL", tiltCode);
+            Assert.Contains("horizontal", tiltErr, StringComparison.OrdinalIgnoreCase);
+
+            // Vertical normal [0, 0, 1] -> rejected with UNSUPPORTED_ROOF_EXTRUSION_NORMAL
+            var vertEl = MakeBarrelVaultRoofEl();
+            ((Dictionary<string, object>)vertEl["extrusion"])["normal"] = new List<object> { 0.0, 0.0, 1.0 };
+            Assert.True(RoofExtrusionHelper.TryParse(vertEl, out var vertSpec, out _));
+            Assert.False(RoofExtrusionHelper.TryValidateForRevit(vertSpec, out var vertCode, out _, out _));
+            Assert.Equal("UNSUPPORTED_ROOF_EXTRUSION_NORMAL", vertCode);
+
+            // Upward thickness_side -> rejected with UNSUPPORTED_ROOF_EXTRUSION_THICKNESS_SIDE
+            var upwardEl = MakeBarrelVaultRoofEl();
+            ((Dictionary<string, object>)upwardEl["extrusion"])["thickness_side"] = "up";
+            Assert.True(RoofExtrusionHelper.TryParse(upwardEl, out var upwardSpec, out _));
+            Assert.False(RoofExtrusionHelper.TryValidateForRevit(upwardSpec, out var upCode, out var upErr, out _));
+            Assert.Equal("UNSUPPORTED_ROOF_EXTRUSION_THICKNESS_SIDE", upCode);
+            Assert.Contains("downward", upErr, StringComparison.OrdinalIgnoreCase);
+        }
     }
 }

@@ -183,3 +183,126 @@ fn arc250_skipped_elements_emit_explicit_diagnostics_and_summary_count() {
     assert_eq!(summary["metrics"]["counts_by_kind"]["custom_sculpture"], 1);
     assert_eq!(read_post::count_skipped_elements_in_ir(&ir), 3);
 }
+
+#[test]
+fn arc250_extrusion_roof_write_roundtrip_preserves_non_level_origin_z_and_tilted_plane() {
+    // Case 1: Vertical plane where IR `origin[2]` differs from `lvl_elev + offset`:
+    //   - Roof A: level at 3000 mm, offset 0, origin at Z=0, profile at Z=3000..6000
+    //   - Roof B: level at 3000 mm, offset 0, origin at Z=4500, profile at Z=4500..6000
+    // Case 2: Tilted normal [0, 1/sqrt(2), 1/sqrt(2)] (non-horizontal extrusion direction).
+    let inv_s2 = std::f64::consts::FRAC_1_SQRT_2;
+    let ir = json!({
+        "schema_version": "0.3",
+        "units": "mm",
+        "source": { "id": "test:extrusion-origin-z" },
+        "system_types": [
+            { "kind": "roof", "name": "Roof_Shell_100", "thickness_mm": 100.0 }
+        ],
+        "elements": [
+            { "sync_key": "lvl/L2", "kind": "level", "name": "Level 2", "elevation": 3000.0 },
+            {
+                "sync_key": "roof/origin_zero",
+                "kind": "roof",
+                "level": "Level 2",
+                "type_name": "Roof_Shell_100",
+                "thickness_mm": 100.0,
+                "offset": 0.0,
+                "extrusion": {
+                    "origin": [0.0, 0.0, 0.0],
+                    "u_axis": [1.0, 0.0, 0.0],
+                    "normal": [0.0, 1.0, 0.0],
+                    "extrusion_start": 0.0,
+                    "extrusion_end": 5000.0,
+                    "profile": [
+                        { "type": "line", "start": [0.0, 0.0, 3000.0], "end": [3000.0, 0.0, 6000.0] },
+                        { "type": "line", "start": [3000.0, 0.0, 6000.0], "end": [6000.0, 0.0, 3000.0] }
+                    ]
+                }
+            },
+            {
+                "sync_key": "roof/origin_elevated",
+                "kind": "roof",
+                "level": "Level 2",
+                "type_name": "Roof_Shell_100",
+                "thickness_mm": 100.0,
+                "offset": 0.0,
+                "extrusion": {
+                    "origin": [0.0, 0.0, 4500.0],
+                    "u_axis": [1.0, 0.0, 0.0],
+                    "normal": [0.0, 1.0, 0.0],
+                    "extrusion_start": 0.0,
+                    "extrusion_end": 5000.0,
+                    "profile": [
+                        { "type": "arc", "start": [0.0, 0.0, 4500.0], "mid": [1500.0, 0.0, 6000.0], "end": [3000.0, 0.0, 4500.0] }
+                    ]
+                }
+            },
+            {
+                "sync_key": "roof/tilted_plane",
+                "kind": "roof",
+                "level": "Level 2",
+                "type_name": "Roof_Shell_100",
+                "thickness_mm": 100.0,
+                "offset": 0.0,
+                "extrusion": {
+                    "origin": [0.0, 0.0, 3500.0],
+                    "u_axis": [1.0, 0.0, 0.0],
+                    "normal": [0.0, inv_s2, inv_s2],
+                    "extrusion_start": 0.0,
+                    "extrusion_end": 4000.0,
+                    "profile": [
+                        { "type": "line", "start": [0.0, 0.0, 3500.0], "end": [4000.0, 0.0, 3500.0] }
+                    ]
+                }
+            }
+        ]
+    });
+
+    let written = convert_ir_to_bimc_project_with_diagnostics(&ir, None, None).unwrap();
+    assert_eq!(written.skipped, 0);
+
+    let mut ir2 = convert_bimc_project(&written.project, None, None, "internal", None, false).unwrap();
+    validate_and_enrich_ir(&mut ir2).unwrap();
+
+    let bbox_of = |el: &Value| -> ([f64; 3], [f64; 3], f64) {
+        let mesh = bimmux_geom::build_roof_mesh_from_ir(el, &[], 1.0, 3000.0, 100.0)
+            .expect("extrusion roof mesh");
+        assert!(bimmux_geom::mesh_is_closed(&mesh));
+        let mut mn = [f64::INFINITY; 3];
+        let mut mx = [f64::NEG_INFINITY; 3];
+        for v in &mesh.0 {
+            for k in 0..3 {
+                mn[k] = mn[k].min(v[k]);
+                mx[k] = mx[k].max(v[k]);
+            }
+        }
+        (mn, mx, bimmux_geom::mesh_signed_volume(&mesh))
+    };
+
+    for sk in ["roof/origin_zero", "roof/origin_elevated", "roof/tilted_plane"] {
+        let orig = ir["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["sync_key"] == sk)
+            .unwrap();
+        let rt = ir2["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["sync_key"] == sk)
+            .unwrap();
+        let (mn1, mx1, v1) = bbox_of(orig);
+        let (mn2, mx2, v2) = bbox_of(rt);
+        for k in 0..3 {
+            assert!(
+                (mn1[k] - mn2[k]).abs() < 0.5 && (mx1[k] - mx2[k]).abs() < 0.5,
+                "{sk} axis {k} bbox drifted across round-trip: orig=({mn1:?}..{mx1:?}) rt=({mn2:?}..{mx2:?})"
+            );
+        }
+        assert!(
+            (v1 - v2).abs() / v1 < 1e-4,
+            "{sk} volume drifted across round-trip: orig={v1} rt={v2}"
+        );
+    }
+}

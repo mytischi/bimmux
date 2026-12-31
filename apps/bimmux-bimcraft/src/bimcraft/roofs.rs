@@ -665,7 +665,15 @@ pub(super) fn convert_bimc_roof_extrusion_for_read(
                 .get("u_axis")
                 .or_else(|| plane_obj.get("x"))
                 .and_then(|uv| read_vec3(Some(uv)))
-                .and_then(normalize3)
+                .and_then(|raw_u| {
+                    let un = dot3(raw_u, n);
+                    let uv = dot3(raw_u, v);
+                    normalize3([
+                        raw_u[0] - n[0] * un - v[0] * uv,
+                        raw_u[1] - n[1] * un - v[1] * uv,
+                        raw_u[2] - n[2] * un - v[2] * uv,
+                    ])
+                })
                 .or_else(|| normalize3(cross3(n, v)))
                 .ok_or_else(|| "extrusion.plane degenerate u_axis".to_string())?;
             (orig, u, v, n)
@@ -924,9 +932,16 @@ pub(super) fn convert_bimc_roof_extrusion_for_read(
 }
 
 /// Convert an IR roof `extrusion` object back into BIMCraft `Roof.extrusion` fields on write.
+///
+/// Preserves exact 3D Z-elevation when `origin[2] != lvl_elev + offset_mm` by anchoring vertical
+/// reference planes to `(origin[0], origin[1], lvl_elev + offset_mm)` (so `v` is relative to
+/// `lvl_elev + offset_mm` matching `convert_bimc_roof_extrusion_for_read`), and emits a full 3D
+/// `plane` object when the extrusion normal is tilted (`|normal.z| > 1e-4`).
 pub(super) fn apply_ir_roof_extrusion_to_bimc_rec(
     rec: &mut Map<String, Value>,
     el: &Value,
+    lvl_elev: f64,
+    offset_mm: f64,
     unit_scale: f64,
 ) -> Result<(), String> {
     let ext = el
@@ -939,6 +954,7 @@ pub(super) fn apply_ir_roof_extrusion_to_bimc_rec(
     let normal = read_vec3(ext.get("normal"))
         .and_then(normalize3)
         .ok_or_else(|| "invalid extrusion.normal".to_string())?;
+    let is_tilted_normal = normal[2].abs() > 1e-4;
     let up_seed = if normal[2].abs() < 0.999 {
         [0.0, 0.0, 1.0]
     } else {
@@ -954,7 +970,15 @@ pub(super) fn apply_ir_roof_extrusion_to_bimc_rec(
     let u_axis = ext
         .get("u_axis")
         .and_then(|v| read_vec3(Some(v)))
-        .and_then(normalize3)
+        .and_then(|raw_u| {
+            let un = dot3(raw_u, normal);
+            let uv = dot3(raw_u, v_axis);
+            normalize3([
+                raw_u[0] - normal[0] * un - v_axis[0] * uv,
+                raw_u[1] - normal[1] * un - v_axis[1] * uv,
+                raw_u[2] - normal[2] * un - v_axis[2] * uv,
+            ])
+        })
         .or_else(|| normalize3(cross3(normal, v_axis)))
         .ok_or_else(|| "degenerate extrusion u_axis".to_string())?;
 
@@ -980,8 +1004,21 @@ pub(super) fn apply_ir_roof_extrusion_to_bimc_rec(
         .filter(|a| !a.is_empty())
         .ok_or_else(|| "missing extrusion.profile".to_string())?;
 
+    // For vertical reference planes (`normal.z == 0`), anchor the projected `(u, v)` frame at
+    // `z = lvl_elev + offset_mm` so `line`-based BIMCraft read restores exact 3D Z coordinates
+    // even when IR `origin[2] != lvl_elev + offset_mm`.
+    let anchor_origin = if is_tilted_normal {
+        origin
+    } else {
+        [origin[0], origin[1], lvl_elev + offset_mm]
+    };
+
     let proj2 = |p: [f64; 3]| -> [f64; 2] {
-        let d = [p[0] - origin[0], p[1] - origin[1], p[2] - origin[2]];
+        let d = [
+            p[0] - anchor_origin[0],
+            p[1] - anchor_origin[1],
+            p[2] - anchor_origin[2],
+        ];
         [dot3(d, u_axis), dot3(d, v_axis)]
     };
 
@@ -1020,22 +1057,6 @@ pub(super) fn apply_ir_roof_extrusion_to_bimc_rec(
         return Err("extrusion.profile contains no valid segments".to_string());
     }
 
-    let line_len = max_u.max(1000.0);
-    let line_p0 = [origin[0], origin[1]];
-    let line_p1 = [origin[0] + u_axis[0] * line_len, origin[1] + u_axis[1] * line_len];
-
-    // Check if the IR normal matches the default left-hand normal of `line` ([-uy, ux, 0]);
-    // if flipped, negate from/to so the BIMCraft extrusion sweeps the exact same 3D volume.
-    let default_left_n = [-u_axis[1], u_axis[0], 0.0];
-    let n_dot = dot3(normal, default_left_n);
-    let (bimc_from, bimc_to, explicit_normal) = if n_dot > 1.0 - 1e-4 {
-        (from_mm, to_mm, None)
-    } else if n_dot < -1.0 + 1e-4 {
-        (-from_mm, -to_mm, None)
-    } else {
-        (from_mm, to_mm, Some(normal))
-    };
-
     let bimc_profile = if !has_arc {
         let mut pts: Vec<Value> = Vec::with_capacity(segs_2d.len() + 1);
         pts.push(json!(segs_2d[0].0));
@@ -1056,12 +1077,42 @@ pub(super) fn apply_ir_roof_extrusion_to_bimc_rec(
     };
 
     let mut bimc_ext = Map::new();
-    bimc_ext.insert("line".to_string(), json!([line_p0, line_p1]));
-    bimc_ext.insert("profile".to_string(), bimc_profile);
-    bimc_ext.insert("from".to_string(), json!(bimc_from));
-    bimc_ext.insert("to".to_string(), json!(bimc_to));
-    if let Some(en) = explicit_normal {
-        bimc_ext.insert("normal".to_string(), json!(en));
+    if is_tilted_normal {
+        bimc_ext.insert(
+            "plane".to_string(),
+            json!({
+                "origin": origin,
+                "u_axis": u_axis,
+                "normal": normal,
+            }),
+        );
+        bimc_ext.insert("profile".to_string(), bimc_profile);
+        bimc_ext.insert("from".to_string(), json!(from_mm));
+        bimc_ext.insert("to".to_string(), json!(to_mm));
+    } else {
+        let line_len = max_u.max(1000.0);
+        let line_p0 = [origin[0], origin[1]];
+        let line_p1 = [origin[0] + u_axis[0] * line_len, origin[1] + u_axis[1] * line_len];
+
+        // Check if the IR normal matches the default left-hand normal of `line` ([-uy, ux, 0]);
+        // if flipped, negate from/to so the BIMCraft extrusion sweeps the exact same 3D volume.
+        let default_left_n = [-u_axis[1], u_axis[0], 0.0];
+        let n_dot = dot3(normal, default_left_n);
+        let (bimc_from, bimc_to, explicit_normal) = if n_dot > 1.0 - 1e-4 {
+            (from_mm, to_mm, None)
+        } else if n_dot < -1.0 + 1e-4 {
+            (-from_mm, -to_mm, None)
+        } else {
+            (from_mm, to_mm, Some(normal))
+        };
+
+        bimc_ext.insert("line".to_string(), json!([line_p0, line_p1]));
+        bimc_ext.insert("profile".to_string(), bimc_profile);
+        bimc_ext.insert("from".to_string(), json!(bimc_from));
+        bimc_ext.insert("to".to_string(), json!(bimc_to));
+        if let Some(en) = explicit_normal {
+            bimc_ext.insert("normal".to_string(), json!(en));
+        }
     }
     if let Some(ts) = ext
         .get("thickness_side")

@@ -270,7 +270,9 @@ pub(super) fn collect_slab_top_z_by_key(
         if kind != "floor" && kind != "roof" {
             continue;
         }
-        if kind == "roof" && bimmux_geom::roof_has_positive_slope(el) {
+        if kind == "roof"
+            && (bimmux_geom::roof_has_positive_slope(el) || bimmux_geom::roof_has_extrusion(el))
+        {
             continue;
         }
         let Some(sk) = el

@@ -676,6 +676,16 @@ namespace Bimmux.RevitDaemon
                     field: "extrusion");
             }
 
+            if (!RoofExtrusionHelper.TryValidateForRevit(spec, out var revitErrCode, out var revitErr, out var revitHint))
+            {
+                throw new BimmuxException(
+                    revitErrCode,
+                    $"Extrusion roof '{syncKey}' cannot be built with Revit NewExtrusionRoof: {revitErr}",
+                    hint: revitHint,
+                    retryable: false,
+                    field: "extrusion");
+            }
+
             bool recreated = false;
             if (existing?.Element != null)
             {
@@ -713,6 +723,15 @@ namespace Bimmux.RevitDaemon
             var plane = refPlane.GetPlane();
             var expectedNormalFt = b.Ctx.ToRevitVector(new List<object> { spec.Normal.X, spec.Normal.Y, spec.Normal.Z });
             double normalDot = refPlane.Normal.DotProduct(expectedNormalFt);
+            if (Math.Abs(normalDot) < 0.999)
+            {
+                throw new BimmuxException(
+                    "UNSUPPORTED_ROOF_EXTRUSION_NORMAL",
+                    $"Extrusion roof '{syncKey}' normal is not perpendicular to the created vertical ReferencePlane (|dot|={Math.Abs(normalDot):F4} < 0.999).",
+                    hint: "Ensure extrusion.normal is a horizontal unit vector [nx, ny, 0] orthogonal to the profile plane.",
+                    retryable: false,
+                    field: "extrusion.normal");
+            }
             var (startFt, endFt) = RoofExtrusionHelper.AlignExtrusionRange(
                 b.Ctx.ToFeet(spec.ExtrusionStart),
                 b.Ctx.ToFeet(spec.ExtrusionEnd),

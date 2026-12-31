@@ -463,8 +463,13 @@ pub(super) fn run_pass2(ctx: &mut WriteCtx<'_>) {
             "floor" | "roof" | "ceiling" => {
                 // ARC-250: Extrusion roof write/round-trip (no `boundary` required).
                 if kind == "roof" && el.get("extrusion").is_some_and(Value::is_object) {
-                    let (lvl_guid, _) =
+                    let (lvl_guid, lvl_elev) =
                         resolve_level(level_guid_by_name, el.get("level").and_then(Value::as_str));
+                    let offset_mm = el
+                        .get("offset")
+                        .and_then(Value::as_f64)
+                        .map(|v| v * unit_scale)
+                        .unwrap_or(0.0);
                     let type_name = el
                         .get("type_name")
                         .and_then(Value::as_str)
@@ -500,7 +505,9 @@ pub(super) fn run_pass2(ctx: &mut WriteCtx<'_>) {
                         .and_then(Value::as_object)
                         .cloned()
                         .unwrap_or_default();
-                    if let Err(reason) = apply_ir_roof_extrusion_to_bimc_rec(&mut rec, el, unit_scale) {
+                    if let Err(reason) =
+                        apply_ir_roof_extrusion_to_bimc_rec(&mut rec, el, lvl_elev, offset_mm, unit_scale)
+                    {
                         diagnostics.push(json!({
                             "filter": "bimmux-bimcraft",
                             "level": "warn",

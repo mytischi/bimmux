@@ -337,6 +337,49 @@ namespace Bimmux.RevitDaemon
         }
 
         /// <summary>
+        /// Validate constraints imposed by Revit <c>Document.Create.NewExtrusionRoof</c>:
+        /// 1. Extrusion direction (<c>Normal</c>) must be horizontal (<c>|Normal.Z| &lt;= 1e-4</c>)
+        ///    so the profile lies on a vertical <c>ReferencePlane</c>.
+        /// 2. <c>ThicknessSide</c> must be <c>"down"</c>, matching Revit's fixed downward shell
+        ///    thickening (rejects <c>"up"</c> instead of silently misplacing the roof downward).
+        /// </summary>
+        internal static bool TryValidateForRevit(
+            RoofExtrusionSpec spec,
+            out string errorCode,
+            out string error,
+            out string hint)
+        {
+            errorCode = null;
+            error = null;
+            hint = null;
+
+            if (spec == null)
+            {
+                errorCode = "INVALID_ROOF_EXTRUSION";
+                error = "Extrusion roof specification is null.";
+                return false;
+            }
+
+            if (Math.Abs(spec.Normal.Z) > 1e-4)
+            {
+                errorCode = "UNSUPPORTED_ROOF_EXTRUSION_NORMAL";
+                error = $"Revit NewExtrusionRoof requires a vertical reference plane with a horizontal extrusion normal (|normal.z| <= 1e-4), got normal=[{spec.Normal.X:F4}, {spec.Normal.Y:F4}, {spec.Normal.Z:F4}].";
+                hint = "Set extrusion.normal to a horizontal unit vector [nx, ny, 0] perpendicular to a vertical profile plane.";
+                return false;
+            }
+
+            if (string.Equals(spec.ThicknessSide, "up", StringComparison.OrdinalIgnoreCase))
+            {
+                errorCode = "UNSUPPORTED_ROOF_EXTRUSION_THICKNESS_SIDE";
+                error = "Revit NewExtrusionRoof always thickens downward from the profile curve and cannot natively represent extrusion.thickness_side='up' without shifting the shell.";
+                hint = "Set extrusion.thickness_side to 'down' and offset the profile curve upward by the roof thickness.";
+                return false;
+            }
+
+            return true;
+        }
+
+        /// <summary>
         /// Align the signed extrusion interval <c>[startVal, endVal]</c> along IR <c>Normal</c>
         /// to the actual Revit <c>ReferencePlane.Normal</c> direction (<paramref name="normalDot"/>).
         /// Always returns <c>Start &lt; End</c> covering the exact same 3D slab span.
