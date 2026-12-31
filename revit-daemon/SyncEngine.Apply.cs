@@ -30,10 +30,15 @@ namespace Bimmux.RevitDaemon
             bool allowLossy = false,
             Dictionary<string, object> baselineIr = null,
             IList<string> explicitDeleteKeys = null,
-            bool keepExistingLevels = false)
+            bool keepExistingLevels = false,
+            bool keepGoing = false,
+            ISet<string> preSkippedSyncKeys = null,
+            IReadOnlyList<ApplyFailedElement> preRecordedFailures = null,
+            int keepGoingReplayDepth = 0)
         {
             using (BimBuilder.EnterKeepExistingLevelsScope(keepExistingLevels))
             {
+            int warningsCountAtEntry = warnings.Count;
             batch ??= new ApplyBatch(0, null);
             ValidateSchemaVersion(ir);
             string normalizedFamilyPolicy = NativeFamilyPolicyHelper.NormalizePolicyOrThrow(familyPolicy);
@@ -156,6 +161,51 @@ namespace Bimmux.RevitDaemon
             var mepEquipIds = new List<ElementId>();
             int mepFittingsCreated = 0;
             int created = 0, updated = 0, adopted = 0, recreated = 0, skipped = 0, deleted = 0, failed = 0;
+            var failedElements = new List<ApplyFailedElement>();
+            var failedSyncKeys = new HashSet<string>(batch.FailedSyncKeys, StringComparer.Ordinal);
+            var failedLevelNames = new HashSet<string>(batch.FailedLevelNames, StringComparer.OrdinalIgnoreCase);
+            var effectivePreSkipped = new HashSet<string>(StringComparer.Ordinal);
+            if (preSkippedSyncKeys != null)
+                effectivePreSkipped.UnionWith(preSkippedSyncKeys);
+            var preRecordedByKey = new Dictionary<string, ApplyFailedElement>(StringComparer.Ordinal);
+            foreach (var kv in batch.PendingSkippedFailures)
+            {
+                effectivePreSkipped.Add(kv.Key);
+                preRecordedByKey[kv.Key] = kv.Value;
+            }
+            if (preRecordedFailures != null)
+            {
+                foreach (var pf in preRecordedFailures)
+                {
+                    if (pf != null && !string.IsNullOrEmpty(pf.SyncKey))
+                    {
+                        effectivePreSkipped.Add(pf.SyncKey);
+                        if (!preRecordedByKey.ContainsKey(pf.SyncKey))
+                            preRecordedByKey[pf.SyncKey] = pf;
+                    }
+                }
+            }
+            void RecordFailedItem(
+                ApplyFailedElement failEl,
+                Dictionary<string, object> workElForLvl,
+                string source = "bim_builder",
+                string hint = null,
+                bool retryable = false,
+                Dictionary<string, object> context = null)
+            {
+                failed++;
+                ApplyKeepGoingHelper.AddOrUpdateFailedElement(failedElements, failEl);
+                string lvlName = workElForLvl != null && string.Equals(failEl.Kind, "level", StringComparison.OrdinalIgnoreCase)
+                    ? JsonCodec.GetString(workElForLvl, "name", string.Empty)
+                    : null;
+                if (!string.IsNullOrEmpty(failEl.SyncKey))
+                    failedSyncKeys.Add(failEl.SyncKey);
+                if (!string.IsNullOrWhiteSpace(lvlName))
+                    failedLevelNames.Add(lvlName.Trim());
+                batch.RecordFailedSyncKey(failEl.SyncKey, lvlName);
+                warnings.Add(failEl.ToWarningDictionary(source, hint, retryable, context));
+                results.Add(failEl.ToResultDictionary(hint, retryable, context));
+            }
             var trackedUniqueIds = new HashSet<string>(
                 tracked.Values.Where(v => !string.IsNullOrEmpty(v.UniqueId)).Select(v => v.UniqueId),
                 StringComparer.Ordinal);
@@ -263,6 +313,8 @@ namespace Bimmux.RevitDaemon
             Dictionary<string, BimBuilder.PrecompiledFamilyInfo> precompiledFamilies = null;
             int batchStartIndex = batch.NextIndex;
             int batchProcessedEnd = batchStartIndex;
+            var batchSnapshot = batch.CreateReplaySnapshot();
+            int warningsCountBeforeTx = warnings.Count;
             BimmuxException deferredRollbackForBisect = null;
             LastElementContext lastElementForBisect = null;
 
@@ -430,6 +482,22 @@ namespace Bimmux.RevitDaemon
                     txContext.SetCurrentElement(syncKey, kind, currentElementIndex, elements.Count);
                     seenKeys.Add(syncKey);
 
+                    if (effectivePreSkipped.Count > 0 && !string.IsNullOrEmpty(syncKey) && effectivePreSkipped.Contains(syncKey))
+                    {
+                        var preFail = preRecordedByKey.TryGetValue(syncKey, out var pf)
+                            ? pf
+                            : new ApplyFailedElement { SyncKey = syncKey, Kind = kind, Code = "REVIT_TRANSACTION_ROLLED_BACK", Message = "Skipped after commit-time rollback." };
+                        RecordFailedItem(preFail, workEl, source: "keep_going_replay");
+                        continue;
+                    }
+                    if (ApplyKeepGoingHelper.TryFindFailedDependency(workEl, failedSyncKeys, failedLevelNames, out var failedHostKey))
+                    {
+                        RecordFailedItem(ApplyKeepGoingHelper.BuildHostFailedElement(syncKey, kind, failedHostKey), workEl, source: "sync_engine");
+                        continue;
+                    }
+                    if (!keepGoing && failedElements.Count > 0 && string.Equals(kind, "stair", StringComparison.OrdinalIgnoreCase))
+                        continue;
+
                     // ARC-243: Unchanged baseline elements MUST NOT be touched, modified, or stamped in Revit
                     if (bdiff != null && bdiff.Status == BaselineDiffHelper.StatusUnchanged)
                     {
@@ -595,8 +663,10 @@ namespace Bimmux.RevitDaemon
                         // Case B — Params / Annotations / Colors Only In-Place Update (NO Geometry Rebuild!)
                         if (plannedAction == "updated_params_only")
                         {
+                            txContext.BeginElement();
                             BimBuilder.ApplyParametersAndAnnotations(buildCtx, existing.Element, workEl, applyAnnotations, applyColors);
                             ElementTracker.Write(existing.Element, syncKey, sourceId, hashes.Encoded, existing.OriginOwner);
+                            txContext.EndElement(keep: true);
                             existing.ContentHash = hashes.Encoded;
                             seenElementIds.Add(existing.ElementId);
                             batch.ProtectElementId(existing.ElementId);
@@ -732,39 +802,31 @@ namespace Bimmux.RevitDaemon
                         }
                         results.Add(appliedItemDict);
                     }
+                    catch (Exception ex) when (ApplyKeepGoingHelper.IsTransactionRollbackException(ex))
+                    {
+                        throw;
+                    }
                     catch (Exception ex)
                     {
-                        failed++;
                         if (txContext.EndElement(keep: false))
                             buildCtx.ForgetUndoneElements();
                         var be = BimmuxException.Classify(ex, syncKey);
-                        var warnRec = new Dictionary<string, object>(StringComparer.Ordinal)
-                        {
-                            ["source"] = "bim_builder",
-                            ["severity"] = "error",
-                            ["code"] = be.ErrorCode,
-                            ["sync_key"] = syncKey,
-                            ["kind"] = kind,
-                            ["message"] = be.Message,
-                            ["retryable"] = be.Retryable
-                        };
-                        if (!string.IsNullOrWhiteSpace(be.Hint)) warnRec["hint"] = be.Hint;
-                        if (be.Context != null && be.Context.Count > 0) warnRec["context"] = be.Context;
-                        warnings.Add(warnRec);
-
-                        var resRec = new Dictionary<string, object>(StringComparer.Ordinal)
-                        {
-                            ["sync_key"] = syncKey,
-                            ["kind"] = kind,
-                            ["action"] = "failed",
-                            ["error_code"] = be.ErrorCode,
-                            ["error"] = be.Message,
-                            ["retryable"] = be.Retryable
-                        };
-                        if (!string.IsNullOrWhiteSpace(be.Hint)) resRec["hint"] = be.Hint;
-                        if (be.Context != null && be.Context.Count > 0) resRec["context"] = be.Context;
-                        results.Add(resRec);
+                        RecordFailedItem(
+                            new ApplyFailedElement { SyncKey = syncKey, Kind = kind, Code = be.ErrorCode, Message = be.Message },
+                            workEl,
+                            hint: be.Hint,
+                            retryable: be.Retryable,
+                            context: be.Context);
                     }
+                }
+
+                // Default atomic mode: never commit partial changes when any element failed.
+                if (!keepGoing && failedElements.Count > 0)
+                {
+                    throw ApplyKeepGoingHelper.BuildAtomicRollbackException(
+                        failedElements,
+                        elements.Count,
+                        created + updated + adopted + recreated);
                 }
 
                 // ARC-243: Explicit opt-in baseline deletions (--delete-keys). Removed baseline elements
@@ -1021,11 +1083,9 @@ namespace Bimmux.RevitDaemon
                     if (partialEx != null)
                         throw partialEx;
 
-                    if (bisectOnRollback &&
-                        !txContext.HasCommittedBeforeCurrentGroup &&
+                    if (!txContext.HasCommittedBeforeCurrentGroup &&
                         ex is BimmuxException rollbackEx &&
-                        string.Equals(rollbackEx.ErrorCode, "REVIT_TRANSACTION_ROLLED_BACK", StringComparison.Ordinal) &&
-                        batchProcessedEnd > batchStartIndex)
+                        string.Equals(rollbackEx.ErrorCode, "REVIT_TRANSACTION_ROLLED_BACK", StringComparison.Ordinal))
                     {
                         deferredRollbackForBisect = rollbackEx;
                         lastElementForBisect = txContext.LastElement;
@@ -1039,25 +1099,63 @@ namespace Bimmux.RevitDaemon
 
             if (deferredRollbackForBisect != null)
             {
-                throw RunRollbackBisectionAndEnrich(
-                    doc,
-                    ir,
-                    ctx,
-                    elements,
-                    batchStartIndex,
-                    batchProcessedEnd,
-                    sourceId,
-                    fallbackTypes,
-                    applyAnnotations,
-                    applyColors,
-                    baseDir,
-                    sharedParamFile,
-                    onlyPatterns,
-                    precompiledFamilies,
-                    deferredRollbackForBisect,
-                    lastElementForBisect,
-                    progress,
-                    normalizedFamilyPolicy);
+                bool canBisect = batchProcessedEnd > batchStartIndex;
+                var bisectExcluded = ApplyKeepGoingHelper.UnionKeys(failedSyncKeys, effectivePreSkipped);
+                BisectReport bisectReport = null;
+                if (keepGoing && canBisect && keepGoingReplayDepth < ApplyKeepGoingHelper.MaxReplayRounds)
+                {
+                    bisectReport = RunRollbackBisectionReport(
+                        doc, ir, ctx, elements, batchStartIndex, batchProcessedEnd,
+                        sourceId, fallbackTypes, applyAnnotations, applyColors, baseDir,
+                        sharedParamFile, onlyPatterns, precompiledFamilies,
+                        deferredRollbackForBisect, progress, normalizedFamilyPolicy, bisectExcluded);
+                    var replayPlan = ApplyKeepGoingHelper.BuildKeepGoingReplayPlan(
+                        elements, batchStartIndex, batchProcessedEnd, effectivePreSkipped,
+                        failedElements, bisectReport, deferredRollbackForBisect.Context);
+                    if (replayPlan.NewCulpritsFound)
+                    {
+                        if (ApplyKeepGoingHelper.CanShortCircuitAllFailedSlice(replayPlan.CleanElementCount, batch.Enabled, batchProcessedEnd, elements.Count))
+                        {
+                            if (warnings.Count > warningsCountBeforeTx)
+                                warnings.RemoveRange(warningsCountBeforeTx, warnings.Count - warningsCountBeforeTx);
+                            results.Clear();
+                            failedElements.Clear();
+                            created = updated = adopted = recreated = deleted = skipped = failed = 0;
+                            batchSnapshot.ApplyAllFailedReplayPlan(replayPlan, batchProcessedEnd, elements.Count);
+                            failedLevelNames.UnionWith(replayPlan.AllFailedLevelNames);
+                            batch = batchSnapshot;
+                            foreach (var fe in replayPlan.AllFailedElements)
+                                RecordFailedItem(fe, null, source: "keep_going_replay");
+                            return BuildApplyResult();
+                        }
+                        if (warnings.Count > warningsCountAtEntry)
+                            warnings.RemoveRange(warningsCountAtEntry, warnings.Count - warningsCountAtEntry);
+                        var replayBatch = batchSnapshot.PrepareForReplay(replayPlan.AllFailedElements);
+                        return Apply(
+                            doc, ir, prune, fallbackTypes, applyAnnotations, applyColors, baseDir,
+                            warnings, progress, replayBatch, onlyPatterns, unmatchedIrOnlyPatterns,
+                            sharedParamsPath, bisectOnRollback, familyPolicy, allowLossy, baselineIr,
+                            explicitDeleteKeys, keepExistingLevels, keepGoing: true,
+                            preSkippedSyncKeys: replayPlan.AllSkipSyncKeys,
+                            preRecordedFailures: replayPlan.AllFailedElements,
+                            keepGoingReplayDepth: keepGoingReplayDepth + 1);
+                    }
+                }
+                bool shouldBisectAtomic = canBisect && bisectReport == null &&
+                    (bisectOnRollback || !ApplyKeepGoingHelper.HasResolvedFailureSyncKeys(deferredRollbackForBisect.Context));
+                if (shouldBisectAtomic)
+                {
+                    bisectReport = RunRollbackBisectionReport(
+                        doc, ir, ctx, elements, batchStartIndex, batchProcessedEnd,
+                        sourceId, fallbackTypes, applyAnnotations, applyColors, baseDir,
+                        sharedParamFile, onlyPatterns, precompiledFamilies,
+                        deferredRollbackForBisect, progress, normalizedFamilyPolicy, bisectExcluded);
+                }
+                var enrichedRollback = bisectReport != null
+                    ? BuildRollbackExceptionFromReport(deferredRollbackForBisect, bisectReport, lastElementForBisect)
+                    : deferredRollbackForBisect;
+                throw ApplyKeepGoingHelper.EnrichRollbackExceptionWithFailedElements(
+                    enrichedRollback, elements, failedElements, lastElementForBisect);
             }
 
             return BuildApplyResult();
@@ -1070,6 +1168,9 @@ namespace Bimmux.RevitDaemon
                 ["source_id"] = sourceId,
                 ["origin"] = ctx.OriginMode,
                 ["keep_existing_levels"] = keepExistingLevels,
+                ["keep_going"] = keepGoing,
+                ["partial_success"] = ApplyKeepGoingHelper.ComputePartialSuccess(created, updated, adopted, recreated, failed),
+                ["failed_elements"] = ApplyKeepGoingHelper.BuildFailedElementsPayload(failedElements),
                 ["summary"] = new Dictionary<string, object>(StringComparer.Ordinal)
                 {
                     ["created"] = created,
@@ -1078,6 +1179,7 @@ namespace Bimmux.RevitDaemon
                     ["recreated"] = recreated,
                     ["deleted"] = deleted,
                     ["skipped"] = skipped,
+                    ["noop"] = skipped,
                     ["failed"] = failed,
                     ["mep_fittings_created"] = mepFittingsCreated,
                     ["total"] = elements.Count
@@ -1105,7 +1207,7 @@ namespace Bimmux.RevitDaemon
             }
         }
 
-        private static BimmuxException RunRollbackBisectionAndEnrich(
+        private static BisectReport RunRollbackBisectionReport(
             Document doc,
             Dictionary<string, object> ir,
             CoordContext coordCtx,
@@ -1121,9 +1223,9 @@ namespace Bimmux.RevitDaemon
             IList<string> onlyPatterns,
             Dictionary<string, BimBuilder.PrecompiledFamilyInfo> precompiledFamilies,
             BimmuxException originalRollbackEx,
-            LastElementContext lastElement,
             ApplyProgressTracker progress,
-            string familyPolicy = NativeFamilyPolicyHelper.PolicyExisting)
+            string familyPolicy = NativeFamilyPolicyHelper.PolicyExisting,
+            ISet<string> excludedSyncKeys = null)
         {
             var candidates = new List<BisectCandidate>();
             int clampedStart = Math.Max(0, batchStartIndex);
@@ -1131,20 +1233,20 @@ namespace Bimmux.RevitDaemon
             for (int i = clampedStart; i < clampedEnd; i++)
             {
                 var el = elements[i];
+                string sk = JsonCodec.GetString(el, "sync_key", string.Empty);
+                if (excludedSyncKeys != null && !string.IsNullOrEmpty(sk) && excludedSyncKeys.Contains(sk))
+                    continue;
                 candidates.Add(new BisectCandidate
                 {
-                    SyncKey = JsonCodec.GetString(el, "sync_key", string.Empty),
+                    SyncKey = sk,
                     Kind = (JsonCodec.GetString(el, "kind", string.Empty) ?? string.Empty).ToLowerInvariant(),
                     Index = i
                 });
             }
 
             if (candidates.Count == 0)
-                return originalRollbackEx;
+                return new BisectReport();
 
-            string statusName = originalRollbackEx.Context != null
-                ? JsonCodec.GetString(originalRollbackEx.Context, "transaction_status", "RolledBack")
-                : "RolledBack";
             List<Dictionary<string, object>> originalFailures = null;
             if (originalRollbackEx.Context != null &&
                 originalRollbackEx.Context.TryGetValue("failures", out var fObj) &&
@@ -1160,31 +1262,19 @@ namespace Bimmux.RevitDaemon
             var knownBatchFailure = BisectProbeResult.Fail(originalRollbackEx.Message, originalFailures);
             progress?.SetPhase("bisect_rollback");
 
-            var report = RollbackBisector.FindCulprits(
+            return RollbackBisector.FindCulprits(
                 candidates,
                 subset => RunBisectDryRunProbe(
-                    doc,
-                    ir,
-                    coordCtx,
-                    elements,
-                    subset,
-                    sourceId,
-                    fallbackTypes,
-                    applyAnnotations,
-                    applyColors,
-                    baseDir,
-                    sharedParamFile,
-                    onlyPatterns,
-                    precompiledFamilies,
-                    familyPolicy),
+                    doc, ir, coordCtx, elements, subset, sourceId, fallbackTypes,
+                    applyAnnotations, applyColors, baseDir, sharedParamFile,
+                    onlyPatterns, precompiledFamilies, familyPolicy, excludedSyncKeys),
                 knownBatchFailure: knownBatchFailure,
                 maxProbes: RollbackBisector.DefaultMaxProbes,
                 isCancelled: () => progress?.IsCancelRequested == true,
                 expandDependencies: subset =>
                 {
                     var expandedIndices = RollbackBisector.ExpandWithDependencies(
-                        elements,
-                        subset.Select(c => c.Index).ToList());
+                        elements, subset.Select(c => c.Index).ToList());
                     var expandedCandidates = new List<BisectCandidate>(expandedIndices.Count);
                     foreach (int idx in expandedIndices)
                     {
@@ -1193,6 +1283,26 @@ namespace Bimmux.RevitDaemon
                     }
                     return expandedCandidates;
                 });
+        }
+
+        internal static BimmuxException BuildRollbackExceptionFromReport(
+            BimmuxException originalRollbackEx,
+            BisectReport report,
+            LastElementContext lastElement)
+        {
+            if (report == null || (report.ProbeCount == 0 && report.Culprits.Count == 0))
+                return originalRollbackEx;
+
+            string statusName = originalRollbackEx.Context != null
+                ? JsonCodec.GetString(originalRollbackEx.Context, "transaction_status", "RolledBack")
+                : "RolledBack";
+            List<Dictionary<string, object>> originalFailures = null;
+            if (originalRollbackEx.Context != null &&
+                originalRollbackEx.Context.TryGetValue("failures", out var fObj) &&
+                fObj is List<Dictionary<string, object>> fList)
+            {
+                originalFailures = fList;
+            }
 
             var culpritFailures = new List<Dictionary<string, object>>();
             var bisectCulpritDicts = new List<Dictionary<string, object>>();
@@ -1229,7 +1339,8 @@ namespace Bimmux.RevitDaemon
             SharedParameterFile sharedParamFile,
             IList<string> onlyPatterns,
             Dictionary<string, BimBuilder.PrecompiledFamilyInfo> precompiledFamilies,
-            string familyPolicy = NativeFamilyPolicyHelper.PolicyExisting)
+            string familyPolicy = NativeFamilyPolicyHelper.PolicyExisting,
+            ISet<string> excludedSyncKeys = null)
         {
             var probeWarnings = new List<Dictionary<string, object>>();
             var subsetIndices = subset.Select(c => c.Index).ToList();
@@ -1283,6 +1394,8 @@ namespace Bimmux.RevitDaemon
                     {
                         var el = allElements[idx];
                         string syncKey = JsonCodec.GetString(el, "sync_key", string.Empty);
+                        if (excludedSyncKeys != null && !string.IsNullOrEmpty(syncKey) && excludedSyncKeys.Contains(syncKey))
+                            continue;
                         string kind = (JsonCodec.GetString(el, "kind", string.Empty) ?? string.Empty).ToLowerInvariant();
                         probeTx.SetCurrentElement(syncKey, kind, idx, allElements.Count);
 

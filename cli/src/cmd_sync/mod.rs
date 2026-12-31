@@ -14,10 +14,12 @@ pub(crate) use diagnostics::{
     build_doctor_protocol_checks, enrich_ping_response, extract_doctor_base_point,
     format_doctor_base_point_line, format_doctor_protocol_lines, format_ping_human,
 };
+pub use format::format_failed_elements_error_extra;
 #[allow(unused_imports)]
 pub(crate) use format::{
-    format_baseline_diff_lines, format_kept_levels_lines, format_plan_family_actions_lines,
-    format_plan_lossy_line, format_plan_warnings_lines, print_apply_human, print_plan_human,
+    format_baseline_diff_lines, format_failed_elements_lines, format_kept_levels_lines,
+    format_plan_family_actions_lines, format_plan_lossy_line, format_plan_warnings_lines,
+    print_apply_human, print_plan_human,
 };
 #[allow(unused_imports)]
 pub(crate) use only_filter::{filter_ir_by_only, sync_key_glob_matches, OnlyFilterOutcome};
@@ -395,6 +397,101 @@ pub(crate) fn apply_pipe_timeout_ms(daemon_timeout_ms: u64) -> u64 {
     daemon_timeout_ms.max(1000).saturating_add(5000)
 }
 
+pub(crate) fn normalize_apply_failed_elements(resp: &mut Value, keep_going: bool) {
+    let Some(res_obj) = resp.get_mut("result").and_then(Value::as_object_mut) else {
+        return;
+    };
+
+    let mut normalized: Vec<Value> = Vec::new();
+    let mut seen_keys: HashSet<String> = HashSet::new();
+
+    let mut push_item = |sync_key: &str, kind: &str, code: &str, message: &str| {
+        if !sync_key.is_empty() && !seen_keys.insert(sync_key.to_string()) {
+            return;
+        }
+        let eff_code = if code.trim().is_empty() {
+            "REVIT_API_ERROR"
+        } else {
+            code.trim()
+        };
+        normalized.push(json!({
+            "sync_key": sync_key,
+            "kind": kind,
+            "code": eff_code,
+            "message": message,
+        }));
+    };
+
+    if let Some(arr) = res_obj.get("failed_elements").and_then(Value::as_array) {
+        for item in arr {
+            let sk = item.get("sync_key").and_then(Value::as_str).unwrap_or("");
+            let kind = item.get("kind").and_then(Value::as_str).unwrap_or("");
+            let code = item
+                .get("code")
+                .or_else(|| item.get("error_code"))
+                .and_then(Value::as_str)
+                .unwrap_or("REVIT_API_ERROR");
+            let msg = item
+                .get("message")
+                .or_else(|| item.get("error"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            push_item(sk, kind, code, msg);
+        }
+    }
+
+    if let Some(arr) = res_obj.get("results").and_then(Value::as_array) {
+        for item in arr {
+            if item.get("action").and_then(Value::as_str) != Some("failed") {
+                continue;
+            }
+            let sk = item.get("sync_key").and_then(Value::as_str).unwrap_or("");
+            let kind = item.get("kind").and_then(Value::as_str).unwrap_or("");
+            let code = item
+                .get("error_code")
+                .or_else(|| item.get("code"))
+                .and_then(Value::as_str)
+                .unwrap_or("REVIT_API_ERROR");
+            let msg = item
+                .get("error")
+                .or_else(|| item.get("message"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            push_item(sk, kind, code, msg);
+        }
+    }
+
+    let norm_len = normalized.len() as u64;
+    res_obj.insert("failed_elements".into(), Value::Array(normalized));
+    if !res_obj.contains_key("keep_going") {
+        res_obj.insert("keep_going".into(), Value::Bool(keep_going));
+    }
+
+    let (created, updated, adopted, recreated, failed_count) =
+        if let Some(sum) = res_obj.get_mut("summary").and_then(Value::as_object_mut) {
+            let skipped = sum.get("skipped").and_then(Value::as_u64).unwrap_or(0);
+            if !sum.contains_key("noop") {
+                sum.insert("noop".into(), json!(skipped));
+            }
+            let cur_failed = sum.get("failed").and_then(Value::as_u64).unwrap_or(0);
+            let eff_failed = cur_failed.max(norm_len);
+            sum.insert("failed".into(), json!(eff_failed));
+            (
+                sum.get("created").and_then(Value::as_u64).unwrap_or(0),
+                sum.get("updated").and_then(Value::as_u64).unwrap_or(0),
+                sum.get("adopted").and_then(Value::as_u64).unwrap_or(0),
+                sum.get("recreated").and_then(Value::as_u64).unwrap_or(0),
+                eff_failed,
+            )
+        } else {
+            (0, 0, 0, 0, norm_len)
+        };
+
+    let partial_success =
+        failed_count > 0 && (created + updated + adopted + recreated) > 0;
+    res_obj.insert("partial_success".into(), Value::Bool(partial_success));
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn run_apply(
     cli: &Cli,
@@ -415,6 +512,7 @@ pub fn run_apply(
     baseline: Option<&Path>,
     delete_keys: &[String],
     keep_existing_levels: bool,
+    keep_going: bool,
     json_mode: bool,
 ) -> Result<u8, CliError> {
     let effective_timeout_ms = timeout_ms.max(1000);
@@ -484,6 +582,7 @@ pub fn run_apply(
         "keep_existing_levels".into(),
         Value::Bool(keep_existing_levels),
     );
+    base_params.insert("keep_going".into(), Value::Bool(keep_going));
     base_params.insert("base_dir".into(), Value::String(loaded.base_dir));
     base_params.insert(
         "expected_doc".into(),
@@ -513,6 +612,7 @@ pub fn run_apply(
         let _ = fs::remove_file(tmp);
     }
     let mut resp = apply_res?;
+    normalize_apply_failed_elements(&mut resp, keep_going);
     if let Some(ref outcome) = only_outcome {
         if let Some(res_obj) = resp.get_mut("result").and_then(Value::as_object_mut) {
             res_obj.insert("only_filter".into(), outcome.summary_json.clone());
@@ -540,6 +640,10 @@ pub fn run_apply(
     }
 
     let failed = res["summary"]["failed"].as_u64().unwrap_or(0);
+    let failed_elements_count = res["failed_elements"]
+        .as_array()
+        .map(|a| a.len())
+        .unwrap_or(0);
     let drawings_failed = res
         .get("drawings")
         .and_then(Value::as_object)
@@ -555,7 +659,7 @@ pub fn run_apply(
         })
         .unwrap_or(false);
 
-    if failed > 0 || drawings_failed > 0 || (strict && fallback_used) {
+    if failed > 0 || failed_elements_count > 0 || drawings_failed > 0 || (strict && fallback_used) {
         return Ok(EXIT_PARTIAL);
     }
     Ok(EXIT_OK)

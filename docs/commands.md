@@ -46,6 +46,7 @@ bimmux --target 2026 --doc MyModel apply model.ir.json --fallback-types --famili
 bimmux --target 2026 --doc MyModel apply model.ir.json --shared-params shared_params.txt
 bimmux --target 2026 --doc MyModel apply model.ir.json --only "wall_*" --batch-seconds 30
 bimmux --target 2026 --doc MyModel apply model.ir.json --allow-lossy
+bimmux --target 2026 --doc MyModel apply model.ir.json --keep-going
 bimmux --target 2026 --doc MyModel plan model.ir.json --baseline baseline.ir.json --keep-existing-levels
 bimmux --target 2026 --doc MyModel apply model.ir.json --baseline baseline.ir.json --keep-existing-levels --delete-keys wall/old_1
 bimmux --target 2026 --doc MyModel verify model.ir.json --json
@@ -78,6 +79,10 @@ Native family protection (`--families`) and lossy gate (`--allow-lossy`):
   - `replace`: explicit opt-in to replace even unowned existing native families (logged as `NATIVE_FAMILY_REPLACED` in both `plan` and `apply`).
 - `plan` prints a `family_actions` table (`reuse_native`, `create_new`, `update_owned`, `replace_native`, `blocked_native`, instance count, and `bbox_diff_mm`) and a `Lossy:` summary line (RPC `lossy_summary`) grouped by reason whenever IR elements carry `lossy` or `extensions.lossy`.
 - `apply` refuses **before the first Revit write or transaction** with `REVIT_LOSSY_BLOCKED` (exit code 2) if any targeted create/update element is marked `lossy`, unless `--allow-lossy` is explicitly passed.
+
+Atomic rollback (default) vs partial commits (`--keep-going`):
+- By default, `bimmux apply` is strictly atomic: if any element fails during creation/update or at transaction commit, the transaction rolls back completely (exit code `4`) and reports every failed element in `error.context.failed_elements` (`[{ sync_key, kind, code, message }]`) grouped by kind in human output.
+- Pass `--keep-going` to commit valid elements while isolating failing elements (via per-element `SubTransaction` rollback and dependency-aware rollback-bisect replay on commit-time failures; dependents of a failed host or level are skipped with `HOST_FAILED`). When any element fails, `apply --keep-going` exits with code `5`, reports `partial_success: true` when at least one element succeeded, and lists every failure in `result.failed_elements`.
 
 Diff-only sync against existing Revit models (`--baseline`, `--delete-keys`) and Copy/Monitor level protection (`--keep-existing-levels`):
 - `plan` and `apply` accept `--baseline <file.ir.json>` (typically a prior `bimmux pull` snapshot of the existing Revit model) to match incoming elements by `revit.unique_id`, `revit.element_id`, `sync_key`, then spatial and type signature (within 10 mm) and classify them as `unchanged`, `changed`, `added`, or `removed`:

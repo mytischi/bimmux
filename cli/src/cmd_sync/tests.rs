@@ -106,6 +106,7 @@ fn project_target_mode_gates_apply_and_watch_apply() {
             None,
             &[],
             false,
+            false,
             true,
         )
         .unwrap_err()
@@ -1061,4 +1062,160 @@ fn arc243_arc249_cli_flags_baseline_payload_and_human_formatting() {
     assert_eq!(kl_lines.len(), 2);
     assert!(kl_lines[0].contains("1 level delta(s), 6 element(s) compensated"));
     assert!(kl_lines[1].contains("Level 1") && kl_lines[1].contains("+150.0 mm") && kl_lines[1].contains("[monitored]"));
+}
+
+#[test]
+fn arc256_apply_keep_going_flag_normalization_and_grouped_failure_formatting() {
+    use crate::cli_args::Commands;
+    use clap::Parser;
+
+    // 1. Clap parsing: default keep_going is false; --keep-going sets true; rejected on plan
+    let a_def = Cli::try_parse_from(["bimmux", "apply", "batch.ir.json"]).unwrap();
+    match a_def.command {
+        Commands::Apply { keep_going, .. } => assert!(!keep_going),
+        _ => panic!("expected Apply"),
+    }
+    let a_kg = Cli::try_parse_from(["bimmux", "apply", "batch.ir.json", "--keep-going"]).unwrap();
+    match a_kg.command {
+        Commands::Apply { keep_going, .. } => assert!(keep_going),
+        _ => panic!("expected Apply"),
+    }
+    assert!(
+        Cli::try_parse_from(["bimmux", "plan", "batch.ir.json", "--keep-going"]).is_err(),
+        "--keep-going must only be accepted on apply, not plan"
+    );
+
+    // 2. Multi-batch normalization merges failed_elements + results[action=failed], sets noop & partial_success
+    let mut merged_resp = json!({
+        "ok": true,
+        "latency_ms": 42.5,
+        "result": {
+            "document": "SampleModel",
+            "keep_going": true,
+            "summary": {
+                "created": 17,
+                "updated": 1,
+                "adopted": 0,
+                "recreated": 0,
+                "deleted": 0,
+                "skipped": 2,
+                "failed": 2,
+                "total": 22
+            },
+            "failed_elements": [
+                {
+                    "sync_key": "wall/bad-1",
+                    "kind": "wall",
+                    "code": "SHORT_CURVE",
+                    "message": "Segment shorter than tolerance."
+                }
+            ],
+            "results": [
+                { "sync_key": "wall/ok-1", "kind": "wall", "action": "created" },
+                {
+                    "sync_key": "wall/bad-1",
+                    "kind": "wall",
+                    "action": "failed",
+                    "error_code": "SHORT_CURVE",
+                    "error": "Segment shorter than tolerance."
+                },
+                {
+                    "sync_key": "railing/bad-2",
+                    "kind": "railing",
+                    "action": "failed",
+                    "error_code": "REVIT_TRANSACTION_ROLLED_BACK",
+                    "error": "Invalid railing path."
+                }
+            ]
+        }
+    });
+    normalize_apply_failed_elements(&mut merged_resp, true);
+    assert_eq!(merged_resp["result"]["partial_success"], true);
+    assert_eq!(merged_resp["result"]["summary"]["noop"], 2);
+    assert_eq!(merged_resp["result"]["summary"]["failed"], 2);
+    let fe = merged_resp["result"]["failed_elements"].as_array().unwrap();
+    assert_eq!(fe.len(), 2);
+    assert_eq!(fe[0]["sync_key"], "wall/bad-1");
+    assert_eq!(fe[0]["code"], "SHORT_CURVE");
+    assert_eq!(fe[1]["sync_key"], "railing/bad-2");
+    assert_eq!(fe[1]["code"], "REVIT_TRANSACTION_ROLLED_BACK");
+
+    // All-failed batch -> partial_success must be false
+    let mut all_failed = json!({
+        "ok": true,
+        "result": {
+            "summary": { "created": 0, "updated": 0, "skipped": 0, "failed": 2, "total": 2 },
+            "failed_elements": [
+                { "sync_key": "wall/bad-1", "kind": "wall", "code": "SHORT_CURVE", "message": "Too short." },
+                { "sync_key": "wall/bad-2", "kind": "wall", "code": "SHORT_CURVE", "message": "Too short." }
+            ],
+            "results": []
+        }
+    });
+    normalize_apply_failed_elements(&mut all_failed, true);
+    assert_eq!(all_failed["result"]["partial_success"], false);
+
+    // 3. Grouped human formatting lists ALL failed sync_keys without truncation
+    let many_failed: Vec<Value> = (1..=25)
+        .map(|i| {
+            json!({
+                "sync_key": format!("wall/bad-{i}"),
+                "kind": if i % 2 == 0 { "railing" } else { "wall" },
+                "code": "SHORT_CURVE",
+                "message": format!("Failure reason #{i}")
+            })
+        })
+        .collect();
+    let lines_with_hint = format_failed_elements_lines(&Value::Array(many_failed.clone()), true);
+    let joined_hint = lines_with_hint.join("\n");
+    assert!(joined_hint.contains("Failed elements (25):"));
+    assert!(joined_hint.contains("[wall] (13):"));
+    assert!(joined_hint.contains("[railing] (12):"));
+    assert!(joined_hint.contains("wall/bad-1 [SHORT_CURVE]: Failure reason #1"));
+    assert!(joined_hint.contains("wall/bad-25 [SHORT_CURVE]: Failure reason #25"));
+    assert!(joined_hint.contains("--keep-going"));
+
+    let lines_no_hint = format_failed_elements_lines(&Value::Array(many_failed), false);
+    assert!(!lines_no_hint.join("\n").contains("--keep-going"));
+
+    // 4. Atomic rollback CliError extra formatter
+    let rpc_err_with_hint = json!({
+        "ok": false,
+        "error": {
+            "code": "APPLY_ROLLED_BACK",
+            "message": "Apply rolled back atomically: 2 element(s) failed (wall/bad-1, railing/bad-2).",
+            "hint": "Fix the failed elements and retry, or pass --keep-going to commit valid elements while skipping failures.",
+            "context": {
+                "atomic_rollback": true,
+                "failed_elements": [
+                    { "sync_key": "wall/bad-1", "kind": "wall", "code": "SHORT_CURVE", "message": "Too short." },
+                    { "sync_key": "railing/bad-2", "kind": "railing", "code": "REVIT_API_ERROR", "message": "Bad path." }
+                ]
+            }
+        }
+    });
+    let cli_err = CliError::from_rpc(&rpc_err_with_hint);
+    assert_eq!(cli_err.exit_code, EXIT_REVIT_API);
+    let extra = format_failed_elements_error_extra(&cli_err).expect("extra failed summary");
+    assert!(extra.contains("Failed elements (2):"));
+    assert!(extra.contains("wall/bad-1 [SHORT_CURVE]: Too short."));
+    assert!(extra.contains("railing/bad-2 [REVIT_API_ERROR]: Bad path."));
+    // Hint already mentions --keep-going, so extra does not duplicate the hint line
+    assert!(!extra.contains("Hint: pass --keep-going"));
+
+    let rpc_err_no_hint = json!({
+        "ok": false,
+        "error": {
+            "code": "REVIT_TRANSACTION_ROLLED_BACK",
+            "message": "Revit transaction RolledBack.",
+            "context": {
+                "failed_elements": [
+                    { "sync_key": "wall/bad-1", "kind": "wall", "code": "REVIT_TRANSACTION_ROLLED_BACK", "message": "Overlap." }
+                ]
+            }
+        }
+    });
+    let cli_err_no_hint = CliError::from_rpc(&rpc_err_no_hint);
+    let extra_with_hint = format_failed_elements_error_extra(&cli_err_no_hint).expect("extra with hint");
+    assert!(extra_with_hint.contains("Hint: pass --keep-going"));
 }

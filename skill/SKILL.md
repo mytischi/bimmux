@@ -138,6 +138,10 @@ bimmux-rhino read concept.3dm --map mapping.yaml `
 Large models are applied in parts:
 - `--batch-seconds <s>` (default `30`) commits about every `<s>` seconds. If an apply is interrupted, repeat the same command: it continues from the last committed part without duplicates. `0` applies everything in one transaction. Progress of every part (families prepared and loaded, elements in the model) goes to stderr, also with `--json`. If parts stop adding anything, the command ends with `APPLY_STALLED`: report it, do not repeat the command blindly.
 - `--timeout-ms <ms>` (default `120000`) is the wait for one part, not for the whole apply.
+- **Atomic rollback (default) vs `--keep-going`:** by default, `bimmux apply` rolls back atomically on any element failure (exit `4`) and lists every failed element (`sync_key`, `kind`, `code`, `message`) in `error.context.failed_elements`. Pass `--keep-going` to commit all valid elements while isolating failing elements (rolling back failed `SubTransaction`s, bisecting and replaying around commit-time rollbacks, and marking dependents of failed hosts with `HOST_FAILED`), returning `result.failed_elements`, `partial_success: true` when valid elements landed, and exit code `5`:
+  ```powershell
+  bimmux --target 2026 --doc MyModel apply model.ir.json --keep-going --json
+  ```
 
 Partial transfer (`--only`):
 - `plan` and `apply` accept repeatable `--only <sync_key glob>` masks (e.g. `--only "wall/floor2/*" --only "door/D*"`) to sync a subset of an IR file.
@@ -382,7 +386,7 @@ Every CLI failure (`--json`) emits a structured envelope (`code`, `message`, `re
 | `2` | Client pre-flight error (`SHORT_CURVE`, `UNCLOSED_LOOP`, `AMBIGUOUS_TARGET`, `INVALID_GEOMETRY`, `ONLY_NO_MATCHES`), `verify` mismatch, `compare` diff, `audit --fail-on`, or `clash --fail-on-clash` | Fix exact JSONPath `error.context.path`, add `--target`, check `--only` mask, or resolve reported mismatches/clashes |
 | `3` | `DAEMON_UNREACHABLE` / `REVIT_UI_TIMEOUT` (`retryable: true`) | Run `bimmux up` or dismiss blocking Revit modal dialog, then retry |
 | `4` | `DOC_MISMATCH`, `READ_ONLY_GUARD`, `MISSING_LEVEL`, `MISSING_TYPE`, `MAX_PATH_EXCEEDED` | Follow `error.hint` verbatim (pick from `context.available[]`, shorten path, unlock the guard or change `target.mode` with the user's permission) |
-| `5` | Partial `apply` | Inspect `result.results[]` items where `action == "failed"` |
+| `5` | Partial `apply` (`--keep-going` or drawing failure) | Inspect `result.failed_elements[]` (or `result.results[]` where `action == "failed"`) |
 
 ```powershell
 bimmux logs --errors --since 1h --json
