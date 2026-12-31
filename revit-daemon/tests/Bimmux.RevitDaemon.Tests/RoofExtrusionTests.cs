@@ -190,5 +190,30 @@ namespace Bimmux.RevitDaemon.Tests
             Assert.Equal("UNSUPPORTED_ROOF_EXTRUSION_THICKNESS_SIDE", upCode);
             Assert.Contains("downward", upErr, StringComparison.OrdinalIgnoreCase);
         }
+
+        [Fact]
+        public void BuildReferencePlaneName_IsDeterministicRevitSafeAndCollisionResistant()
+        {
+            string nameA1 = RoofExtrusionHelper.BuildReferencePlaneName("roof/vault:01 [north]");
+            string nameA2 = RoofExtrusionHelper.BuildReferencePlaneName("roof/vault:01 [north]");
+            string nameB = RoofExtrusionHelper.BuildReferencePlaneName("roof_vault_01_north");
+
+            Assert.Equal(nameA1, nameA2);
+            Assert.NotEqual(nameA1, nameB);
+            Assert.True(RoofExtrusionHelper.IsBimmuxRoofReferencePlaneName(nameA1));
+            Assert.True(RoofExtrusionHelper.IsBimmuxRoofReferencePlaneName(nameB));
+            Assert.False(RoofExtrusionHelper.IsBimmuxRoofReferencePlaneName("Grid A"));
+            Assert.False(RoofExtrusionHelper.IsBimmuxRoofReferencePlaneName(null));
+
+            // Revit forbids \ : { } [ ] | ; < > ? ` ~ in element names
+            foreach (char forbidden in new[] { '\\', ':', '{', '}', '[', ']', '|', ';', '<', '>', '?', '`', '~', '/' })
+                Assert.DoesNotContain(forbidden, nameA1);
+
+            Assert.True(nameA1.Length <= 64, $"Expected <= 64 chars, got {nameA1.Length}: {nameA1}");
+
+            // Empty/symbol-only syncKey still produces a valid prefixed name
+            string emptyName = RoofExtrusionHelper.BuildReferencePlaneName("///");
+            Assert.StartsWith(RoofExtrusionHelper.ReferencePlaneNamePrefix + "roof_", emptyName, StringComparison.Ordinal);
+        }
     }
 }

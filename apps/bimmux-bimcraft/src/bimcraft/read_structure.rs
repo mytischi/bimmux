@@ -314,14 +314,23 @@ pub(super) fn convert_structural_element<'a>(
                 }
             }
             "wall_sweep" | "wallsweep" | "wall_reveal" | "wallreveal" => {
-                handle_standalone_wall_sweep_element(
+                if let Some(reason) = handle_standalone_wall_sweep_element(
                     root,
                     id_str,
                     el,
                     guid,
                     walls_by_guid,
                     diagnostics_out,
-                );
+                ) {
+                    skipped_elements.push(SkippedBimcElement {
+                        bimcraft_id: id_str.to_string(),
+                        kind: cat.to_string(),
+                        sync_key: None,
+                        reason,
+                    });
+                } else {
+                    *intentionally_consumed = true;
+                }
             }
             "floor" | "roof" | "ceiling" => {
                 let lvl_guid = el.get("level").and_then(Value::as_str).unwrap_or("");

@@ -357,5 +357,48 @@ namespace Bimmux.RevitDaemon.Tests
                 Assert.True(gap < 1e-6);
             }
         }
+
+        [Theory]
+        [InlineData(true, true, true, true, false)]
+        [InlineData(false, false, true, true, false)]
+        [InlineData(false, true, false, false, false)]
+        [InlineData(false, true, true, false, true)]
+        [InlineData(false, true, false, true, true)]
+        [InlineData(false, true, true, true, true)]
+        public void ShouldRunProfileWallLateralCompensation_SkipsUnchangedAndCurtainWalls(
+            bool isCurtainWall,
+            bool hasProfilePoints,
+            bool flippedChanged,
+            bool locationLineChanged,
+            bool expected)
+        {
+            Assert.Equal(
+                expected,
+                ProfileWallHelper.ShouldRunProfileWallLateralCompensation(
+                    isCurtainWall,
+                    hasProfilePoints,
+                    flippedChanged,
+                    locationLineChanged));
+        }
+
+        [Theory]
+        [InlineData(true, false, true, false)]
+        [InlineData(true, false, false, true)]
+        [InlineData(true, true, true, true)]
+        [InlineData(false, true, false, true)]
+        [InlineData(false, false, false, false)]
+        public void NeedsRegenerateBeforeLateralCompensation_AvoidsDuplicateRegenAfterFlipOnly(
+            bool flippedChanged,
+            bool locationLineChanged,
+            bool alreadyRegeneratedAfterFlip,
+            bool expected)
+        {
+            Assert.Equal(
+                expected,
+                ProfileWallHelper.NeedsRegenerateBeforeLateralCompensation(
+                    flippedChanged,
+                    locationLineChanged,
+                    alreadyRegeneratedAfterFlip));
+        }
     }
 }

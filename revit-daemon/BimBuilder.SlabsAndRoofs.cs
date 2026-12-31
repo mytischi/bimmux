@@ -694,6 +694,21 @@ namespace Bimmux.RevitDaemon
                 recreated = true;
             }
 
+            string refPlaneName = RoofExtrusionHelper.BuildReferencePlaneName(syncKey);
+            var staleRefPlaneIds = b.GetBimmuxRoofRefPlaneIds(refPlaneName);
+            if (staleRefPlaneIds.Count > 0)
+            {
+                try
+                {
+                    b.Doc.Delete(staleRefPlaneIds);
+                    b.RemoveBimmuxRoofRefPlaneIds(refPlaneName, staleRefPlaneIds);
+                }
+                catch
+                {
+                    b.InvalidateBimmuxRoofRefPlaneCache();
+                }
+            }
+
             var planView = ResolvePlanViewForReferencePlane(b.Doc, level);
             if (planView == null)
             {
@@ -720,48 +735,73 @@ namespace Bimmux.RevitDaemon
                     field: "extrusion");
             }
 
-            var plane = refPlane.GetPlane();
-            var expectedNormalFt = b.Ctx.ToRevitVector(new List<object> { spec.Normal.X, spec.Normal.Y, spec.Normal.Z });
-            double normalDot = refPlane.Normal.DotProduct(expectedNormalFt);
-            if (Math.Abs(normalDot) < 0.999)
+            bool roofCreated = false;
+            try
             {
-                throw new BimmuxException(
-                    "UNSUPPORTED_ROOF_EXTRUSION_NORMAL",
-                    $"Extrusion roof '{syncKey}' normal is not perpendicular to the created vertical ReferencePlane (|dot|={Math.Abs(normalDot):F4} < 0.999).",
-                    hint: "Ensure extrusion.normal is a horizontal unit vector [nx, ny, 0] orthogonal to the profile plane.",
-                    retryable: false,
-                    field: "extrusion.normal");
-            }
-            var (startFt, endFt) = RoofExtrusionHelper.AlignExtrusionRange(
-                b.Ctx.ToFeet(spec.ExtrusionStart),
-                b.Ctx.ToFeet(spec.ExtrusionEnd),
-                normalDot);
+                try { refPlane.Name = refPlaneName; } catch { }
 
-            var curveArray = new CurveArray();
-            foreach (var cspec in spec.Profile)
-            {
-                var p0 = b.Ctx.ToRevitXyz(cspec.Start.X, cspec.Start.Y, cspec.Start.Z);
-                var p1 = b.Ctx.ToRevitXyz(cspec.End.X, cspec.End.Y, cspec.End.Z);
-                if (p0.DistanceTo(p1) <= b.ShortCurveTol)
+                var plane = refPlane.GetPlane();
+                var expectedNormalFt = b.Ctx.ToRevitVector(new List<object> { spec.Normal.X, spec.Normal.Y, spec.Normal.Z });
+                double normalDot = refPlane.Normal.DotProduct(expectedNormalFt);
+                if (Math.Abs(normalDot) < 0.999)
                 {
                     throw new BimmuxException(
-                        "SHORT_CURVE",
-                        $"Extrusion roof '{syncKey}' contains a profile curve shorter than Revit short-curve tolerance.",
+                        "UNSUPPORTED_ROOF_EXTRUSION_NORMAL",
+                        $"Extrusion roof '{syncKey}' normal is not perpendicular to the created vertical ReferencePlane (|dot|={Math.Abs(normalDot):F4} < 0.999).",
+                        hint: "Ensure extrusion.normal is a horizontal unit vector [nx, ny, 0] orthogonal to the profile plane.",
                         retryable: false,
-                        field: "extrusion.profile");
+                        field: "extrusion.normal");
+                }
+                var (startFt, endFt) = RoofExtrusionHelper.AlignExtrusionRange(
+                    b.Ctx.ToFeet(spec.ExtrusionStart),
+                    b.Ctx.ToFeet(spec.ExtrusionEnd),
+                    normalDot);
+
+                var curveArray = new CurveArray();
+                foreach (var cspec in spec.Profile)
+                {
+                    var p0 = b.Ctx.ToRevitXyz(cspec.Start.X, cspec.Start.Y, cspec.Start.Z);
+                    var p1 = b.Ctx.ToRevitXyz(cspec.End.X, cspec.End.Y, cspec.End.Z);
+                    if (p0.DistanceTo(p1) <= b.ShortCurveTol)
+                    {
+                        throw new BimmuxException(
+                            "SHORT_CURVE",
+                            $"Extrusion roof '{syncKey}' contains a profile curve shorter than Revit short-curve tolerance.",
+                            retryable: false,
+                            field: "extrusion.profile");
+                    }
+
+                    Curve rawCurve = (cspec.Kind == RoofExtrusionCurveKind.Arc && cspec.Mid.HasValue)
+                        ? Arc.Create(p0, p1, b.Ctx.ToRevitXyz(cspec.Mid.Value.X, cspec.Mid.Value.Y, cspec.Mid.Value.Z))
+                        : (Curve)Line.CreateBound(p0, p1);
+
+                    curveArray.Append(ProjectCurveOntoPlane(rawCurve, plane, b.ShortCurveTol));
                 }
 
-                Curve rawCurve = (cspec.Kind == RoofExtrusionCurveKind.Arc && cspec.Mid.HasValue)
-                    ? Arc.Create(p0, p1, b.Ctx.ToRevitXyz(cspec.Mid.Value.X, cspec.Mid.Value.Y, cspec.Mid.Value.Z))
-                    : (Curve)Line.CreateBound(p0, p1);
+                var created = b.Doc.Create.NewExtrusionRoof(curveArray, refPlane, level, roofType, startFt, endFt);
+                if (created == null || !created.IsValidObject)
+                {
+                    throw new BimmuxException(
+                        "EXTRUSION_ROOF_CREATE_FAILED",
+                        $"Revit failed to create extrusion roof '{syncKey}' via Document.Create.NewExtrusionRoof.",
+                        hint: "Verify the extrusion profile is a valid open curve chain on the vertical reference plane and extrusion_start != extrusion_end.",
+                        retryable: false,
+                        field: "extrusion");
+                }
 
-                curveArray.Append(ProjectCurveOntoPlane(rawCurve, plane, b.ShortCurveTol));
+                roofCreated = true;
+                b.RecordBimmuxRoofRefPlane(refPlaneName, refPlane.Id);
+                RoomBoundingHelper.TryApplyToElement(created, el);
+
+                return new BimApplyItemResult { Element = created, Action = recreated ? "recreated" : "created" };
             }
-
-            var created = b.Doc.Create.NewExtrusionRoof(curveArray, refPlane, level, roofType, startFt, endFt);
-            RoomBoundingHelper.TryApplyToElement(created, el);
-
-            return new BimApplyItemResult { Element = created, Action = recreated ? "recreated" : "created" };
+            finally
+            {
+                if (!roofCreated && refPlane.IsValidObject)
+                {
+                    try { b.Doc.Delete(refPlane.Id); } catch { }
+                }
+            }
         }
 
         private static void CutRoofOpenings(BimBuildContext b, FootPrintRoof roof, IList<CurveLoop> loops, string syncKey)
