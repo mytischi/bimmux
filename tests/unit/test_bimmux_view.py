@@ -980,7 +980,16 @@ def test_arc92_unified_cockpit_properties_omnibox_i18n_and_section_plane_contrac
     for marker in ("cmd-dialog", "onPickElement", "onPickClash", "onPickTicket"):
         assert marker in cmd_tsx, f"Missing {marker} in CommandPalette.tsx"
 
-    app_tsx = (REPO_ROOT / "cockpit" / "src" / "App.tsx").read_text(encoding="utf-8")
+    cockpit_src = REPO_ROOT / "cockpit" / "src"
+    app_shell_files = [
+        cockpit_src / "App.tsx",
+        *sorted((cockpit_src / "app").glob("*.ts")),
+        cockpit_src / "components" / "TopBar.tsx",
+        cockpit_src / "components" / "InspectorSidebar.tsx",
+        cockpit_src / "components" / "StatusBar.tsx",
+        cockpit_src / "components" / "ShellOverlays.tsx",
+    ]
+    app_shell_src = "\n".join(p.read_text(encoding="utf-8") for p in app_shell_files)
     for marker in (
         "PropertiesPanel",
         "CommandPalette",
@@ -991,4 +1000,4 @@ def test_arc92_unified_cockpit_properties_omnibox_i18n_and_section_plane_contrac
         "PanelLeft",
         "onDrawerOpenChange={setTreeOpen}",
     ):
-        assert marker in app_tsx, f"Missing {marker} in App.tsx"
+        assert marker in app_shell_src, f"Missing {marker} in Cockpit App shell sources"
