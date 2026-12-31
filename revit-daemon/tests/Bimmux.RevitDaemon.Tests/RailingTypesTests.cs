@@ -258,7 +258,7 @@ namespace Bimmux.RevitDaemon.Tests
             Assert.Equal(600.0, plan.Pattern[1].DistanceMm, 3);
             Assert.Empty(plan.Simplifications);
 
-            // Frameless panel without post spacing_mm must NOT be faked: must emit clear warning.
+            // Frameless glass-only panel without post spacing_mm is synthesized as a continuous rail (ARC-255).
             var frameless = new Dictionary<string, object>(StringComparer.Ordinal)
             {
                 ["height_mm"] = 1100.0,
@@ -272,7 +272,13 @@ namespace Bimmux.RevitDaemon.Tests
             Assert.True(BimBuilder.TryParseRailingSpec(frameless, out var specFrameless));
             var framelessPlan = BimBuilder.BuildRailingRevitPlan(specFrameless);
             Assert.Empty(framelessPlan.Pattern);
-            Assert.Contains(framelessPlan.Simplifications, s => s.IndexOf("panel not transferred", StringComparison.OrdinalIgnoreCase) >= 0);
+            var synthRail = Assert.Single(framelessPlan.Rails);
+            Assert.True(synthRail.IsSynthesizedPanel);
+            Assert.Equal(15.0, synthRail.WidthMm, 3);
+            Assert.Equal(1050.0, synthRail.DepthMm, 3);
+            Assert.Equal(575.0, synthRail.CenterHeightMm, 3);
+            Assert.Equal("Glass", synthRail.Material);
+            Assert.Empty(framelessPlan.Simplifications);
         }
 
         [Fact]

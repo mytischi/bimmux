@@ -395,7 +395,14 @@ namespace Bimmux.RevitDaemon
                 recreatedPath = true;
             }
 
-            var createdRailing = Railing.Create(b.Doc, curveLoop, railingType.Id, level.Id);
+            var createdRailing = Railing.Create(b.Doc, curveLoop, railingType.Id, level.Id)
+                ?? throw new BimmuxException(
+                    RailingPatternHelper.RailingTypeUnsupportedCode,
+                    $"Revit Railing.Create returned null for railing '{syncKey}' using type '{railingType.Name}'.",
+                    hint: "Verify the railing type has at least one continuous rail/panel or valid baluster.",
+                    retryable: false,
+                    syncKey: syncKey,
+                    field: "type_name");
             TrySetRailingHeightOffset(createdRailing, baseOffsetFt);
             ApplyRailingFlip(createdRailing, el);
 

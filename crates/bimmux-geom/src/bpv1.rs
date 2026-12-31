@@ -13,7 +13,7 @@ use crate::primitives::{
     resolve_constrained_height_mm, resolve_element_mesh, resolve_slab_thickness_with_source,
     resolve_wall_thickness_with_source, wall_curve_mesh, RawMesh,
 };
-use crate::railings::build_railing_mesh_v03;
+use crate::railings::build_railing_parts_v03;
 use crate::v03::{build_family_instance_v03_parts, IrV03Context};
 use crate::wall_joins::build_plain_wall_meshes;
 use bimmux_ir::defaults::geometry_defaults;
@@ -843,9 +843,9 @@ pub(crate) fn build_element_meshes(
             }
         }
         "railing" => {
-            if let Some(m) = build_railing_mesh_v03(el, scale, level_z, v03_ctx) {
-                parts.push((m, ROLE_SOLID, solid_rgba));
-            }
+            parts.extend(build_railing_parts_v03(
+                el, scale, level_z, v03_ctx, solid_rgba, &mut color_rgb, &mut opacity, &mut effective_material,
+            ));
         }
         "pipe" => {
             if let Some(curve) = el.get("curve") {
@@ -2172,5 +2172,101 @@ mod tests {
         assert_eq!(stats.elements, 2, "expected room and area packed into BPV1");
         assert!(stats.meshes >= 2);
         assert!(stats.triangles >= 24);
+    }
+
+    #[test]
+    fn arc252_bpv1_emits_distinct_railing_part_materials_and_glass_opacity() {
+        let doc = json!({
+            "schema_version": "0.3",
+            "units": "mm",
+            "materials": [
+                { "name": "Mat_DarkMetal", "color_rgb": [42, 46, 52] },
+                { "name": "Mat_GlassClear", "color_rgb": [180, 218, 236], "transparency": 70 },
+                { "name": "Mat_Bronze", "color_rgb": [140, 102, 64] }
+            ],
+            "system_types": [{
+                "kind": "railing",
+                "name": "Railing_Glass_Parapet",
+                "height_mm": 1100.0,
+                "railing": {
+                    "height_mm": 1100.0,
+                    "rails": [{
+                        "name": "Top Rail",
+                        "width_mm": 60.0,
+                        "depth_mm": 40.0,
+                        "height_mm": 1100.0,
+                        "material": "Mat_DarkMetal"
+                    }],
+                    "posts": [
+                        {
+                            "name": "Main Post",
+                            "kind": "post",
+                            "width_mm": 50.0,
+                            "depth_mm": 50.0,
+                            "spacing_mm": 1200.0,
+                            "top_rail": "Top Rail",
+                            "material": "Mat_DarkMetal"
+                        },
+                        {
+                            "name": "Accent Bar",
+                            "kind": "baluster",
+                            "width_mm": 16.0,
+                            "depth_mm": 16.0,
+                            "spacing_mm": 400.0,
+                            "top_rail": "Top Rail",
+                            "material": "Mat_Bronze"
+                        }
+                    ],
+                    "panel": {
+                        "thickness_mm": 14.0,
+                        "bottom_mm": 60.0,
+                        "top_rail": "Top Rail",
+                        "top_gap_mm": 15.0,
+                        "side_gap_mm": 15.0,
+                        "material": "Mat_GlassClear"
+                    }
+                }
+            }],
+            "elements": [
+                { "sync_key": "lvl/1", "kind": "level", "name": "Level 1", "elevation": 0.0 },
+                {
+                    "sync_key": "railing/glass_metal",
+                    "kind": "railing",
+                    "level": "Level 1",
+                    "type_name": "Railing_Glass_Parapet",
+                    "path": [{ "type": "line", "start": [0.0, 0.0, 0.0], "end": [2400.0, 0.0, 0.0] }]
+                },
+                {
+                    "sync_key": "railing/default_fallback",
+                    "kind": "railing",
+                    "level": "Level 1",
+                    "path": [{ "type": "line", "start": [0.0, 2000.0, 0.0], "end": [2400.0, 2000.0, 0.0] }]
+                }
+            ]
+        });
+
+        let (buf, stats) = pack_ir_to_bpv1(&doc, &PackOptions::default()).unwrap();
+        assert_eq!(stats.elements, 2);
+        // 3 distinct material chunks for glass_metal (DarkMetal, Bronze, GlassClear) + 1 fallback chunk = 4
+        assert_eq!(stats.meshes, 4);
+
+        let mut chunk_colors: Vec<([u8; 3], f32)> = Vec::new();
+        for i in 0..stats.meshes {
+            let off = BPV1_HEADER_BYTES + i * BPV1_MESH_DESC_BYTES + 20;
+            let r = (read_f32_le(&buf, off) * 255.0).round() as u8;
+            let g = (read_f32_le(&buf, off + 4) * 255.0).round() as u8;
+            let b = (read_f32_le(&buf, off + 8) * 255.0).round() as u8;
+            let a = read_f32_le(&buf, off + 12);
+            chunk_colors.push(([r, g, b], a));
+        }
+
+        // Dark metal rail + posts
+        assert!(chunk_colors.iter().any(|(rgb, a)| *rgb == [42, 46, 52] && (*a - 1.0).abs() < 0.01));
+        // Bronze balusters
+        assert!(chunk_colors.iter().any(|(rgb, a)| *rgb == [140, 102, 64] && (*a - 1.0).abs() < 0.01));
+        // Clear glass panel with translucent opacity ~0.30
+        assert!(chunk_colors.iter().any(|(rgb, a)| *rgb == [180, 218, 236] && *a < 0.45));
+        // Untyped fallback railing keeps default steel-blue [120, 145, 168]
+        assert!(chunk_colors.iter().any(|(rgb, a)| *rgb == [120, 145, 168] && (*a - 0.92).abs() < 0.02));
     }
 }
