@@ -32,7 +32,7 @@ except ImportError:  # Linux / macOS CI
 
 INCH_TO_MM = 25.4
 MM_TO_INCH = 1.0 / 25.4
-BIMMUX_VERSION = "0.9.2"
+BIMMUX_VERSION = "0.9.3"
 
 
 def _bimmux_version() -> str:
