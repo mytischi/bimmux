@@ -8,10 +8,11 @@
 use crate::primitives::{
     arc_wall_subsegment_prism, axis_box, build_blend_prism_mesh, extract_stair_or_ramp_flights,
     extrude_wall_profile_mesh, extruded_polygon_prism_with_holes, fit_arc_2d, parse_arc_mid,
-    parse_curve_endpoints, parse_inline_mesh, parse_pt3, parse_wall_profile_2d,
-    resolve_constrained_height_mm, ArcParams2d, HostFlightSegment, RawMesh, SketchCurve2dEval,
-    WallProfile2d,
+    parse_curve_endpoints, parse_inline_mesh, parse_pt3, parse_wall_profile_with_openings_2d,
+    parse_wall_sweeps, resolve_constrained_height_mm, ArcParams2d, HostFlightSegment, RawMesh,
+    SketchCurve2dEval, WallProfile2d, WallSweepSpec,
 };
+pub use crate::primitives::subtract_aabb_3d;
 use bimmux_ir::defaults::geometry_defaults;
 pub use bimmux_ir::expr::{eval_formula_val, eval_visible_cond};
 use serde_json::{json, Map, Value};
@@ -33,7 +34,9 @@ pub struct HostWallInfo {
     pub arc: Option<ArcParams2d>,
     pub join_ends: bool,
     pub is_curtain: bool,
+    pub flipped: bool,
     pub profile: Option<WallProfile2d>,
+    pub sweeps: Vec<WallSweepSpec>,
 }
 
 #[derive(Debug, Clone)]
@@ -408,12 +411,16 @@ impl<'a> IrV03Context<'a> {
             let is_curtain = el.get("curtain").is_some_and(|v| !v.is_null())
                 || curtain.types.contains_key(&type_name_low);
 
+            let flipped = el.get("flipped").and_then(Value::as_bool).unwrap_or(false);
+            let sweeps = parse_wall_sweeps(el, scale);
+
             // Non-empty `profile` takes precedence over `curve` (matching Revit Wall.Create(doc, profile, ...)).
+            let raw_prof_openings = el.get("profile_openings").and_then(Value::as_array).map(Vec::as_slice);
             if let Some(prof) = el
                 .get("profile")
                 .and_then(Value::as_array)
                 .filter(|a| !a.is_empty())
-                .and_then(|segs| parse_wall_profile_2d(segs, el.get("curve"), scale))
+                .and_then(|segs| parse_wall_profile_with_openings_2d(segs, raw_prof_openings, el.get("curve"), scale))
             {
                 let p0 = prof.origin;
                 let p1 = [
@@ -443,7 +450,9 @@ impl<'a> IrV03Context<'a> {
                         arc: None,
                         join_ends: false,
                         is_curtain,
+                        flipped,
                         profile: Some(prof),
+                        sweeps,
                     },
                 );
                 continue;
@@ -508,7 +517,9 @@ impl<'a> IrV03Context<'a> {
                     arc: arc_params,
                     join_ends,
                     is_curtain,
+                    flipped,
                     profile: None,
+                    sweeps,
                 },
             );
         }
@@ -1300,43 +1311,6 @@ fn compile_symbols_2d_world(
 // ---------------------------------------------------------------------------
 // Formula & visibility evaluator delegated to `bimmux_ir::expr`
 // ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// Exact 3D AABB Subtraction (solid box minus void box -> up to 6 sub-boxes)
-// ---------------------------------------------------------------------------
-
-pub fn subtract_aabb_3d(s: [f64; 6], v: [f64; 6]) -> Vec<[f64; 6]> {
-    let eps = 0.5; // 0.5 mm sliver filter
-    let ix0 = s[0].max(v[0]);
-    let ix1 = s[1].min(v[1]);
-    let iy0 = s[2].max(v[2]);
-    let iy1 = s[3].min(v[3]);
-    let iz0 = s[4].max(v[4]);
-    let iz1 = s[5].min(v[5]);
-    if ix1 <= ix0 + eps || iy1 <= iy0 + eps || iz1 <= iz0 + eps {
-        return vec![s];
-    }
-    let mut out = Vec::with_capacity(6);
-    if ix0 > s[0] + eps {
-        out.push([s[0], ix0, s[2], s[3], s[4], s[5]]);
-    }
-    if ix1 < s[1] - eps {
-        out.push([ix1, s[1], s[2], s[3], s[4], s[5]]);
-    }
-    if iy0 > s[2] + eps {
-        out.push([ix0, ix1, s[2], iy0, s[4], s[5]]);
-    }
-    if iy1 < s[3] - eps {
-        out.push([ix0, ix1, iy1, s[3], s[4], s[5]]);
-    }
-    if iz0 > s[4] + eps {
-        out.push([ix0, ix1, iy0, iy1, s[4], iz0]);
-    }
-    if iz1 < s[5] - eps {
-        out.push([ix0, ix1, iy0, iy1, iz1, s[5]]);
-    }
-    out
-}
 
 /// Project a closed 3D boundary loop (curve segments or 3D points) of a `kind: "opening"` element
 /// onto its host wall's `(u, z)` coordinate system.

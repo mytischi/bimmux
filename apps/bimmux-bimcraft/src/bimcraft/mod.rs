@@ -11,6 +11,7 @@ mod read_structure;
 mod roofs;
 mod rooms_stairs;
 mod wall_profile;
+mod wall_sweeps;
 mod write;
 mod write_params;
 mod write_pass2;

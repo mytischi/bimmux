@@ -2,10 +2,11 @@ use super::helpers::{apply_ir_room_bounding_to_bimc, curve_loop_to_pts2, read_po
 use super::roofs::apply_ir_roof_slopes_to_bimc_rec;
 use super::rooms_stairs::{extract_points2_mm, polygon_area_xy_mm2, signed_area_xy};
 use super::wall_profile::{
-    base_profile_incompatibility_reason, convert_ir_wall_profile_to_bimc,
-    derive_wall_span_from_profile, offset_wall_line, plain_wall_middle_offset, wall_length,
-    IrWallProfileWriteCtx,
+    base_profile_incompatibility_reason, convert_ir_wall_profile_openings_to_bimc,
+    convert_ir_wall_profile_to_bimc, derive_wall_span_from_profile, offset_wall_line,
+    plain_wall_middle_offset, wall_length, IrWallProfileWriteCtx,
 };
+use super::wall_sweeps::write_ir_wall_sweeps_to_bimc;
 use super::write::{resolve_level, WriteCtx};
 use super::write_params::{
     ensure_library_entry, resolve_or_alloc_bimc_slot, resolve_or_alloc_datum_slot,
@@ -24,6 +25,7 @@ pub(super) fn run_pass2(ctx: &mut WriteCtx<'_>) {
     let WriteCtx {
         diagnostics,
         project,
+        coord_xform,
         next_id,
         existing_id_by_sync_key,
         existing_id_by_guid,
@@ -356,11 +358,54 @@ pub(super) fn run_pass2(ctx: &mut WriteCtx<'_>) {
                         is_curtain,
                         base_z: lvl_elev + base_offset,
                         unit_scale,
+                        coord_xform,
                         rec: &rec,
                     };
                     match convert_ir_wall_profile_to_bimc(raw_profile, &pctx) {
                         Ok(loop_pts) => {
-                            rec.insert("profile".to_string(), json!([loop_pts]));
+                            let mut all_loops: Vec<Vec<[f64; 2]>> = vec![loop_pts];
+                            if let Some(raw_openings) = el
+                                .get("profile_openings")
+                                .filter(|v| !v.is_null() && v.as_array().is_none_or(|a| !a.is_empty()))
+                            {
+                                match convert_ir_wall_profile_openings_to_bimc(raw_openings, &pctx) {
+                                    Ok(conv) => {
+                                        all_loops.extend(conv.loops);
+                                        if conv.had_curved {
+                                            diagnostics.push(json!({
+                                                "filter": "bimmux-bimcraft",
+                                                "level": "info",
+                                                "code": "BIMCRAFT_WALL_PROFILE_OPENING_TESSELLATED",
+                                                "message": format!(
+                                                    "Wall {} had curved segments in profile_openings that were tessellated to polyline vertices for BIMCraft.",
+                                                    sk
+                                                ),
+                                                "metrics": {
+                                                    "kind": "wall",
+                                                    "sync_key": sk,
+                                                }
+                                            }));
+                                        }
+                                    }
+                                    Err(reason) => {
+                                        diagnostics.push(json!({
+                                            "filter": "bimmux-bimcraft",
+                                            "level": "warn",
+                                            "code": "BIMCRAFT_WALL_PROFILE_UNSUPPORTED",
+                                            "message": format!(
+                                                "Wall {} has profile_openings that could not be written to BIMCraft: {}.",
+                                                sk, reason
+                                            ),
+                                            "metrics": {
+                                                "kind": "wall",
+                                                "sync_key": sk,
+                                                "reason": reason,
+                                            }
+                                        }));
+                                    }
+                                }
+                            }
+                            rec.insert("profile".to_string(), json!(all_loops));
                         }
                         Err(reason) => {
                             if let Some(base_prof) = rec
@@ -437,6 +482,18 @@ pub(super) fn run_pass2(ctx: &mut WriteCtx<'_>) {
                 apply_ir_room_bounding_to_bimc(&mut rec, el);
                 stamp_bimc_roundtrip_params(&mut rec, sk, revit_uid, el.get("parameters"));
                 stamp_bimc_curtain_part_params(&mut rec, el.get("curtain"));
+                let sweeps_written = write_ir_wall_sweeps_to_bimc(
+                    &mut *project,
+                    &mut *next_id,
+                    &mut rec,
+                    &guid,
+                    sk,
+                    el,
+                    unit_scale,
+                    existing_id_by_guid,
+                    &mut *diagnostics,
+                );
+                *written_count += sweeps_written;
 
                 wall_info_by_sync_key.insert(
                     sk.to_string(),

@@ -861,25 +861,25 @@ pub fn build_plain_wall_meshes(
         .map(Vec::as_slice)
         .unwrap_or(&[]);
 
-    if hw.profile.is_some() {
-        return build_wall_with_openings_meshes(hw, ops);
-    }
-    if let Some(joined) =
+    let body: Vec<RawMesh> = if hw.profile.is_some() {
+        build_wall_with_openings_meshes(hw, ops)
+    } else if let Some(joined) =
         build_joined_wall_meshes_impl(&sk_lower, hw, &ctx.host_walls, Some(&ctx.wall_join_index), ops)
     {
-        return joined;
-    }
-    if !ops.is_empty() {
-        return build_wall_with_openings_meshes(hw, ops);
-    }
-    if let Some(arc) = hw.arc {
-        return arc_wall_subsegment_prism(&arc, hw.p0[2], 0.0, 1.0, hw.thickness_mm, 0.0, hw.height_mm)
+        joined
+    } else if !ops.is_empty() {
+        build_wall_with_openings_meshes(hw, ops)
+    } else if let Some(arc) = hw.arc {
+        arc_wall_subsegment_prism(&arc, hw.p0[2], 0.0, 1.0, hw.thickness_mm, 0.0, hw.height_mm)
             .into_iter()
-            .collect();
-    }
-    box_prism_along_segment(hw.p0, hw.p1, hw.thickness_mm, 0.0, hw.height_mm)
-        .into_iter()
-        .collect()
+            .collect()
+    } else {
+        box_prism_along_segment(hw.p0, hw.p1, hw.thickness_mm, 0.0, hw.height_mm)
+            .into_iter()
+            .collect()
+    };
+
+    crate::primitives::apply_wall_sweeps_to_meshes(body, hw, ops)
 }
 
 #[cfg(test)]

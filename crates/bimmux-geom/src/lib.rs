@@ -38,13 +38,15 @@ pub use primitives::{
     extrude_wall_profile_mesh, extruded_polygon_prism_with_holes, fit_arc_2d, is_round_column,
     load_catalog_dimensions, merge_raw_meshes, non_neg_f64, oriented_prism_along_segment_3d,
     parse_arc_mid, parse_catalog_dimensions, parse_curve_endpoints, parse_inline_mesh,
-    parse_obj_file_to_raw_mesh, parse_pt3, parse_wall_profile_2d, positive_f64,
+    parse_obj_file_to_raw_mesh, parse_pt3, parse_wall_profile_2d,
+    parse_wall_profile_with_openings_2d, parse_wall_sweeps, positive_f64,
     resolve_beam_dims_mm, resolve_column_dims_mm, resolve_column_dims_with_source,
     resolve_constrained_height_mm, resolve_element_mesh, resolve_slab_thickness_mm,
     resolve_slab_thickness_with_source, resolve_wall_thickness_mm,
     resolve_wall_thickness_with_source, wall_curve_length_mm, wall_curve_mesh, ArcParams2d,
     CatalogDimHints, DimensionHints, HostFlightSegment, RawMesh, ResolvedSectionDims,
-    ResolvedThickness, SketchCurve2dEval, WallProfile2d,
+    ResolvedThickness, SketchCurve2dEval, WallProfile2d, WallSweepKind, WallSweepOrientation,
+    WallSweepSide, WallSweepSpec,
 };
 pub use railings::{
     build_railing_mesh_v03, build_typed_railing_mesh, follow_stair_ground, offset_polyline_2d_z,

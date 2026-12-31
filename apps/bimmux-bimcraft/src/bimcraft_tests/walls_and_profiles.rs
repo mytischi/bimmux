@@ -817,9 +817,23 @@ fn arc226_bimcraft_wall_profile_unsupported_emits_structured_warnings() {
     let mut ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
     validate_and_enrich_ir(&mut ir).unwrap();
 
-    // None of the unsupported walls should carry an invalid IR profile
+    // ARC-247: wall/multi_loop_hole now succeeds and emits both profile and profile_openings
+    let multi_wall = ir["elements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["sync_key"] == "wall/multi_loop_hole")
+        .unwrap();
+    assert_eq!(multi_wall["profile"].as_array().unwrap().len(), 4);
+    assert_eq!(multi_wall["profile_openings"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        multi_wall["profile_openings"][0].as_array().unwrap().len(),
+        4
+    );
+
+    // None of the genuinely unsupported walls should carry an invalid IR profile
     for el in ir["elements"].as_array().unwrap() {
-        if el["kind"] == "wall" {
+        if el["kind"] == "wall" && el["sync_key"] != "wall/multi_loop_hole" {
             assert!(
                 el.get("profile").is_none(),
                 "unsupported wall {} should not emit profile",
@@ -834,10 +848,9 @@ fn arc226_bimcraft_wall_profile_unsupported_emits_structured_warnings() {
         .iter()
         .filter(|d| d["level"] == "warn" && d["code"] == "BIMCRAFT_WALL_PROFILE_UNSUPPORTED")
         .collect();
-    assert_eq!(warns.len(), 5, "expected 5 profile warnings: {warns:#?}");
+    assert_eq!(warns.len(), 4, "expected 4 profile warnings: {warns:#?}");
 
     for expected_sk in [
-        "wall/multi_loop_hole",
         "wall/curved_with_profile",
         "wall/degenerate_two_pts",
         "wall/unsupported_segment",
@@ -853,11 +866,6 @@ fn arc226_bimcraft_wall_profile_unsupported_emits_structured_warnings() {
             "warning message must include sync_key '{expected_sk}': {msg}"
         );
     }
-    let multi_warn = warns
-        .iter()
-        .find(|d| d["metrics"]["sync_key"] == "wall/multi_loop_hole")
-        .unwrap();
-    assert_eq!(multi_warn["metrics"]["loop_count"], 2);
 }
 
 #[test]

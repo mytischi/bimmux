@@ -11,6 +11,9 @@ use super::read::{ReadCtx, ReadElem};
 use super::read_post::{attach_bimcraft_params, split_curtain_part_params};
 use super::roofs::compute_bimc_roof_slopes_for_read;
 use super::wall_profile::{convert_bimc_wall_profile, Arc2d, BimcWallProfileResult};
+use super::wall_sweeps::{
+    collect_bimc_wall_sweeps_for_wall, handle_standalone_wall_sweep_element,
+};
 use serde_json::{json, Map, Value};
 
 pub(super) fn convert_structural_element<'a>(
@@ -21,6 +24,10 @@ pub(super) fn convert_structural_element<'a>(
         "level"
         | "grid"
         | "wall"
+        | "wall_sweep"
+        | "wallsweep"
+        | "wall_reveal"
+        | "wallreveal"
         | "floor"
         | "roof"
         | "ceiling"
@@ -207,8 +214,14 @@ pub(super) fn convert_structural_element<'a>(
 
                     match convert_bimc_wall_profile(el, s, e, winfo.arc_deg, base_z, origin_shift) {
                         BimcWallProfileResult::None => {}
-                        BimcWallProfileResult::Curves(profile_curves) => {
-                            obj.insert("profile".to_string(), Value::Array(profile_curves));
+                        BimcWallProfileResult::Loops { outer, openings } => {
+                            obj.insert("profile".to_string(), Value::Array(outer));
+                            if !openings.is_empty() {
+                                obj.insert(
+                                    "profile_openings".to_string(),
+                                    Value::Array(openings.into_iter().map(Value::Array).collect()),
+                                );
+                            }
                         }
                         BimcWallProfileResult::Unsupported { reason, loop_count } => {
                             let mut metrics = json!({
@@ -231,6 +244,27 @@ pub(super) fn convert_structural_element<'a>(
                                 "metrics": metrics
                             }));
                         }
+                    }
+
+                    let wall_slant = el
+                        .get("slant")
+                        .and_then(Value::as_f64)
+                        .filter(|v| v.is_finite())
+                        .unwrap_or(0.0);
+                    let wall_sweeps = collect_bimc_wall_sweeps_for_wall(
+                        root,
+                        el,
+                        id_str,
+                        guid,
+                        &winfo.sync_key,
+                        &type_name,
+                        winfo.arc_deg,
+                        wall_slant,
+                        guid_to_name,
+                        diagnostics_out,
+                    );
+                    if !wall_sweeps.is_empty() {
+                        obj.insert("sweeps".to_string(), Value::Array(wall_sweeps));
                     }
 
                     if let Some(plan) = curtain_plans.get(guid) {
@@ -269,6 +303,16 @@ pub(super) fn convert_structural_element<'a>(
                     obj.insert("extensions".to_string(), wall_ext);
                     elements_out.push(Value::Object(obj));
                 }
+            }
+            "wall_sweep" | "wallsweep" | "wall_reveal" | "wallreveal" => {
+                handle_standalone_wall_sweep_element(
+                    root,
+                    id_str,
+                    el,
+                    guid,
+                    walls_by_guid,
+                    diagnostics_out,
+                );
             }
             "floor" | "roof" | "ceiling" => {
                 let pts: Vec<[f64; 2]> = el

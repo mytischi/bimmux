@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using Autodesk.Revit.DB;
 using Autodesk.Revit.DB.Architecture;
@@ -27,11 +28,23 @@ namespace Bimmux.RevitDaemon
             double topOffsetFt = b.Ctx.ToFeet(GetDouble(el, "top_offset", 0.0));
 
             // Wall (Profile) path — RiR Add Wall (Profile): Wall.Create(doc, IList<Curve> profile, ...)
+            // Supports outer profile + optional inner opening loops (profile_openings, ARC-247).
             // Attempts in-place SketchEditScope update on existing walls first so hosted doors/windows & tags survive.
             if (el.TryGetValue("profile", out var profObj) && profObj is IList<object> rawProfile && rawProfile.Count > 0)
             {
                 var profileLoop = GeometryConverter.ToRevitCurveLoop(rawProfile, b.Ctx, b.ShortCurveTol);
                 var profileCurves = profileLoop.ToList();
+                var openingLoopsRaw = ProfileWallHelper.ExtractProfileOpeningLoopsRaw(el);
+                var profileLoops = new List<CurveLoop>(1 + openingLoopsRaw.Count) { profileLoop };
+                var allProfileCurves = new List<Curve>(profileCurves);
+                foreach (var opRaw in openingLoopsRaw)
+                {
+                    var opLoop = GeometryConverter.ToRevitCurveLoop(opRaw, b.Ctx, b.ShortCurveTol);
+                    profileLoops.Add(opLoop);
+                    foreach (Curve c in opLoop)
+                        allProfileCurves.Add(c);
+                }
+
                 var baseLevelId = baseLevel.Id;
                 var wallTypeId = wallType.Id;
                 var locLineProf = JsonCodec.GetString(el, "location_line");
@@ -74,7 +87,7 @@ namespace Bimmux.RevitDaemon
                         ApplyProfileWallConstraints(b, oldProfileWall, baseLevelId, constraintTargets);
 
                         bool sketchOk = b.TxContext.RunOutsideTransaction(() =>
-                            TryUpdateSketchInPlace(b.Doc, wallSketchId, new List<CurveLoop> { profileLoop }, syncKey, b.Warnings));
+                            TryUpdateSketchInPlace(b.Doc, wallSketchId, profileLoops, syncKey, b.Warnings));
 
                         if (sketchOk)
                         {
@@ -89,20 +102,13 @@ namespace Bimmux.RevitDaemon
                                 var structParamProf = updatedWall.get_Parameter(BuiltInParameter.WALL_STRUCTURAL_SIGNIFICANT);
                                 if (structParamProf != null && !structParamProf.IsReadOnly)
                                     structParamProf.Set(structural ? 1 : 0);
-                                if (updatedWall.Flipped != flipped)
-                                {
-                                    try { updatedWall.Flip(); } catch { }
-                                }
-                                if (!string.IsNullOrEmpty(locLineProf))
-                                {
-                                    int? val = MapWallLocationLine(locLineProf);
-                                    if (val.HasValue)
-                                        updatedWall.get_Parameter(BuiltInParameter.WALL_KEY_REF_PARAM)?.Set(val.Value);
-                                }
+                                ApplyProfileWallFlipAndLocationLine(
+                                    b, updatedWall, flipped, locLineProf, profilePointsFt, irCenterlineLine);
                                 if (hasCurtainLines)
                                     SyncCurtainWall(b, updatedWall, el, syncKey);
                                 RoomBoundingHelper.TryApplyToElement(updatedWall, el);
                                 VerifyProfileWallBboxAndWarn(b, updatedWall, profilePointsFt, irCenterlineLine, syncKey);
+                                SyncWallSweeps(b, updatedWall, el, syncKey);
                                 return new BimApplyItemResult { Element = updatedWall, Action = "updated_in_place" };
                             }
                         }
@@ -117,28 +123,19 @@ namespace Bimmux.RevitDaemon
                 }
 
                 var (createJoin0, createJoin1) = ProfileWallHelper.ResolveProfileWallJoinEnds(el, null, null);
-                var profileWall = Wall.Create(b.Doc, profileCurves, wallTypeId, baseLevelId, structural);
+                var profileWall = Wall.Create(b.Doc, allProfileCurves, wallTypeId, baseLevelId, structural);
                 ApplyProfileWallJoinEndsAndRestoreCenterline(
                     b, profileWall, createJoin0, createJoin1, irCenterlineLine, syncKey);
                 ApplyProfileWallConstraints(b, profileWall, baseLevelId, constraintTargets);
-
-                if (profileWall.Flipped != flipped)
-                {
-                    try { profileWall.Flip(); } catch { }
-                }
-
-                if (!string.IsNullOrEmpty(locLineProf))
-                {
-                    int? val = MapWallLocationLine(locLineProf);
-                    if (val.HasValue)
-                        profileWall.get_Parameter(BuiltInParameter.WALL_KEY_REF_PARAM)?.Set(val.Value);
-                }
+                ApplyProfileWallFlipAndLocationLine(
+                    b, profileWall, flipped, locLineProf, profilePointsFt, irCenterlineLine);
 
                 if (hasCurtainLines)
                     SyncCurtainWall(b, profileWall, el, syncKey);
 
                 RoomBoundingHelper.TryApplyToElement(profileWall, el);
                 VerifyProfileWallBboxAndWarn(b, profileWall, profilePointsFt, irCenterlineLine, syncKey);
+                SyncWallSweeps(b, profileWall, el, syncKey);
 
                 return new BimApplyItemResult { Element = profileWall, Action = recreated ? "recreated" : "created" };
             }
@@ -242,6 +239,7 @@ namespace Bimmux.RevitDaemon
             RoomBoundingHelper.TryApplyToElement(wall, el);
 
             VerifyWallCurveAndWarn(b, wall, curve, syncKey);
+            SyncWallSweeps(b, wall, el, syncKey);
 
             return new BimApplyItemResult { Element = wall, Action = action };
         }
@@ -698,6 +696,454 @@ namespace Bimmux.RevitDaemon
             var warning = ProfileWallHelper.BuildProfileWallVerifyWarning(syncKey, wall.Id.Value, cmp);
             if (warning != null)
                 b.Warnings.Add(warning);
+        }
+
+        /// <summary>
+        /// Aligns <c>Wall.Flipped</c> and <c>WALL_KEY_REF_PARAM</c> on a profiled wall without introducing
+        /// a lateral thickness shift on non-centerline walls (ARC-253):
+        /// 1. Switches <c>WALL_KEY_REF_PARAM</c> to <c>WallCenterline</c> before calling <c>Flip()</c>
+        ///    so Revit pivots layers about the centerline instead of a finish/core face.
+        /// 2. Applies the requested target <paramref name="locLineProf"/> (or restores the original key ref).
+        /// 3. Measures the post-flip physical bounding box along the wall normal against the expected IR
+        ///    profile plane and translates the wall back if any lateral drift (&gt; 0.5 mm) remains.
+        /// </summary>
+        private static void ApplyProfileWallFlipAndLocationLine(
+            BimBuildContext b,
+            Wall wall,
+            bool targetFlipped,
+            string locLineProf,
+            IList<XYZ> profilePointsFt,
+            Line irCenterlineLine)
+        {
+            if (b == null || wall == null || !wall.IsValidObject)
+                return;
+
+            var keyRefParam = wall.get_Parameter(BuiltInParameter.WALL_KEY_REF_PARAM);
+            int? origKeyRef = (keyRefParam != null && keyRefParam.StorageType == StorageType.Integer)
+                ? keyRefParam.AsInteger()
+                : (int?)null;
+
+            if (wall.Flipped != targetFlipped)
+            {
+                if (keyRefParam != null && !keyRefParam.IsReadOnly &&
+                    (!origKeyRef.HasValue || origKeyRef.Value != (int)WallLocationLine.WallCenterline))
+                {
+                    try { keyRefParam.Set((int)WallLocationLine.WallCenterline); } catch { }
+                }
+                try
+                {
+                    wall.Flip();
+                    b.Doc.Regenerate();
+                }
+                catch { }
+            }
+
+            int? targetKeyRef = !string.IsNullOrEmpty(locLineProf) ? MapWallLocationLine(locLineProf) : origKeyRef;
+            if (targetKeyRef.HasValue && keyRefParam != null && !keyRefParam.IsReadOnly &&
+                keyRefParam.AsInteger() != targetKeyRef.Value)
+            {
+                try { keyRefParam.Set(targetKeyRef.Value); } catch { }
+            }
+
+            b.Doc.Regenerate();
+
+            if (wall.WallType?.Kind == WallKind.Curtain || profilePointsFt == null || profilePointsFt.Count < 2)
+                return;
+
+            var bb = wall.get_BoundingBox(null);
+            if (bb == null)
+                return;
+
+            var ptsMm = new List<Point3Mm>(profilePointsFt.Count);
+            for (int i = 0; i < profilePointsFt.Count; i++)
+            {
+                var p = profilePointsFt[i];
+                ptsMm.Add(new Point3Mm(
+                    p.X * ProfileWallHelper.MmPerFoot,
+                    p.Y * ProfileWallHelper.MmPerFoot,
+                    p.Z * ProfileWallHelper.MmPerFoot));
+            }
+
+            (double X, double Y)? axisStartMm = null;
+            (double X, double Y)? axisEndMm = null;
+            if (irCenterlineLine != null)
+            {
+                var s = irCenterlineLine.GetEndPoint(0);
+                var e = irCenterlineLine.GetEndPoint(1);
+                axisStartMm = (s.X * ProfileWallHelper.MmPerFoot, s.Y * ProfileWallHelper.MmPerFoot);
+                axisEndMm = (e.X * ProfileWallHelper.MmPerFoot, e.Y * ProfileWallHelper.MmPerFoot);
+            }
+
+            var actualBbox = new ProfileWallBboxMm(
+                minX: bb.Min.X * ProfileWallHelper.MmPerFoot,
+                minY: bb.Min.Y * ProfileWallHelper.MmPerFoot,
+                minZ: bb.Min.Z * ProfileWallHelper.MmPerFoot,
+                maxX: bb.Max.X * ProfileWallHelper.MmPerFoot,
+                maxY: bb.Max.Y * ProfileWallHelper.MmPerFoot,
+                maxZ: bb.Max.Z * ProfileWallHelper.MmPerFoot);
+
+            var comp = ProfileWallHelper.ComputeProfileWallLateralCompensationMm(
+                ptsMm,
+                actualBbox,
+                axisStartMm,
+                axisEndMm,
+                toleranceMm: 0.5);
+
+            if (comp.NeedsTranslation)
+            {
+                try
+                {
+                    ElementTransformUtils.MoveElement(b.Doc, wall.Id, new XYZ(comp.DeltaXFt, comp.DeltaYFt, 0.0));
+                    b.Doc.Regenerate();
+                }
+                catch { }
+            }
+        }
+
+        /// <summary>
+        /// Creates or updates native Revit <c>WallSweep</c> / reveal instances hosted on <paramref name="wall"/>
+        /// from IR <c>wall.sweeps</c> (ARC-246).
+        /// </summary>
+        private static void SyncWallSweeps(
+            BimBuildContext b,
+            Wall wall,
+            Dictionary<string, object> el,
+            string syncKey)
+        {
+            if (b == null || wall == null || !wall.IsValidObject || !WallSweepHelper.HasWallSweepsField(el))
+                return;
+
+            double unitToMm = b.Ctx != null ? (b.Ctx.ToFeet(1.0) * ProfileWallHelper.MmPerFoot) : 1.0;
+            var specs = WallSweepHelper.ExtractWallSweeps(el, unitToMm);
+
+            // Remove previously bimmux-managed sweeps/reveals hosted on this wall for idempotent re-apply.
+            var staleIds = new List<ElementId>();
+            foreach (var ws in new FilteredElementCollector(b.Doc).OfClass(typeof(WallSweep)).Cast<WallSweep>())
+            {
+                try
+                {
+                    var hosts = ws.GetHostIds();
+                    if (hosts == null || !hosts.Contains(wall.Id))
+                        continue;
+                    var comments = ws.get_Parameter(BuiltInParameter.ALL_MODEL_INSTANCE_COMMENTS)?.AsString();
+                    if (!string.IsNullOrEmpty(comments) &&
+                        comments.StartsWith(WallSweepHelper.SweepTagPrefix, StringComparison.Ordinal))
+                    {
+                        staleIds.Add(ws.Id);
+                    }
+                }
+                catch { }
+            }
+            if (staleIds.Count > 0)
+            {
+                try { b.Doc.Delete(staleIds); } catch { }
+            }
+
+            if (specs.Count == 0)
+                return;
+
+            if (!WallSweep.WallAllowsWallSweep(wall))
+            {
+                b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["source"] = "wall_sweep",
+                    ["severity"] = "warning",
+                    ["code"] = "WALL_SWEEP_HOST_UNSUPPORTED",
+                    ["sync_key"] = syncKey,
+                    ["message"] = $"Wall '{syncKey}' (id={wall.Id.Value}) does not allow hosted WallSweeps; skipped {specs.Count} sweep(s)."
+                });
+                return;
+            }
+
+            foreach (var spec in specs)
+            {
+                try
+                {
+                    var curves = WallSweepHelper.NormalizeSweepProfileCurves(spec);
+                    string sig = WallSweepHelper.ComputeProfileSignature(curves, spec.IsReveal);
+                    FamilySymbol profileSym = ResolveOrBuildWallSweepProfileSymbol(b, spec, curves, sig, syncKey);
+                    ElementId matId = !string.IsNullOrWhiteSpace(spec.MaterialName)
+                        ? ResolveMaterialId(b, spec.MaterialName, syncKey)
+                        : ElementId.InvalidElementId;
+                    ElementId sweepTypeId = FindOrCreateWallSweepType(b, spec, sig, profileSym, matId, syncKey);
+                    if (sweepTypeId == null || sweepTypeId == ElementId.InvalidElementId)
+                    {
+                        b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                        {
+                            ["source"] = "wall_sweep",
+                            ["severity"] = "warning",
+                            ["code"] = "WALL_SWEEP_TYPE_MISSING",
+                            ["sync_key"] = syncKey,
+                            ["sweep_id"] = spec.Id,
+                            ["message"] = $"No WallSweep/WallReveal type found in document for '{spec.Id}' on wall '{syncKey}'."
+                        });
+                        continue;
+                    }
+
+                    var sweepInfo = new WallSweepInfo(
+                        spec.IsReveal ? WallSweepType.Reveal : WallSweepType.Sweep,
+                        spec.IsVertical)
+                    {
+                        WallSide = spec.IsInterior ? WallSide.Interior : WallSide.Exterior,
+                        Distance = spec.ElevationFt,
+                        DistanceMeasuredFrom = DistanceMeasuredFrom.Base,
+                        WallOffset = spec.OffsetFt,
+                        DefaultSetback = spec.SetbackFt,
+                        IsCutByInserts = spec.Cuttable,
+                        CutsWall = spec.CutsWall
+                    };
+                    if (profileSym != null)
+                        sweepInfo.ProfileId = profileSym.Id;
+                    if (matId != null && matId != ElementId.InvalidElementId)
+                        sweepInfo.MaterialId = matId;
+
+                    var created = WallSweep.Create(wall, sweepTypeId, sweepInfo);
+                    if (created != null && created.IsValidObject)
+                    {
+                        var commentParam = created.get_Parameter(BuiltInParameter.ALL_MODEL_INSTANCE_COMMENTS);
+                        if (commentParam != null && !commentParam.IsReadOnly)
+                            commentParam.Set(spec.SweepTag);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["source"] = "wall_sweep",
+                        ["severity"] = "warning",
+                        ["code"] = "WALL_SWEEP_CREATE_FAILED",
+                        ["sync_key"] = syncKey,
+                        ["sweep_id"] = spec.Id,
+                        ["message"] = $"Failed creating wall sweep '{spec.Id}' on wall '{syncKey}': {ex.Message}"
+                    });
+                }
+            }
+        }
+
+        private static FamilySymbol ResolveOrBuildWallSweepProfileSymbol(
+            BimBuildContext b,
+            WallSweepSpec spec,
+            List<WallSweepCurve2d> curves,
+            string profileSig,
+            string syncKey)
+        {
+            if (!string.IsNullOrWhiteSpace(spec.ProfileName))
+            {
+                var byName = FindLoadedProfileSymbolByFamilyName(b.Doc, spec.ProfileName);
+                if (byName != null)
+                    return byName;
+            }
+
+            if (curves == null || curves.Count < 2)
+                return null;
+
+            string famName = WallSweepHelper.BuildProfileFamilyName(spec.Name, spec.IsReveal, profileSig);
+            var existing = FindLoadedProfileSymbolByFamilyName(b.Doc, famName);
+            if (existing != null)
+                return existing;
+
+            string revitVer = b.Doc?.Application?.VersionNumber ?? "2024";
+            string appPath = null;
+            try { appPath = b.Doc?.Application?.FamilyTemplatePath; } catch { }
+            string envOverride = Environment.GetEnvironmentVariable("BIMMUX_FAMILY_TEMPLATES_DIR");
+            string commonData = Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData);
+
+            var candidates = WallSweepHelper.FindWallSweepProfileTemplateCandidates(
+                revitVer, appPath, envOverride, commonData);
+            string rftPath = candidates.FirstOrDefault(File.Exists);
+            if (string.IsNullOrEmpty(rftPath))
+            {
+                b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["source"] = "wall_sweep",
+                    ["severity"] = "warning",
+                    ["code"] = "WALL_SWEEP_PROFILE_TEMPLATE_MISSING",
+                    ["sync_key"] = syncKey,
+                    ["sweep_id"] = spec.Id,
+                    ["message"] = $"No metric profile template (Metric Profile-Hosted.rft / Metric Profile.rft) found for wall sweep '{spec.Id}' on wall '{syncKey}'; falling back to default sweep profile."
+                });
+                return null;
+            }
+
+            string tempDir = Path.Combine(Path.GetTempPath(), "bimmux_wsweep_prof_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
+            string rfaPath = Path.Combine(tempDir, famName + ".rfa");
+            try
+            {
+                bool BuildOutside()
+                {
+                    Document famDoc = null;
+                    string tempRftCopy = null;
+                    bool saved = false;
+                    try
+                    {
+                        famDoc = OpenFreshFamilyDocument(b.Doc.Application, rftPath, out tempRftCopy);
+                        using (var tx = new Transaction(famDoc, "bimmux: build wall sweep profile " + famName))
+                        {
+                            var prep = new BimmuxFailuresPreprocessor(autoResolveErrors: false);
+                            var opts = tx.GetFailureHandlingOptions();
+                            opts.SetFailuresPreprocessor(prep);
+                            opts.SetClearAfterRollback(true);
+                            tx.SetFailureHandlingOptions(opts);
+                            tx.Start();
+
+                            var usageParam = famDoc.OwnerFamily?.get_Parameter(BuiltInParameter.FAM_PROFILE_USAGE);
+                            if (usageParam != null && !usageParam.IsReadOnly)
+                            {
+                                usageParam.Set((int)(spec.IsReveal
+                                    ? ProfileFamilyUsage.Reveal
+                                    : ProfileFamilyUsage.WallSweep));
+                            }
+
+                            var plan = new FilteredElementCollector(famDoc)
+                                .OfClass(typeof(View))
+                                .Cast<View>()
+                                .FirstOrDefault(v => !v.IsTemplate && v.ViewType == ViewType.FloorPlan);
+                            if (plan == null)
+                                throw new InvalidOperationException("Profile template has no FloorPlan view.");
+
+                            foreach (var seg in curves)
+                            {
+                                var p0 = new XYZ(seg.Start[0] / ProfileWallHelper.MmPerFoot, seg.Start[1] / ProfileWallHelper.MmPerFoot, 0.0);
+                                var p1 = new XYZ(seg.End[0] / ProfileWallHelper.MmPerFoot, seg.End[1] / ProfileWallHelper.MmPerFoot, 0.0);
+                                Curve curve;
+                                if (string.Equals(seg.Type, "arc", StringComparison.OrdinalIgnoreCase) && seg.Mid != null && seg.Mid.Length >= 2)
+                                {
+                                    var pm = new XYZ(seg.Mid[0] / ProfileWallHelper.MmPerFoot, seg.Mid[1] / ProfileWallHelper.MmPerFoot, 0.0);
+                                    curve = Arc.Create(p0, p1, pm);
+                                }
+                                else
+                                {
+                                    curve = Line.CreateBound(p0, p1);
+                                }
+                                famDoc.FamilyCreate.NewDetailCurve(plan, curve);
+                            }
+
+                            famDoc.Regenerate();
+                            if (tx.Commit() != TransactionStatus.Committed)
+                                throw new InvalidOperationException($"Revit rejected wall sweep profile curves for '{famName}'.");
+                        }
+
+                        famDoc.SaveAs(rfaPath, new SaveAsOptions { OverwriteExistingFile = true });
+                        saved = true;
+                        return true;
+                    }
+                    finally
+                    {
+                        CloseFamilyDocumentSafe(famDoc, saved, tempRftCopy);
+                    }
+                }
+
+                if (b.TxContext != null)
+                    b.TxContext.RunOutsideTransaction(BuildOutside);
+                else
+                    BuildOutside();
+
+                b.Doc.LoadFamily(rfaPath, new BimmuxFamilyLoadOptions(overwriteParameterValues: false), out Family loadedFam);
+                Family fam = loadedFam ?? FindLoadedFamilyByName(b.Doc, famName);
+                if (fam != null)
+                {
+                    foreach (var sid in fam.GetFamilySymbolIds())
+                    {
+                        if (b.Doc.GetElement(sid) is FamilySymbol sym)
+                            return sym;
+                    }
+                }
+                return FindLoadedProfileSymbolByFamilyName(b.Doc, famName);
+            }
+            catch (Exception ex)
+            {
+                b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["source"] = "wall_sweep",
+                    ["severity"] = "warning",
+                    ["code"] = "WALL_SWEEP_PROFILE_BUILD_FAILED",
+                    ["sync_key"] = syncKey,
+                    ["sweep_id"] = spec.Id,
+                    ["message"] = $"Failed generating profile family for wall sweep '{spec.Id}' ({ex.Message}); falling back to default sweep profile."
+                });
+                return null;
+            }
+            finally
+            {
+                try { Directory.Delete(tempDir, true); } catch { }
+            }
+        }
+
+        private static ElementId FindOrCreateWallSweepType(
+            BimBuildContext b,
+            WallSweepSpec spec,
+            string profileSig,
+            FamilySymbol profileSym,
+            ElementId matId,
+            string syncKey)
+        {
+            BuiltInCategory cat = spec.IsReveal ? BuiltInCategory.OST_Reveals : BuiltInCategory.OST_Cornices;
+            var allTypes = new FilteredElementCollector(b.Doc)
+                .OfCategory(cat)
+                .WhereElementIsElementType()
+                .OfType<ElementType>()
+                .ToList();
+
+            if (allTypes.Count == 0)
+                return ElementId.InvalidElementId;
+
+            string desiredTypeName = WallSweepHelper.BuildSweepTypeName(spec.Name, spec.IsReveal, profileSig, spec.MaterialName);
+            ElementType targetType = allTypes.FirstOrDefault(t =>
+                string.Equals(t.Name, desiredTypeName, StringComparison.OrdinalIgnoreCase));
+
+            if (targetType == null && (profileSym != null || (matId != null && matId != ElementId.InvalidElementId)))
+            {
+                try
+                {
+                    targetType = allTypes[0].Duplicate(desiredTypeName);
+                }
+                catch
+                {
+                    targetType = allTypes[0];
+                }
+            }
+            else if (targetType == null)
+            {
+                targetType = allTypes[0];
+            }
+
+            if (profileSym != null)
+            {
+                var profParam = targetType.get_Parameter(spec.IsReveal
+                    ? BuiltInParameter.REVEAL_PROFILE_PARAM
+                    : BuiltInParameter.WALL_SWEEP_PROFILE_PARAM)
+                    ?? targetType.get_Parameter(BuiltInParameter.WALL_SWEEP_PROFILE_PARAM);
+                if (profParam != null && !profParam.IsReadOnly)
+                {
+                    try { profParam.Set(profileSym.Id); } catch { }
+                }
+            }
+            if (matId != null && matId != ElementId.InvalidElementId)
+            {
+                var matParam = targetType.get_Parameter(BuiltInParameter.MATERIAL_ID_PARAM);
+                if (matParam != null && !matParam.IsReadOnly)
+                {
+                    try { matParam.Set(matId); } catch { }
+                }
+            }
+            var sbParam = targetType.get_Parameter(BuiltInParameter.WALL_SWEEP_DEFAULT_SETBACK_PARAM);
+            if (sbParam != null && !sbParam.IsReadOnly)
+            {
+                try { sbParam.Set(spec.SetbackFt); } catch { }
+            }
+            var cutsParam = targetType.get_Parameter(BuiltInParameter.WALL_SWEEP_CUTS_WALL_PARAM);
+            if (cutsParam != null && !cutsParam.IsReadOnly)
+            {
+                try { cutsParam.Set(spec.CutsWall ? 1 : 0); } catch { }
+            }
+            var cutByParam = targetType.get_Parameter(BuiltInParameter.WALL_SWEEP_CUT_BY_INSERTS_PARAM);
+            if (cutByParam != null && !cutByParam.IsReadOnly)
+            {
+                try { cutByParam.Set(spec.Cuttable ? 1 : 0); } catch { }
+            }
+
+            return targetType.Id;
         }
 
         private static int? MapWallLocationLine(string locLine)
