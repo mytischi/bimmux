@@ -5,6 +5,7 @@ mod curtain_and_columns;
 mod families_parametric;
 mod families_write_sketch;
 mod openings_doors_windows;
+mod roof_extrusion_tests;
 mod roofs_and_write_base;
 mod stairs_ramps_railings;
 mod wall_sweeps_and_openings;

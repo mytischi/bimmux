@@ -915,15 +915,22 @@ fn arc227_roof_unsupported_features_emit_structured_warnings() {
         .iter()
         .filter(|d| d["level"] == "warn" && d["code"] == "BIMCRAFT_ROOF_SLOPE_UNSUPPORTED")
         .collect();
-    assert_eq!(warns.len(), 4, "expected 4 roof warnings: {warns:#?}");
+    assert_eq!(warns.len(), 3, "expected 3 unsupported-slope roof warnings (extrusion roof is now supported): {warns:#?}");
     assert!(warns.iter().any(|d| d["reason"].as_str().is_some_and(|r| r.contains("non-rectangular"))));
     assert!(warns.iter().any(|d| d["reason"].as_str().is_some_and(|r| r.contains("plate_offsets"))));
     assert!(warns.iter().any(|d| d["reason"].as_str().is_some_and(|r| r.contains("courtyards"))));
-    assert!(warns.iter().any(|d| d["reason"].as_str().is_some_and(|r| r.contains("extrusion"))));
     for w in &warns {
         assert!(w["sync_key"].as_str().is_some_and(|s| !s.is_empty()));
         assert_eq!(w["metrics"]["sync_key"], w["sync_key"]);
     }
+    // Extrusion roof 100004 must be emitted into elements[] with an `extrusion` object (not dropped).
+    let ext_roof = ir["elements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["extensions"]["bimcraft_guid"].as_str() == Some("roof-extrusion"))
+        .expect("extrusion roof must be emitted in elements[]");
+    assert!(ext_roof["extrusion"]["profile"].as_array().is_some_and(|a| a.len() == 2));
 }
 
 #[test]

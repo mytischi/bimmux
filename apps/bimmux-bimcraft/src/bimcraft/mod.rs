@@ -187,6 +187,7 @@ pub fn run_bimcraft(args: &BimcraftArgs, json_mode: bool) -> Result<u8, CliError
                             .collect()
                     })
                     .unwrap_or_default();
+                let skipped_count = read_post::count_skipped_elements_in_ir(&ir);
                 let schema_ver = ir
                     .get("schema_version")
                     .and_then(Value::as_str)
@@ -208,6 +209,7 @@ pub fn run_bimcraft(args: &BimcraftArgs, json_mode: bool) -> Result<u8, CliError
                         summary.insert("drawing_items".to_string(), json!(i_cnt));
                         summary.insert("annotation_types".to_string(), json!(t_cnt));
                     }
+                    summary.insert("skipped_count".to_string(), json!(skipped_count));
                     summary.insert("warning_count".to_string(), json!(warn_diags.len()));
                     if !warn_diags.is_empty() {
                         summary.insert(
@@ -224,12 +226,13 @@ pub fn run_bimcraft(args: &BimcraftArgs, json_mode: bool) -> Result<u8, CliError
                     println!("{}", Value::Object(summary));
                 } else {
                     println!(
-                        "Wrote IR v{} -> {} ({} elements, {} family definitions, {} system types, {} warnings)",
+                        "Wrote IR v{} -> {} ({} elements, {} family definitions, {} system types, {} skipped, {} warnings)",
                         schema_ver,
                         out_path.display(),
                         el_count,
                         fam_count,
                         sys_count,
+                        skipped_count,
                         warn_diags.len()
                     );
                     for w in &warn_diags {

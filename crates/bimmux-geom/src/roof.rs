@@ -400,6 +400,90 @@ fn clean_wave_loop(mut edges: Vec<WaveEdge>) -> Option<Vec<WaveEdge>> {
             return None;
         }
 
+        // Remove consecutive antiparallel 180-deg fold overlaps (e.g. a wavefront edge meeting
+        // a parallel non-sloping notch edge head-on after a split).
+        if edges.len() >= 2 {
+            let mut trimmed_fold = false;
+            let mut i = 0usize;
+            while i < edges.len() && edges.len() >= 3 {
+                let m = edges.len();
+                let next_i = (i + 1) % m;
+                let next2_i = (i + 2) % m;
+                let dot = edges[i].dir[0] * edges[next_i].dir[0]
+                    + edges[i].dir[1] * edges[next_i].dir[1];
+                if dot < -1.0 + 1e-6 {
+                    let a = edges[i].start;
+                    let b = edges[next_i].start;
+                    let c = edges[next2_i].start;
+                    let len_a = dist_2d(a, b);
+                    let len_b = dist_2d(b, c);
+                    if (len_a - len_b).abs() <= 1e-3 {
+                        // Equal-length spike: remove both edges.
+                        if next_i > i {
+                            edges.remove(next_i);
+                            edges.remove(i);
+                        } else {
+                            edges.remove(i);
+                            edges.remove(next_i);
+                        }
+                    } else if len_a > len_b {
+                        // First edge is longer: shorten it to end at `c` by removing `next_i`.
+                        edges.remove(next_i);
+                    } else {
+                        // Second edge is longer: start it at `a` and remove `i`.
+                        edges[next_i].start = a;
+                        edges.remove(i);
+                    }
+                    trimmed_fold = true;
+                    break;
+                }
+                i += 1;
+            }
+            if trimmed_fold {
+                continue;
+            }
+        }
+
+        // Promote a collinear non-sloping edge (`plane_idx == None`, `speed == 0`) that has
+        // become collinear same-direction with an adjacent active sloping wavefront edge
+        // (e.g. a recessed cutout/notch top edge once the vertical notch side walls collapse).
+        let mut promoted_any = false;
+        let m = edges.len();
+        if m >= 3 {
+            for i in 0..m {
+                if edges[i].plane_idx.is_some() || edges[i].speed > 1e-9 {
+                    continue;
+                }
+                let prev = &edges[(i + m - 1) % m];
+                let next = &edges[(i + 1) % m];
+                let prev_col = prev.plane_idx.is_some()
+                    && prev.speed > 1e-9
+                    && (prev.dir[0] * edges[i].dir[0] + prev.dir[1] * edges[i].dir[1]
+                        > 1.0 - 1e-6);
+                let next_col = next.plane_idx.is_some()
+                    && next.speed > 1e-9
+                    && (next.dir[0] * edges[i].dir[0] + next.dir[1] * edges[i].dir[1]
+                        > 1.0 - 1e-6);
+                let donor = match (prev_col, next_col) {
+                    (true, true) => {
+                        if prev.speed >= next.speed {
+                            Some((prev.plane_idx, prev.speed))
+                        } else {
+                            Some((next.plane_idx, next.speed))
+                        }
+                    }
+                    (true, false) => Some((prev.plane_idx, prev.speed)),
+                    (false, true) => Some((next.plane_idx, next.speed)),
+                    (false, false) => None,
+                };
+                if let Some((p_idx, spd)) = donor {
+                    edges[i].plane_idx = p_idx;
+                    edges[i].speed = spd;
+                    promoted_any = true;
+                }
+            }
+        }
+
         // Merge consecutive collinear edges that share the same plane and speed.
         let mut merged: Vec<WaveEdge> = Vec::with_capacity(edges.len());
         let mut merged_any = false;
@@ -434,7 +518,7 @@ fn clean_wave_loop(mut edges: Vec<WaveEdge>) -> Option<Vec<WaveEdge>> {
             }
         }
         edges = merged;
-        if !removed_any && !merged_any {
+        if !removed_any && !promoted_any && !merged_any {
             break;
         }
     }
@@ -983,8 +1067,20 @@ pub fn build_pitched_roof_mesh(
         let g = [n_in[0] * tan_s, n_in[1] * tan_s];
         let c = z_eave_mm - (g[0] * a[0] + g[1] * a[1]);
         let dz = thickness_mm / cos_s;
-        let p_idx = planes.len();
-        planes.push(RoofPlane { g, c, dz });
+        let existing_idx = planes.iter().position(|p| {
+            (p.g[0] - g[0]).abs() < 1e-6
+                && (p.g[1] - g[1]).abs() < 1e-6
+                && (p.c - c).abs() < 1e-2
+                && (p.dz - dz).abs() < 1e-2
+        });
+        let p_idx = match existing_idx {
+            Some(idx) => idx,
+            None => {
+                let idx = planes.len();
+                planes.push(RoofPlane { g, c, dz });
+                idx
+            }
+        };
         edge_plane_idx[i] = Some(p_idx);
         edge_speeds[i] = 1.0 / tan_s;
     }
@@ -997,6 +1093,29 @@ pub fn build_pitched_roof_mesh(
             z_eave_mm,
             z_eave_mm + thickness_mm,
         );
+    }
+
+    // Single-plane fast path: when all sloping edges define the exact same mathematical
+    // inclined plane (a single sloping edge or multiple collinear eave segments separated by
+    // cutouts/notches), shear the exact 2D triangulated polygon-with-holes prism directly onto
+    // `[z_under(x,y), z_top(x,y)]`. Since the shear has positive Jacobian `dz > 0`, it is
+    // strictly orientation-preserving, watertight, and exact for arbitrary non-convex notches
+    // and interior openings with zero BSP CSG overhead.
+    if planes.len() == 1 {
+        let plane = planes[0];
+        if let Some((mut verts, tris)) =
+            extruded_polygon_prism_with_holes(&pts, holes_xy, 0.0, 1.0)
+        {
+            for v in &mut verts {
+                let p2 = [v[0], v[1]];
+                v[2] = if v[2] < 0.5 {
+                    plane.z_under(p2)
+                } else {
+                    plane.z_top(p2)
+                };
+            }
+            return Some((verts, tris));
+        }
     }
 
     // Primary solver: weighted straight-skeleton wavefront propagation (handles convex and
@@ -1180,7 +1299,8 @@ pub fn build_pitched_roof_mesh(
     Some(mesh)
 }
 
-/// Convenience builder directly from a Scene IR `roof` JSON element.
+/// Convenience builder directly from a Scene IR `roof` JSON element
+/// (handles both extrusion roofs and pitched/flat footprint roofs).
 pub fn build_roof_mesh_from_ir(
     el: &Value,
     holes_xy: &[Vec<[f64; 2]>],
@@ -1188,6 +1308,9 @@ pub fn build_roof_mesh_from_ir(
     z_eave_mm: f64,
     thickness_mm: f64,
 ) -> Option<RawMesh> {
+    if crate::roof_extrusion::roof_has_extrusion(el) {
+        return crate::roof_extrusion::build_extrusion_roof_mesh_from_ir(el, scale, thickness_mm);
+    }
     let (pts_xy, edge_slopes, _) = extract_roof_boundary_and_slopes(el, scale);
     build_pitched_roof_mesh(&pts_xy, &edge_slopes, holes_xy, z_eave_mm, thickness_mm)
 }
@@ -1208,6 +1331,9 @@ pub fn summarize_roof_geom(
     z_eave_mm: f64,
     thickness_mm: f64,
 ) -> Option<RoofGeomSummary> {
+    if crate::roof_extrusion::roof_has_extrusion(el) {
+        return crate::roof_extrusion::summarize_extrusion_roof_geom(el, scale, thickness_mm);
+    }
     let (pts_xy, edge_slopes, _) = extract_roof_boundary_and_slopes(el, scale);
     if pts_xy.len() < 3 {
         return None;
@@ -1566,5 +1692,188 @@ mod tests {
             (vol - expected_vol).abs() / expected_vol < 1e-5,
             "asym L-shape vol={vol} expected={expected_vol}"
         );
+    }
+
+    /// Build a 27000 x 7000 mm CCW roof contour with four 4000 x 2000 mm rectangular cutouts
+    /// notched along the lower edge (y = 0).
+    /// Returns `(pts, lower_eave_indices, top_eave_index)`.
+    fn notched_27x7_contour() -> (Vec<[f64; 2]>, Vec<usize>, usize) {
+        let mut pts = Vec::new();
+        let mut lower_eave_indices = Vec::new();
+        let cutouts = [
+            (2000.0, 6000.0),
+            (8000.0, 12000.0),
+            (14000.0, 18000.0),
+            (20000.0, 24000.0),
+        ];
+        let mut x = 0.0;
+        for (c0, c1) in cutouts {
+            lower_eave_indices.push(pts.len());
+            pts.push([x, 0.0]);
+            pts.push([c0, 0.0]);
+            pts.push([c0, 2000.0]);
+            pts.push([c1, 2000.0]);
+            x = c1;
+        }
+        lower_eave_indices.push(pts.len());
+        pts.push([x, 0.0]);
+        pts.push([27000.0, 0.0]);
+        let top_eave_index = pts.len();
+        pts.push([27000.0, 7000.0]);
+        pts.push([0.0, 7000.0]);
+        (pts, lower_eave_indices, top_eave_index)
+    }
+
+    #[test]
+    fn arc251_single_slope_27x7m_four_cutouts_along_lower_edge_exact_mesh_and_volume() {
+        let (pts, lower_idxs, top_idx) = notched_27x7_contour();
+        let z_eave = 3000.0;
+        let thick = 250.0;
+        let tan30 = 30.0_f64.to_radians().tan();
+        let dz = thick / 30.0_f64.to_radians().cos();
+        let plan_area = 27000.0 * 7000.0 - 4.0 * 4000.0 * 2000.0; // 157_000_000 mm^2
+        let expected_vol = plan_area * dz;
+
+        // Case A: single sloping edge on the top long edge (y = 7000), all other edges non-sloping.
+        let mut slopes_top = vec![RoofEdgeSlope::gable(); pts.len()];
+        slopes_top[top_idx] = RoofEdgeSlope::sloped(30.0);
+        let mesh_top = build_pitched_roof_mesh(&pts, &slopes_top, &[], z_eave, thick)
+            .expect("notched single-slope top mesh");
+        assert!(mesh_is_closed(&mesh_top), "Case A mesh must be watertight");
+        let vol_top = mesh_signed_volume(&mesh_top);
+        assert!(
+            (vol_top - expected_vol).abs() / expected_vol < 1e-3,
+            "Case A volume mismatch: got={vol_top} expected={expected_vol}"
+        );
+        for &(px, py) in &[
+            (1000.0, 1000.0),
+            (7000.0, 1000.0),
+            (13000.0, 1000.0),
+            (19000.0, 1000.0),
+            (25500.0, 1000.0),
+            (4000.0, 4500.0),
+            (10000.0, 4500.0),
+            (16000.0, 4500.0),
+            (22000.0, 4500.0),
+        ] {
+            let z = sample_underside_z(&mesh_top, px, py)
+                .unwrap_or_else(|| panic!("Case A missing roof face at ({px}, {py})"));
+            let exp_z = z_eave + (7000.0 - py) * tan30;
+            assert!(
+                (z - exp_z).abs() < 0.5,
+                "Case A ({px},{py}): z={z} expected={exp_z}"
+            );
+        }
+        for &(cx, cy) in &[(4000.0, 1000.0), (10000.0, 1000.0), (16000.0, 1000.0), (22000.0, 1000.0)] {
+            assert!(
+                sample_underside_z(&mesh_top, cx, cy).is_none(),
+                "Case A cutout ({cx},{cy}) must be empty"
+            );
+        }
+
+        // Case B: collinear sloping edges along the lower edge (y = 0) separated by the 4 cutouts.
+        let mut slopes_bot = vec![RoofEdgeSlope::gable(); pts.len()];
+        for idx in lower_idxs {
+            slopes_bot[idx] = RoofEdgeSlope::sloped(30.0);
+        }
+        let mesh_bot = build_pitched_roof_mesh(&pts, &slopes_bot, &[], z_eave, thick)
+            .expect("notched single-slope bottom mesh");
+        assert!(mesh_is_closed(&mesh_bot), "Case B mesh must be watertight");
+        let vol_bot = mesh_signed_volume(&mesh_bot);
+        assert!(
+            (vol_bot - expected_vol).abs() / expected_vol < 1e-3,
+            "Case B volume mismatch: got={vol_bot} expected={expected_vol}"
+        );
+        for &(px, py) in &[
+            (1000.0, 1000.0),
+            (7000.0, 1000.0),
+            (13000.0, 1000.0),
+            (19000.0, 1000.0),
+            (25500.0, 1000.0),
+            (4000.0, 4500.0),
+            (10000.0, 4500.0),
+            (16000.0, 4500.0),
+            (22000.0, 4500.0),
+        ] {
+            let z = sample_underside_z(&mesh_bot, px, py)
+                .unwrap_or_else(|| panic!("Case B missing roof face at ({px}, {py})"));
+            let exp_z = z_eave + py * tan30;
+            assert!(
+                (z - exp_z).abs() < 0.5,
+                "Case B ({px},{py}): z={z} expected={exp_z}"
+            );
+        }
+        let min_z = mesh_bot.0.iter().map(|v| v[2]).fold(f64::INFINITY, f64::min);
+        let max_z = mesh_bot.0.iter().map(|v| v[2]).fold(f64::NEG_INFINITY, f64::max);
+        assert!((min_z - z_eave).abs() < 0.1, "min_z={min_z}");
+        assert!(
+            (max_z - (z_eave + 7000.0 * tan30 + dz)).abs() < 0.1,
+            "max_z={max_z}"
+        );
+    }
+
+    #[test]
+    fn arc251_single_slope_27x7m_with_cutouts_and_interior_openings() {
+        let (pts, lower_idxs, _) = notched_27x7_contour();
+        let mut slopes = vec![RoofEdgeSlope::gable(); pts.len()];
+        for idx in lower_idxs {
+            slopes[idx] = RoofEdgeSlope::sloped(30.0);
+        }
+        let holes = vec![
+            vec![[3000.0, 3500.0], [6000.0, 3500.0], [6000.0, 5000.0], [3000.0, 5000.0]],
+            vec![[15000.0, 3500.0], [18000.0, 3500.0], [18000.0, 5000.0], [15000.0, 5000.0]],
+        ];
+        let z_eave = 3000.0;
+        let thick = 250.0;
+        let dz = thick / 30.0_f64.to_radians().cos();
+        let expected_area = 27000.0 * 7000.0 - 4.0 * 4000.0 * 2000.0 - 2.0 * 3000.0 * 1500.0;
+        let expected_vol = expected_area * dz;
+
+        let mesh = build_pitched_roof_mesh(&pts, &slopes, &holes, z_eave, thick)
+            .expect("notched roof with openings");
+        assert!(mesh_is_closed(&mesh), "notched roof with openings must be watertight");
+        let vol = mesh_signed_volume(&mesh);
+        assert!(
+            (vol - expected_vol).abs() / expected_vol < 1e-3,
+            "openings vol={vol} expected={expected_vol}"
+        );
+        assert!(sample_underside_z(&mesh, 4500.0, 4250.0).is_none(), "hole 1 must be open");
+        assert!(sample_underside_z(&mesh, 16500.0, 4250.0).is_none(), "hole 2 must be open");
+        assert!(sample_underside_z(&mesh, 10000.0, 4250.0).is_some(), "solid between holes must exist");
+    }
+
+    #[test]
+    fn arc251_multi_plane_gable_roof_with_lower_cutouts_and_opening() {
+        let (pts, lower_idxs, top_idx) = notched_27x7_contour();
+        let mut slopes = vec![RoofEdgeSlope::gable(); pts.len()];
+        for idx in lower_idxs {
+            slopes[idx] = RoofEdgeSlope::sloped(30.0);
+        }
+        slopes[top_idx] = RoofEdgeSlope::sloped(30.0);
+        let hole = vec![[9000.0, 4200.0], [11000.0, 4200.0], [11000.0, 5600.0], [9000.0, 5600.0]];
+
+        let z_eave = 3000.0;
+        let thick = 250.0;
+        let tan30 = 30.0_f64.to_radians().tan();
+        let dz = thick / 30.0_f64.to_radians().cos();
+        let expected_area = 27000.0 * 7000.0 - 4.0 * 4000.0 * 2000.0 - 2000.0 * 1400.0;
+        let expected_vol = expected_area * dz;
+
+        let mesh = build_pitched_roof_mesh(&pts, &slopes, &[hole], z_eave, thick)
+            .expect("notched gable roof");
+        assert!(mesh_is_closed(&mesh), "notched gable roof must be watertight");
+        let vol = mesh_signed_volume(&mesh);
+        assert!(
+            (vol - expected_vol).abs() / expected_vol < 1e-3,
+            "notched gable vol={vol} expected={expected_vol}"
+        );
+        // Ridge at y=3500 must be continuous across every strip above the 4 cutouts!
+        let exp_ridge = z_eave + 3500.0 * tan30;
+        for &rx in &[4000.0, 10000.0, 16000.0, 22000.0] {
+            let z = sample_underside_z(&mesh, rx, 3500.0)
+                .unwrap_or_else(|| panic!("missing gable ridge above cutout at x={rx}"));
+            assert!((z - exp_ridge).abs() < 0.5, "ridge at x={rx}: z={z} expected={exp_ridge}");
+        }
+        assert!(sample_underside_z(&mesh, 10000.0, 4900.0).is_none(), "opening must be cut");
     }
 }

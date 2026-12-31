@@ -8,7 +8,9 @@ use super::helpers::{
 use super::openings::{
     build_project_opening_family_definition, pick_project_opening_family_name, ProjectOpeningType,
 };
-use super::read_post::stamp_lossy_tags_and_summary;
+use super::read_post::{
+    emit_skipped_element_diagnostics, stamp_lossy_tags_and_summary, SkippedBimcElement,
+};
 use super::read_spatial::convert_spatial_element;
 use super::read_structure::convert_structural_element;
 use super::rooms_stairs::extract_bimc_stair_flights;
@@ -77,6 +79,8 @@ pub(super) struct ReadCtx<'a> {
     pub(super) skipped_non_model: usize,
     pub(super) skipped_nested_elements: usize,
     pub(super) skipped_unsupported_3d: BTreeMap<String, Vec<String>>,
+    pub(super) skipped_elements: Vec<SkippedBimcElement>,
+    pub(super) intentionally_consumed: bool,
     pub(super) unenclosed_rooms: Vec<Value>,
     pub(super) unenclosed_areas: Vec<Value>,
 }
@@ -921,6 +925,8 @@ pub fn convert_bimc_project_with_drawings(
         skipped_non_model,
         skipped_nested_elements,
         skipped_unsupported_3d,
+        skipped_elements: Vec::new(),
+        intentionally_consumed: false,
         unenclosed_rooms,
         unenclosed_areas,
     };
@@ -943,6 +949,11 @@ pub fn convert_bimc_project_with_drawings(
         let slug = short_guid_slug(guid, id_str);
         let (rt_sync_key, rt_unique_id) = extract_roundtrip_identity(el, &read_ctx.guid_to_name);
 
+        let before_elements = read_ctx.elements_out.len();
+        let before_non_model = read_ctx.skipped_non_model;
+        let before_skipped = read_ctx.skipped_elements.len();
+        read_ctx.intentionally_consumed = false;
+
         let elem = ReadElem {
             id_str,
             el,
@@ -954,6 +965,24 @@ pub fn convert_bimc_project_with_drawings(
         };
         if let Some(elem) = convert_structural_element(&mut read_ctx, elem) {
             convert_spatial_element(&mut read_ctx, elem);
+        }
+
+        // Safety net (ARC-250): never silently drop any model element without an explicit
+        // `BIMCRAFT_ELEMENT_SKIPPED` diagnostic.
+        if read_ctx.elements_out.len() == before_elements
+            && read_ctx.skipped_non_model == before_non_model
+            && read_ctx.skipped_elements.len() == before_skipped
+            && !read_ctx.intentionally_consumed
+            && cat != "areaseparator"
+        {
+            let kind_label = if cat.is_empty() { "unknown" } else { cat.as_str() };
+            read_ctx.skipped_elements.push(SkippedBimcElement {
+                bimcraft_id: (*id_str).clone(),
+                kind: kind_label.to_string(),
+                sync_key: None,
+                reason: "element could not be converted (missing or invalid geometry/host reference)"
+                    .to_string(),
+            });
         }
     }
 
@@ -975,6 +1004,7 @@ pub fn convert_bimc_project_with_drawings(
         skipped_non_model,
         skipped_nested_elements,
         skipped_unsupported_3d,
+        skipped_elements,
         unenclosed_rooms,
         unenclosed_areas,
         ..
@@ -1216,6 +1246,8 @@ pub fn convert_bimc_project_with_drawings(
             }
         }));
     }
+
+    emit_skipped_element_diagnostics(&skipped_elements, &mut diagnostics_out);
 
     if skipped_non_model > 0 {
         diagnostics_out.push(json!({

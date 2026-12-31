@@ -518,6 +518,10 @@ namespace Bimmux.RevitDaemon
             var syncKey = JsonCodec.GetString(el, "sync_key", string.Empty);
             var level = ResolveLevel(b, JsonCodec.GetString(el, "level"), syncKey);
             var roofType = ResolveRoofType(b, JsonCodec.GetString(el, "type_name"), syncKey);
+
+            if (RoofExtrusionHelper.HasExtrusion(el))
+                return UpsertExtrusionRoof(b, el, existing, level, roofType, syncKey);
+
             double offsetFt = b.Ctx.ToFeet(GetDouble(el, "offset", 0.0));
 
             var loops = BuildLoopsWithOpenings(b, el);
@@ -619,6 +623,143 @@ namespace Bimmux.RevitDaemon
             }
 
             CutRoofOpenings(b, created, loops, syncKey);
+
+            return new BimApplyItemResult { Element = created, Action = recreated ? "recreated" : "created" };
+        }
+
+        private static ViewPlan ResolvePlanViewForReferencePlane(Document doc, Level preferredLevel)
+        {
+            if (doc.ActiveView is ViewPlan activePlan && !activePlan.IsTemplate)
+                return activePlan;
+
+            var plans = new FilteredElementCollector(doc)
+                .OfClass(typeof(ViewPlan))
+                .Cast<ViewPlan>()
+                .Where(v => !v.IsTemplate && (v.ViewType == ViewType.FloorPlan || v.ViewType == ViewType.CeilingPlan))
+                .ToList();
+
+            if (preferredLevel != null)
+            {
+                var matching = plans.FirstOrDefault(v => v.GenLevel != null && v.GenLevel.Id == preferredLevel.Id);
+                if (matching != null)
+                    return matching;
+            }
+            if (plans.Count > 0)
+                return plans[0];
+
+            var floorPlanVft = new FilteredElementCollector(doc)
+                .OfClass(typeof(ViewFamilyType))
+                .Cast<ViewFamilyType>()
+                .FirstOrDefault(vft => vft.ViewFamily == ViewFamily.FloorPlan);
+
+            if (floorPlanVft != null && preferredLevel != null)
+                return ViewPlan.Create(doc, floorPlanVft.Id, preferredLevel.Id);
+
+            return null;
+        }
+
+        private static BimApplyItemResult UpsertExtrusionRoof(
+            BimBuildContext b,
+            Dictionary<string, object> el,
+            TrackRecord existing,
+            Level level,
+            RoofType roofType,
+            string syncKey)
+        {
+            if (!RoofExtrusionHelper.TryParse(el, out var spec, out var parseErr))
+            {
+                throw new BimmuxException(
+                    "INVALID_ROOF_EXTRUSION",
+                    $"Extrusion roof '{syncKey}' has invalid geometry: {parseErr}",
+                    hint: "Provide valid extrusion { origin, normal, extrusion_start, extrusion_end, profile }.",
+                    retryable: false,
+                    field: "extrusion");
+            }
+
+            if (!RoofExtrusionHelper.TryValidateForRevit(spec, out var revitErrCode, out var revitErr, out var revitHint))
+            {
+                throw new BimmuxException(
+                    revitErrCode,
+                    $"Extrusion roof '{syncKey}' cannot be built with Revit NewExtrusionRoof: {revitErr}",
+                    hint: revitHint,
+                    retryable: false,
+                    field: "extrusion");
+            }
+
+            bool recreated = false;
+            if (existing?.Element != null)
+            {
+                WarnIfHostedAnnotationsWillBeLost(b, existing.Element, syncKey);
+                b.Doc.Delete(existing.Element.Id);
+                recreated = true;
+            }
+
+            var planView = ResolvePlanViewForReferencePlane(b.Doc, level);
+            if (planView == null)
+            {
+                throw new BimmuxException(
+                    "NO_PLAN_VIEW_FOR_REF_PLANE",
+                    $"Cannot create vertical ReferencePlane for extrusion roof '{syncKey}': no non-template FloorPlan view exists in the document.",
+                    hint: "Create at least one Floor Plan view in the Revit document.",
+                    retryable: false,
+                    field: "extrusion");
+            }
+
+            double padUnits = string.Equals(b.Ctx.Units, "m", StringComparison.OrdinalIgnoreCase) ? 1.0 : 1000.0;
+            var (bubbleIr, freeIr) = RoofExtrusionHelper.ComputeReferencePlaneEndpoints(spec, padUnits);
+            var bubbleFt = b.Ctx.ToRevitXyz(bubbleIr.X, bubbleIr.Y, bubbleIr.Z);
+            var freeFt = b.Ctx.ToRevitXyz(freeIr.X, freeIr.Y, freeIr.Z);
+
+            var refPlane = b.Doc.Create.NewReferencePlane(bubbleFt, freeFt, XYZ.BasisZ, planView);
+            if (refPlane == null)
+            {
+                throw new BimmuxException(
+                    "REF_PLANE_CREATE_FAILED",
+                    $"Revit failed to create a ReferencePlane for extrusion roof '{syncKey}'.",
+                    retryable: false,
+                    field: "extrusion");
+            }
+
+            var plane = refPlane.GetPlane();
+            var expectedNormalFt = b.Ctx.ToRevitVector(new List<object> { spec.Normal.X, spec.Normal.Y, spec.Normal.Z });
+            double normalDot = refPlane.Normal.DotProduct(expectedNormalFt);
+            if (Math.Abs(normalDot) < 0.999)
+            {
+                throw new BimmuxException(
+                    "UNSUPPORTED_ROOF_EXTRUSION_NORMAL",
+                    $"Extrusion roof '{syncKey}' normal is not perpendicular to the created vertical ReferencePlane (|dot|={Math.Abs(normalDot):F4} < 0.999).",
+                    hint: "Ensure extrusion.normal is a horizontal unit vector [nx, ny, 0] orthogonal to the profile plane.",
+                    retryable: false,
+                    field: "extrusion.normal");
+            }
+            var (startFt, endFt) = RoofExtrusionHelper.AlignExtrusionRange(
+                b.Ctx.ToFeet(spec.ExtrusionStart),
+                b.Ctx.ToFeet(spec.ExtrusionEnd),
+                normalDot);
+
+            var curveArray = new CurveArray();
+            foreach (var cspec in spec.Profile)
+            {
+                var p0 = b.Ctx.ToRevitXyz(cspec.Start.X, cspec.Start.Y, cspec.Start.Z);
+                var p1 = b.Ctx.ToRevitXyz(cspec.End.X, cspec.End.Y, cspec.End.Z);
+                if (p0.DistanceTo(p1) <= b.ShortCurveTol)
+                {
+                    throw new BimmuxException(
+                        "SHORT_CURVE",
+                        $"Extrusion roof '{syncKey}' contains a profile curve shorter than Revit short-curve tolerance.",
+                        retryable: false,
+                        field: "extrusion.profile");
+                }
+
+                Curve rawCurve = (cspec.Kind == RoofExtrusionCurveKind.Arc && cspec.Mid.HasValue)
+                    ? Arc.Create(p0, p1, b.Ctx.ToRevitXyz(cspec.Mid.Value.X, cspec.Mid.Value.Y, cspec.Mid.Value.Z))
+                    : (Curve)Line.CreateBound(p0, p1);
+
+                curveArray.Append(ProjectCurveOntoPlane(rawCurve, plane, b.ShortCurveTol));
+            }
+
+            var created = b.Doc.Create.NewExtrusionRoof(curveArray, refPlane, level, roofType, startFt, endFt);
+            RoomBoundingHelper.TryApplyToElement(created, el);
 
             return new BimApplyItemResult { Element = created, Action = recreated ? "recreated" : "created" };
         }

@@ -8,8 +8,8 @@ use super::helpers::{
 };
 use super::openings::{is_plain_opening_family, resolve_opening_width_height};
 use super::read::{ReadCtx, ReadElem};
-use super::read_post::{attach_bimcraft_params, split_curtain_part_params};
-use super::roofs::compute_bimc_roof_slopes_for_read;
+use super::read_post::{attach_bimcraft_params, split_curtain_part_params, SkippedBimcElement};
+use super::roofs::{compute_bimc_roof_slopes_for_read, convert_bimc_roof_extrusion_for_read};
 use super::wall_profile::{convert_bimc_wall_profile, Arc2d, BimcWallProfileResult};
 use super::wall_sweeps::{
     collect_bimc_wall_sweeps_for_wall, handle_standalone_wall_sweep_element,
@@ -85,6 +85,8 @@ pub(super) fn convert_structural_element<'a>(
         diagnostics_out,
         slab_type_thick_mm,
         model_shafts,
+        skipped_elements,
+        intentionally_consumed,
         ..
     } = ctx;
 
@@ -151,6 +153,7 @@ pub(super) fn convert_structural_element<'a>(
                     let base_z = winfo.level_elev + base_offset;
                     let (height, bad_height) = resolve_bimc_height(el, base_z, levels_by_guid, 3000.0);
                     if let Some(raw_h) = bad_height {
+                        let reason = format!("non-positive height ({:.3} mm)", raw_h);
                         diagnostics_out.push(json!({
                             "filter": "bimmux-bimcraft",
                             "level": "warn",
@@ -166,6 +169,12 @@ pub(super) fn convert_structural_element<'a>(
                                 "height_mm": raw_h,
                             }
                         }));
+                        skipped_elements.push(SkippedBimcElement {
+                            bimcraft_id: id_str.clone(),
+                            kind: "wall".to_string(),
+                            sync_key: Some(winfo.sync_key.clone()),
+                            reason,
+                        });
                         return None;
                     }
                     let z = base_z - origin_shift[2];
@@ -315,16 +324,6 @@ pub(super) fn convert_structural_element<'a>(
                 );
             }
             "floor" | "roof" | "ceiling" => {
-                let pts: Vec<[f64; 2]> = el
-                    .get("boundary")
-                    .and_then(Value::as_array)
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|p| get_point2(Some(p)))
-                            .map(|p| [p[0] - origin_shift[0], p[1] - origin_shift[1]])
-                            .collect()
-                    })
-                    .unwrap_or_default();
                 let lvl_guid = el.get("level").and_then(Value::as_str).unwrap_or("");
                 let (lvl_name, lvl_elev) = levels_by_guid
                     .get(lvl_guid)
@@ -332,23 +331,6 @@ pub(super) fn convert_structural_element<'a>(
                     .unwrap_or_else(|| (default_level_name.clone(), default_level_elev));
                 let offset = el.get("offset").and_then(Value::as_f64).unwrap_or(0.0);
                 let z = lvl_elev + offset - origin_shift[2];
-                let existing_openings: Vec<Vec<[f64; 2]>> = el
-                    .get("openings")
-                    .and_then(Value::as_array)
-                    .map(|openings| {
-                        openings
-                            .iter()
-                            .filter_map(Value::as_array)
-                            .map(|a| {
-                                a.iter()
-                                    .filter_map(|p| get_point2(Some(p)))
-                                    .map(|p| [p[0] - origin_shift[0], p[1] - origin_shift[1]])
-                                    .collect::<Vec<[f64; 2]>>()
-                            })
-                            .filter(|r| r.len() >= 3)
-                            .collect()
-                    })
-                    .unwrap_or_default();
                 let type_guid = el.get("type").and_then(Value::as_str).unwrap_or("");
                 let type_name = guid_to_name
                     .get(type_guid)
@@ -367,6 +349,71 @@ pub(super) fn convert_structural_element<'a>(
                     cat,
                     type_guid,
                 );
+
+                // ARC-250: Extrusion roofs are converted cleanly into IR `roof` elements with
+                // `extrusion` (never silently dropped or misclassified as unsupported slopes).
+                if cat == "roof" && el.get("extrusion").is_some_and(|v| !v.is_null()) {
+                    match convert_bimc_roof_extrusion_for_read(el, lvl_elev, offset, origin_shift) {
+                        Ok(ir_extrusion) => {
+                            let mut obj = Map::new();
+                            obj.insert("sync_key".to_string(), json!(sk));
+                            obj.insert("kind".to_string(), json!("roof"));
+                            obj.insert("name".to_string(), json!(format!("roof {}", id_str)));
+                            obj.insert("level".to_string(), json!(lvl_name));
+                            obj.insert("offset".to_string(), json!(offset));
+                            obj.insert("type_name".to_string(), json!(type_name));
+                            if slab_thick.is_finite() && slab_thick > 0.0 {
+                                obj.insert("thickness_mm".to_string(), json!(slab_thick));
+                            }
+                            obj.insert("extrusion".to_string(), ir_extrusion);
+                            attach_bimc_room_bounding(&mut obj, el);
+                            attach_bimcraft_params(&mut obj, el, guid_to_name);
+                            attach_revit_adoption_hint(&mut obj, rt_unique_id.as_deref());
+                            obj.insert(
+                                "extensions".to_string(),
+                                json!({ "bimcraft_id": id_str, "bimcraft_guid": guid }),
+                            );
+                            elements_out.push(Value::Object(obj));
+                        }
+                        Err(reason) => {
+                            skipped_elements.push(SkippedBimcElement {
+                                bimcraft_id: id_str.clone(),
+                                kind: "roof".to_string(),
+                                sync_key: Some(sk),
+                                reason: format!("invalid extrusion roof geometry ({reason})"),
+                            });
+                        }
+                    }
+                    return None;
+                }
+
+                let pts: Vec<[f64; 2]> = el
+                    .get("boundary")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|p| get_point2(Some(p)))
+                            .map(|p| [p[0] - origin_shift[0], p[1] - origin_shift[1]])
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let existing_openings: Vec<Vec<[f64; 2]>> = el
+                    .get("openings")
+                    .and_then(Value::as_array)
+                    .map(|openings| {
+                        openings
+                            .iter()
+                            .filter_map(Value::as_array)
+                            .map(|a| {
+                                a.iter()
+                                    .filter_map(|p| get_point2(Some(p)))
+                                    .map(|p| [p[0] - origin_shift[0], p[1] - origin_shift[1]])
+                                    .collect::<Vec<[f64; 2]>>()
+                            })
+                            .filter(|r| r.len() >= 3)
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 let slab_z = crate::shafts::slab_z_spec_from_bimc(
                     cat,
                     el,
@@ -383,6 +430,10 @@ pub(super) fn convert_structural_element<'a>(
                 };
                 let cut_result =
                     crate::shafts::cut_slab_by_shafts(&pts, &existing_openings, slab_z, model_shafts);
+                let removed_by_shaft = matches!(
+                    &cut_result,
+                    crate::shafts::SlabCutResult::Cut { parts, .. } if parts.is_empty()
+                );
                 let (parts_to_emit, shaft_guids): (Vec<crate::shafts::CutSlabPart>, Vec<String>) =
                     match cut_result {
                         crate::shafts::SlabCutResult::Unchanged => (
@@ -545,26 +596,39 @@ pub(super) fn convert_structural_element<'a>(
                         elements_out.push(Value::Object(obj));
                     }
                 }
-                if cat == "roof" && !emitted_any_part {
-                    let roof_slopes =
-                        compute_bimc_roof_slopes_for_read(el, &raw_pts_for_roof, &[]);
-                    for reason in roof_slopes.unsupported_reasons {
-                        diagnostics_out.push(json!({
-                            "filter": "bimmux-bimcraft",
-                            "level": "warn",
-                            "code": "BIMCRAFT_ROOF_SLOPE_UNSUPPORTED",
-                            "sync_key": sk,
-                            "reason": reason,
-                            "message": format!(
-                                "Roof '{}' uses unsupported slope feature ({}); boundary edge_slopes alone cannot fully represent it.",
-                                sk, reason
-                            ),
-                            "metrics": {
-                                "kind": "roof",
-                                "sync_key": sk,
-                                "reason": reason,
+                if !emitted_any_part {
+                    if removed_by_shaft {
+                        *intentionally_consumed = true;
+                    } else {
+                        if cat == "roof" {
+                            let roof_slopes =
+                                compute_bimc_roof_slopes_for_read(el, &raw_pts_for_roof, &[]);
+                            for reason in roof_slopes.unsupported_reasons {
+                                diagnostics_out.push(json!({
+                                    "filter": "bimmux-bimcraft",
+                                    "level": "warn",
+                                    "code": "BIMCRAFT_ROOF_SLOPE_UNSUPPORTED",
+                                    "sync_key": sk,
+                                    "reason": reason,
+                                    "message": format!(
+                                        "Roof '{}' uses unsupported slope feature ({}); boundary edge_slopes alone cannot fully represent it.",
+                                        sk, reason
+                                    ),
+                                    "metrics": {
+                                        "kind": "roof",
+                                        "sync_key": sk,
+                                        "reason": reason,
+                                    }
+                                }));
                             }
-                        }));
+                        }
+                        skipped_elements.push(SkippedBimcElement {
+                            bimcraft_id: id_str.clone(),
+                            kind: cat.to_string(),
+                            sync_key: Some(sk),
+                            reason: "missing or degenerate boundary polygon (< 3 valid vertices)"
+                                .to_string(),
+                        });
                     }
                 }
             }
@@ -611,6 +675,12 @@ pub(super) fn convert_structural_element<'a>(
                         "message": format!("Skipped {} {}: its curtain wall has no cell column {}, row {}.", cat, id_str, c, r),
                         "metrics": { "bimcraft_id": id_str, "column": c, "row": r }
                     }));
+                    skipped_elements.push(SkippedBimcElement {
+                        bimcraft_id: id_str.clone(),
+                        kind: cat.to_string(),
+                        sync_key: rt_sync_key,
+                        reason: format!("curtain wall has no cell at column {c}, row {r}"),
+                    });
                     return None;
                 }
                 if let Some(wall) = walls_by_guid.get(host_guid) {
@@ -996,6 +1066,7 @@ pub(super) fn convert_structural_element<'a>(
                     let sk = rt_sync_key.unwrap_or_else(|| format!("bimcraft/col/{}", slug));
                     let (height, bad_height) = resolve_bimc_height(el, base_z, levels_by_guid, 3000.0);
                     if let Some(raw_h) = bad_height {
+                        let reason = format!("non-positive height ({:.3} mm)", raw_h);
                         diagnostics_out.push(json!({
                             "filter": "bimmux-bimcraft",
                             "level": "warn",
@@ -1011,6 +1082,12 @@ pub(super) fn convert_structural_element<'a>(
                                 "height_mm": raw_h,
                             }
                         }));
+                        skipped_elements.push(SkippedBimcElement {
+                            bimcraft_id: id_str.clone(),
+                            kind: "column".to_string(),
+                            sync_key: Some(sk),
+                            reason,
+                        });
                         return None;
                     }
                     let angle = el.get("angle").and_then(Value::as_f64).unwrap_or(0.0);

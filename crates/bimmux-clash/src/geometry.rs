@@ -403,8 +403,9 @@ pub fn bodies_from_ir_with_diagnostics(
                 }
             }
             "floor" | "roof" | "ceiling" | "toposolid" => {
-                if let Some(bnd) = el.get("boundary").and_then(Value::as_array) {
-                    let (pts_xy, first_z) = extract_curve_loop_xy(bnd, scale);
+                let bnd_opt = el.get("boundary").and_then(Value::as_array);
+                if bnd_opt.is_some() || (kind == "roof" && bimmux_geom::roof_has_extrusion(el)) {
+                    let (pts_xy, first_z) = bnd_opt.map(|b| extract_curve_loop_xy(b, scale)).unwrap_or_default();
                     let mut holes_xy: Vec<Vec<[f64; 2]>> = Vec::new();
                     if let Some(openings) = el.get("openings").and_then(Value::as_array) {
                         for op in openings {

@@ -1826,8 +1826,9 @@ fn build_all_ir_element_geoms(ir: &Value) -> Vec<IrElementGeom> {
                 }
             }
             "floor" | "roof" | "ceiling" | "toposolid" => {
-                if let Some(bnd) = el.get("boundary").and_then(Value::as_array) {
-                    let (pts_xy, first_z) = extract_curve_loop_xy(bnd, scale);
+                let bnd_opt = el.get("boundary").and_then(Value::as_array);
+                if bnd_opt.is_some() || (kind == "roof" && bimmux_geom::roof_has_extrusion(el)) {
+                    let (pts_xy, first_z) = bnd_opt.map(|b| extract_curve_loop_xy(b, scale)).unwrap_or_default();
                     let mut holes_xy: Vec<Vec<[f64; 2]>> = Vec::new();
                     if let Some(openings) = el.get("openings").and_then(Value::as_array) {
                         for op in openings {
@@ -1847,14 +1848,7 @@ fn build_all_ir_element_geoms(ir: &Value) -> Vec<IrElementGeom> {
                     }
                     let off = el.get("offset").and_then(Value::as_f64).unwrap_or(0.0) * scale;
                     let z_top = resolve_level_offset_z_mm(lvl_z_opt, off, first_z);
-                    let thick = resolve_slab_thickness_with_source(
-                        el,
-                        &kind,
-                        scale,
-                        Some(&v03_ctx.system_types_mm),
-                        None,
-                    )
-                    .mm;
+                    let thick = resolve_slab_thickness_with_source(el, &kind, scale, Some(&v03_ctx.system_types_mm), None).mm;
                     let mesh_opt = if kind == "toposolid" {
                         bimmux_geom::build_toposolid_mesh(&pts_xy, &holes_xy, el, scale, z_top, thick)
                     } else if kind == "roof" {

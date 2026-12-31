@@ -411,3 +411,101 @@ pub(super) fn attach_bimcraft_params(
         out_el.insert("parameters".to_string(), Value::Object(params));
     }
 }
+
+/// Record of a 3D model element that genuinely could not be converted and was omitted from
+/// `elements[]` during `bimmux-bimcraft read` (ARC-250).
+#[derive(Debug, Clone)]
+pub(super) struct SkippedBimcElement {
+    pub(super) bimcraft_id: String,
+    pub(super) kind: String,
+    pub(super) sync_key: Option<String>,
+    pub(super) reason: String,
+}
+
+/// Emit one explicit `BIMCRAFT_ELEMENT_SKIPPED` diagnostic per omitted model element and one
+/// grouped `BIMCRAFT_SKIPPED_SUMMARY` diagnostic whenever at least one element was skipped.
+pub(super) fn emit_skipped_element_diagnostics(
+    skipped: &[SkippedBimcElement],
+    diagnostics_out: &mut Vec<Value>,
+) {
+    if skipped.is_empty() {
+        return;
+    }
+
+    let mut counts_by_kind: BTreeMap<String, usize> = BTreeMap::new();
+    let mut bimcraft_ids: Vec<String> = Vec::with_capacity(skipped.len());
+
+    for item in skipped {
+        *counts_by_kind.entry(item.kind.clone()).or_insert(0) += 1;
+        bimcraft_ids.push(item.bimcraft_id.clone());
+
+        let mut metrics = Map::new();
+        metrics.insert("bimcraft_id".to_string(), json!(item.bimcraft_id));
+        metrics.insert("kind".to_string(), json!(item.kind));
+        metrics.insert("reason".to_string(), json!(item.reason));
+        if let Some(ref sk) = item.sync_key {
+            metrics.insert("sync_key".to_string(), json!(sk));
+        }
+
+        let mut diag = Map::new();
+        diag.insert("filter".to_string(), json!("bimmux-bimcraft"));
+        diag.insert("level".to_string(), json!("warn"));
+        diag.insert("code".to_string(), json!("BIMCRAFT_ELEMENT_SKIPPED"));
+        if let Some(ref sk) = item.sync_key {
+            diag.insert("sync_key".to_string(), json!(sk));
+        }
+        diag.insert("reason".to_string(), json!(item.reason));
+        diag.insert(
+            "message".to_string(),
+            json!(format!(
+                "Skipped {} '{}' during BIMCraft -> IR conversion: {}.",
+                item.kind, item.bimcraft_id, item.reason
+            )),
+        );
+        diag.insert("metrics".to_string(), Value::Object(metrics));
+        diagnostics_out.push(Value::Object(diag));
+    }
+
+    let skipped_count = skipped.len();
+    let breakdown = counts_by_kind
+        .iter()
+        .map(|(k, c)| format!("{k}: {c}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    diagnostics_out.push(json!({
+        "filter": "bimmux-bimcraft",
+        "level": "warn",
+        "code": "BIMCRAFT_SKIPPED_SUMMARY",
+        "message": format!(
+            "Skipped {skipped_count} model element(s) during BIMCraft -> IR conversion ({breakdown})."
+        ),
+        "metrics": {
+            "skipped_count": skipped_count,
+            "counts_by_kind": counts_by_kind,
+            "bimcraft_ids": bimcraft_ids,
+        }
+    }));
+}
+
+/// Count skipped model elements reported in an IR document's `diagnostics[]`.
+pub(super) fn count_skipped_elements_in_ir(ir: &Value) -> usize {
+    let Some(diags) = ir.get("diagnostics").and_then(Value::as_array) else {
+        return 0;
+    };
+    if let Some(summary) = diags
+        .iter()
+        .find(|d| d.get("code").and_then(Value::as_str) == Some("BIMCRAFT_SKIPPED_SUMMARY"))
+    {
+        if let Some(n) = summary
+            .get("metrics")
+            .and_then(|m| m.get("skipped_count"))
+            .and_then(Value::as_u64)
+        {
+            return n as usize;
+        }
+    }
+    diags
+        .iter()
+        .filter(|d| d.get("code").and_then(Value::as_str) == Some("BIMCRAFT_ELEMENT_SKIPPED"))
+        .count()
+}

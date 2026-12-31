@@ -1473,8 +1473,24 @@
         },
         {
           "required": [
-            "boundary",
             "level"
+          ],
+          "anyOf": [
+            {
+              "required": [
+                "boundary"
+              ]
+            },
+            {
+              "required": [
+                "extrusion"
+              ],
+              "properties": {
+                "kind": {
+                  "const": "roof"
+                }
+              }
+            }
           ],
           "properties": {
             "kind": {
@@ -1486,6 +1502,57 @@
             },
             "boundary": {
               "$ref": "#/$defs/curve_loop"
+            },
+            "extrusion": {
+              "type": "object",
+              "description": "Extrusion roof definition (roof elements only): open 3D profile curve chain on a reference plane extruded along `normal` from `extrusion_start` to `extrusion_end` (maps to Revit NewExtrusionRoof).",
+              "additionalProperties": false,
+              "required": [
+                "origin",
+                "normal",
+                "extrusion_start",
+                "extrusion_end",
+                "profile"
+              ],
+              "properties": {
+                "origin": {
+                  "$ref": "#/$defs/point3",
+                  "description": "Origin point on the vertical profile reference plane in document units."
+                },
+                "u_axis": {
+                  "$ref": "#/$defs/vector3",
+                  "description": "Optional unit horizontal axis along the reference plane."
+                },
+                "normal": {
+                  "$ref": "#/$defs/vector3",
+                  "description": "Unit extrusion direction normal to the profile reference plane."
+                },
+                "extrusion_start": {
+                  "type": "number",
+                  "description": "Start extrusion extent along `normal` from `origin` in document units."
+                },
+                "extrusion_end": {
+                  "type": "number",
+                  "description": "End extrusion extent along `normal` from `origin` in document units."
+                },
+                "profile": {
+                  "type": "array",
+                  "minItems": 1,
+                  "description": "Open connected chain of 3D profile curves (lines and/or arcs) lying on the reference plane.",
+                  "items": {
+                    "$ref": "#/$defs/curve"
+                  }
+                },
+                "thickness_side": {
+                  "type": "string",
+                  "enum": [
+                    "down",
+                    "up"
+                  ],
+                  "default": "down",
+                  "description": "Direction of shell thickening relative to the profile curve ('down' matches Revit NewExtrusionRoof where the profile is the top surface)."
+                }
+              }
             },
             "openings": {
               "type": "array",

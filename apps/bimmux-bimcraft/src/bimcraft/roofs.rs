@@ -129,9 +129,6 @@ pub(super) fn compute_bimc_roof_slopes_for_read(
     let rect_ends = rect_gable_short_end_indices(&clean_raw);
 
     let mut unsupported_reasons = Vec::new();
-    if el.get("extrusion").is_some_and(|v| !v.is_null()) {
-        unsupported_reasons.push("extrusion roof geometry".to_string());
-    }
     if el
         .get("plate_offsets")
         .and_then(Value::as_array)
@@ -497,4 +494,638 @@ pub(super) fn apply_ir_roof_slopes_to_bimc_rec(
             rec.insert("courtyards".to_string(), Value::Array(cs.clone()));
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Extrusion Roofs (ARC-250): BIMCraft <-> Scene/BIM IR
+// ---------------------------------------------------------------------------
+
+fn read_vec2(v: Option<&Value>) -> Option<[f64; 2]> {
+    let arr = v?.as_array()?;
+    if arr.len() < 2 {
+        return None;
+    }
+    let x = arr[0].as_f64()?;
+    let y = arr[1].as_f64()?;
+    (x.is_finite() && y.is_finite()).then_some([x, y])
+}
+
+fn read_vec3(v: Option<&Value>) -> Option<[f64; 3]> {
+    let arr = v?.as_array()?;
+    if arr.len() < 3 {
+        return None;
+    }
+    let x = arr[0].as_f64()?;
+    let y = arr[1].as_f64()?;
+    let z = arr[2].as_f64()?;
+    (x.is_finite() && y.is_finite() && z.is_finite()).then_some([x, y, z])
+}
+
+fn normalize3(v: [f64; 3]) -> Option<[f64; 3]> {
+    let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    (len.is_finite() && len > 1e-9).then_some([v[0] / len, v[1] / len, v[2] / len])
+}
+
+fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn arc_mid_2d_from_turn(start: [f64; 2], end: [f64; 2], turn_deg: f64) -> Option<[f64; 2]> {
+    let dx = end[0] - start[0];
+    let dy = end[1] - start[1];
+    let chord = dx.hypot(dy);
+    if !chord.is_finite()
+        || chord < 1e-4
+        || !turn_deg.is_finite()
+        || turn_deg.abs() < 1e-4
+        || turn_deg.abs() >= 359.999
+    {
+        return None;
+    }
+    let theta = turn_deg.to_radians();
+    let half = theta * 0.5;
+    let left = [-dy / chord, dx / chord];
+    let d_left = if (half.abs() - std::f64::consts::FRAC_PI_2).abs() < 1e-9 {
+        0.0
+    } else {
+        (chord * 0.5) / half.tan()
+    };
+    let cx = (start[0] + end[0]) * 0.5 + left[0] * d_left;
+    let cy = (start[1] + end[1]) * 0.5 + left[1] * d_left;
+    let r = (start[0] - cx).hypot(start[1] - cy);
+    if !r.is_finite() || r < 1e-4 {
+        return None;
+    }
+    let a0 = (start[1] - cy).atan2(start[0] - cx);
+    let amid = a0 + half;
+    let mx = cx + r * amid.cos();
+    let my = cy + r * amid.sin();
+    (mx.is_finite() && my.is_finite()).then_some([mx, my])
+}
+
+/// Convert a BIMCraft roof `extrusion` object into a Scene/BIM IR `extrusion` object.
+pub(super) fn convert_bimc_roof_extrusion_for_read(
+    el: &Value,
+    lvl_elev: f64,
+    offset: f64,
+    origin_shift: [f64; 3],
+) -> Result<Value, String> {
+    let ext = el
+        .get("extrusion")
+        .and_then(Value::as_object)
+        .ok_or_else(|| "missing or non-object extrusion field".to_string())?;
+
+    let z_base = lvl_elev + offset;
+
+    // 1. Resolve reference plane (origin, u_axis, v_axis, normal).
+    let (origin_world, u_axis, v_axis, normal) = if let Some(line_val) = ext.get("line") {
+        let (p0, p1) = if let Some(arr) = line_val.as_array() {
+            if arr.len() < 2 {
+                return Err("extrusion.line must contain 2 endpoints".to_string());
+            }
+            (
+                read_vec2(arr.first()).ok_or_else(|| "invalid extrusion.line[0]".to_string())?,
+                read_vec2(arr.get(1)).ok_or_else(|| "invalid extrusion.line[1]".to_string())?,
+            )
+        } else if let Some(lobj) = line_val.as_object() {
+            (
+                read_vec2(lobj.get("start"))
+                    .ok_or_else(|| "invalid extrusion.line.start".to_string())?,
+                read_vec2(lobj.get("end"))
+                    .ok_or_else(|| "invalid extrusion.line.end".to_string())?,
+            )
+        } else {
+            return Err("extrusion.line must be a 2-point array or {start, end} object".to_string());
+        };
+        let dx = p1[0] - p0[0];
+        let dy = p1[1] - p0[1];
+        let len = dx.hypot(dy);
+        if !len.is_finite() || len < 1e-3 {
+            return Err("extrusion.line has zero length".to_string());
+        }
+        let u = [dx / len, dy / len, 0.0];
+        let v = [0.0, 0.0, 1.0];
+        let explicit_n = ext
+            .get("normal")
+            .or_else(|| ext.get("direction"))
+            .and_then(|nv| {
+                read_vec3(Some(nv))
+                    .or_else(|| read_vec2(Some(nv)).map(|[nx, ny]| [nx, ny, 0.0]))
+            })
+            .and_then(normalize3);
+        let n = explicit_n.unwrap_or([-dy / len, dx / len, 0.0]);
+        ([p0[0], p0[1], z_base], u, v, n)
+    } else if let Some(plane_obj) = ext.get("plane").and_then(Value::as_object) {
+        let orig = read_vec3(plane_obj.get("origin").or_else(|| plane_obj.get("start")))
+            .or_else(|| {
+                read_vec2(plane_obj.get("origin").or_else(|| plane_obj.get("start")))
+                    .map(|[x, y]| [x, y, z_base])
+            })
+            .ok_or_else(|| "extrusion.plane missing valid origin/start".to_string())?;
+        if let (Some(e3), Some(up3)) = (
+            read_vec3(plane_obj.get("end")),
+            read_vec3(plane_obj.get("up")),
+        ) {
+            let u = normalize3([e3[0] - orig[0], e3[1] - orig[1], e3[2] - orig[2]])
+                .ok_or_else(|| "extrusion.plane start/end coincide".to_string())?;
+            let ux = dot3(up3, u);
+            let v = normalize3([up3[0] - u[0] * ux, up3[1] - u[1] * ux, up3[2] - u[2] * ux])
+                .ok_or_else(|| "extrusion.plane up vector is collinear with axis".to_string())?;
+            let n = normalize3(cross3(v, u))
+                .ok_or_else(|| "extrusion.plane degenerate normal".to_string())?;
+            (orig, u, v, n)
+        } else {
+            let n = plane_obj
+                .get("normal")
+                .or_else(|| ext.get("normal"))
+                .or_else(|| ext.get("direction"))
+                .and_then(|nv| {
+                    read_vec3(Some(nv))
+                        .or_else(|| read_vec2(Some(nv)).map(|[nx, ny]| [nx, ny, 0.0]))
+                })
+                .and_then(normalize3)
+                .ok_or_else(|| "extrusion.plane missing valid normal".to_string())?;
+            let up = if n[2].abs() < 0.999 {
+                [0.0, 0.0, 1.0]
+            } else {
+                [0.0, 1.0, 0.0]
+            };
+            let vn = dot3(up, n);
+            let v = normalize3([up[0] - n[0] * vn, up[1] - n[1] * vn, up[2] - n[2] * vn])
+                .ok_or_else(|| "extrusion.plane degenerate vertical axis".to_string())?;
+            let u = plane_obj
+                .get("u_axis")
+                .or_else(|| plane_obj.get("x"))
+                .and_then(|uv| read_vec3(Some(uv)))
+                .and_then(|raw_u| {
+                    let un = dot3(raw_u, n);
+                    let uv = dot3(raw_u, v);
+                    normalize3([
+                        raw_u[0] - n[0] * un - v[0] * uv,
+                        raw_u[1] - n[1] * un - v[1] * uv,
+                        raw_u[2] - n[2] * un - v[2] * uv,
+                    ])
+                })
+                .or_else(|| normalize3(cross3(n, v)))
+                .ok_or_else(|| "extrusion.plane degenerate u_axis".to_string())?;
+            (orig, u, v, n)
+        }
+    } else if let (Some(orig_v), Some(norm_v)) = (
+        ext.get("origin"),
+        ext.get("normal").or_else(|| ext.get("direction")),
+    ) {
+        let orig = read_vec3(Some(orig_v))
+            .or_else(|| read_vec2(Some(orig_v)).map(|[x, y]| [x, y, z_base]))
+            .ok_or_else(|| "invalid extrusion.origin".to_string())?;
+        let n = read_vec3(Some(norm_v))
+            .or_else(|| read_vec2(Some(norm_v)).map(|[nx, ny]| [nx, ny, 0.0]))
+            .and_then(normalize3)
+            .ok_or_else(|| "invalid extrusion.normal".to_string())?;
+        let up = if n[2].abs() < 0.999 {
+            [0.0, 0.0, 1.0]
+        } else {
+            [0.0, 1.0, 0.0]
+        };
+        let vn = dot3(up, n);
+        let v = normalize3([up[0] - n[0] * vn, up[1] - n[1] * vn, up[2] - n[2] * vn])
+            .ok_or_else(|| "degenerate vertical axis for extrusion normal".to_string())?;
+        let u = ext
+            .get("u_axis")
+            .and_then(|uv| read_vec3(Some(uv)))
+            .and_then(normalize3)
+            .or_else(|| normalize3(cross3(n, v)))
+            .ok_or_else(|| "degenerate u_axis for extrusion normal".to_string())?;
+        (orig, u, v, n)
+    } else {
+        return Err(
+            "extrusion roof missing reference plane (expected 'line', 'plane', or 'origin'+'normal')"
+                .to_string(),
+        );
+    };
+
+    // 2. Resolve extrusion extents (`from`/`to` or `extrusion_start`/`extrusion_end` or `start`/`end`).
+    let ext_start = ext
+        .get("from")
+        .or_else(|| ext.get("extrusion_start"))
+        .or_else(|| ext.get("start"))
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.0);
+    let ext_end = ext
+        .get("to")
+        .or_else(|| ext.get("extrusion_end"))
+        .or_else(|| ext.get("end"))
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite())
+        .ok_or_else(|| "extrusion roof missing numeric 'to' / 'extrusion_end'".to_string())?;
+    if (ext_end - ext_start).abs() < 1.0 {
+        return Err(format!(
+            "extrusion depth {:.3} mm is smaller than 1.0 mm",
+            (ext_end - ext_start).abs()
+        ));
+    }
+
+    let origin = [
+        origin_world[0] - origin_shift[0],
+        origin_world[1] - origin_shift[1],
+        origin_world[2] - origin_shift[2],
+    ];
+    let lift_2d = |p: [f64; 2]| -> [f64; 3] {
+        [
+            origin[0] + p[0] * u_axis[0] + p[1] * v_axis[0],
+            origin[1] + p[0] * u_axis[1] + p[1] * v_axis[1],
+            origin[2] + p[0] * u_axis[2] + p[1] * v_axis[2],
+        ]
+    };
+    let shift_3d = |p: [f64; 3]| -> [f64; 3] {
+        [
+            p[0] - origin_shift[0],
+            p[1] - origin_shift[1],
+            p[2] - origin_shift[2],
+        ]
+    };
+
+    // 3. Parse profile curves (supports 2D point polylines, 2D line/arc curve objects, and 3D IR curves).
+    let raw_profile = ext
+        .get("profile")
+        .or_else(|| ext.get("curves"))
+        .or_else(|| ext.get("sketch"))
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty())
+        .ok_or_else(|| "extrusion roof missing non-empty 'profile' / 'curves' / 'sketch'".to_string())?;
+
+    let mut ir_curves: Vec<Value> = Vec::new();
+    let is_point_list = raw_profile.iter().all(|item| item.is_array());
+    if is_point_list {
+        let pts2: Vec<[f64; 2]> = raw_profile
+            .iter()
+            .filter_map(|p| read_vec2(Some(p)))
+            .collect();
+        if pts2.len() < 2 {
+            return Err("extrusion.profile polyline must contain at least 2 points".to_string());
+        }
+        let seg_turns = ext
+            .get("arcs")
+            .or_else(|| ext.get("turns"))
+            .and_then(Value::as_array);
+        for i in 0..(pts2.len() - 1) {
+            let a = pts2[i];
+            let b = pts2[i + 1];
+            if (b[0] - a[0]).hypot(b[1] - a[1]) < 1.0 {
+                continue;
+            }
+            let turn_deg = seg_turns
+                .and_then(|arr| arr.get(i))
+                .and_then(Value::as_f64)
+                .filter(|t| t.is_finite() && t.abs() > 1e-4 && t.abs() < 359.999);
+            if let Some(td) = turn_deg {
+                if let Some(mid2) = arc_mid_2d_from_turn(a, b, td) {
+                    ir_curves.push(json!({
+                        "type": "arc",
+                        "start": lift_2d(a),
+                        "mid": lift_2d(mid2),
+                        "end": lift_2d(b),
+                    }));
+                    continue;
+                }
+            }
+            ir_curves.push(json!({
+                "type": "line",
+                "start": lift_2d(a),
+                "end": lift_2d(b),
+            }));
+        }
+    } else {
+        for seg in raw_profile {
+            let Some(sobj) = seg.as_object() else {
+                continue;
+            };
+            // Circular arc by centre + radius + start_deg/end_deg
+            if let (Some(c2), Some(r)) = (
+                read_vec2(sobj.get("centre").or_else(|| sobj.get("center"))),
+                sobj.get("radius").and_then(Value::as_f64).filter(|r| r.is_finite() && *r > 0.5),
+            ) {
+                let s_deg = sobj
+                    .get("start_deg")
+                    .or_else(|| sobj.get("from"))
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0);
+                let e_deg = sobj
+                    .get("end_deg")
+                    .or_else(|| sobj.get("to"))
+                    .and_then(Value::as_f64)
+                    .unwrap_or(180.0);
+                if (e_deg - s_deg).abs() > 1e-3 && (e_deg - s_deg).abs() < 359.999 {
+                    let s_rad = s_deg.to_radians();
+                    let m_rad = (0.5 * (s_deg + e_deg)).to_radians();
+                    let e_rad = e_deg.to_radians();
+                    let s2 = [c2[0] + r * s_rad.cos(), c2[1] + r * s_rad.sin()];
+                    let m2 = [c2[0] + r * m_rad.cos(), c2[1] + r * m_rad.sin()];
+                    let e2 = [c2[0] + r * e_rad.cos(), c2[1] + r * e_rad.sin()];
+                    ir_curves.push(json!({
+                        "type": "arc",
+                        "start": lift_2d(s2),
+                        "mid": lift_2d(m2),
+                        "end": lift_2d(e2),
+                    }));
+                    continue;
+                }
+            }
+
+            // 3D curve directly in world coordinates
+            if let (Some(s3), Some(e3)) = (read_vec3(sobj.get("start")), read_vec3(sobj.get("end"))) {
+                if let Some(m3) = read_vec3(sobj.get("mid").or_else(|| sobj.get("through"))) {
+                    ir_curves.push(json!({
+                        "type": "arc",
+                        "start": shift_3d(s3),
+                        "mid": shift_3d(m3),
+                        "end": shift_3d(e3),
+                    }));
+                } else {
+                    let len = ((e3[0] - s3[0]).powi(2)
+                        + (e3[1] - s3[1]).powi(2)
+                        + (e3[2] - s3[2]).powi(2))
+                    .sqrt();
+                    if len >= 1.0 {
+                        ir_curves.push(json!({
+                            "type": "line",
+                            "start": shift_3d(s3),
+                            "end": shift_3d(e3),
+                        }));
+                    }
+                }
+                continue;
+            }
+
+            // 2D segment object in reference-plane (u, v) coordinates
+            if let (Some(s2), Some(e2)) = (read_vec2(sobj.get("start")), read_vec2(sobj.get("end"))) {
+                if (e2[0] - s2[0]).hypot(e2[1] - s2[1]) < 1.0 {
+                    continue;
+                }
+                if let Some(m2) = read_vec2(sobj.get("mid").or_else(|| sobj.get("through"))) {
+                    ir_curves.push(json!({
+                        "type": "arc",
+                        "start": lift_2d(s2),
+                        "mid": lift_2d(m2),
+                        "end": lift_2d(e2),
+                    }));
+                    continue;
+                }
+                let turn_deg = sobj
+                    .get("turn")
+                    .or_else(|| sobj.get("turn_deg"))
+                    .or_else(|| sobj.get("arc"))
+                    .and_then(Value::as_f64)
+                    .or_else(|| {
+                        sobj.get("bulge")
+                            .and_then(Value::as_f64)
+                            .filter(|b| b.is_finite() && b.abs() > 1e-6)
+                            .map(|b| 4.0 * b.atan().to_degrees())
+                    });
+                if let Some(td) = turn_deg.filter(|t| t.is_finite() && t.abs() > 1e-4 && t.abs() < 359.999) {
+                    if let Some(mid2) = arc_mid_2d_from_turn(s2, e2, td) {
+                        ir_curves.push(json!({
+                            "type": "arc",
+                            "start": lift_2d(s2),
+                            "mid": lift_2d(mid2),
+                            "end": lift_2d(e2),
+                        }));
+                        continue;
+                    }
+                }
+                ir_curves.push(json!({
+                    "type": "line",
+                    "start": lift_2d(s2),
+                    "end": lift_2d(e2),
+                }));
+            }
+        }
+    }
+
+    if ir_curves.is_empty() {
+        return Err("extrusion.profile produced zero valid line/arc segments".to_string());
+    }
+
+    let mut out = Map::new();
+    out.insert("origin".to_string(), json!(origin));
+    out.insert("u_axis".to_string(), json!(u_axis));
+    out.insert("normal".to_string(), json!(normal));
+    out.insert("extrusion_start".to_string(), json!(ext_start));
+    out.insert("extrusion_end".to_string(), json!(ext_end));
+    out.insert("profile".to_string(), Value::Array(ir_curves));
+    if let Some(ts) = ext
+        .get("thickness_side")
+        .and_then(Value::as_str)
+        .filter(|s| s.eq_ignore_ascii_case("up") || s.eq_ignore_ascii_case("down"))
+    {
+        out.insert("thickness_side".to_string(), json!(ts.to_ascii_lowercase()));
+    }
+    Ok(Value::Object(out))
+}
+
+/// Convert an IR roof `extrusion` object back into BIMCraft `Roof.extrusion` fields on write.
+///
+/// Preserves exact 3D Z-elevation when `origin[2] != lvl_elev + offset_mm` by anchoring vertical
+/// reference planes to `(origin[0], origin[1], lvl_elev + offset_mm)` (so `v` is relative to
+/// `lvl_elev + offset_mm` matching `convert_bimc_roof_extrusion_for_read`), and emits a full 3D
+/// `plane` object when the extrusion normal is tilted (`|normal.z| > 1e-4`).
+pub(super) fn apply_ir_roof_extrusion_to_bimc_rec(
+    rec: &mut Map<String, Value>,
+    el: &Value,
+    lvl_elev: f64,
+    offset_mm: f64,
+    unit_scale: f64,
+) -> Result<(), String> {
+    let ext = el
+        .get("extrusion")
+        .and_then(Value::as_object)
+        .ok_or_else(|| "missing extrusion object".to_string())?;
+    let origin = read_vec3(ext.get("origin"))
+        .map(|p| [p[0] * unit_scale, p[1] * unit_scale, p[2] * unit_scale])
+        .ok_or_else(|| "invalid extrusion.origin".to_string())?;
+    let normal = read_vec3(ext.get("normal"))
+        .and_then(normalize3)
+        .ok_or_else(|| "invalid extrusion.normal".to_string())?;
+    let is_tilted_normal = normal[2].abs() > 1e-4;
+    let up_seed = if normal[2].abs() < 0.999 {
+        [0.0, 0.0, 1.0]
+    } else {
+        [0.0, 1.0, 0.0]
+    };
+    let vn = dot3(up_seed, normal);
+    let v_axis = normalize3([
+        up_seed[0] - normal[0] * vn,
+        up_seed[1] - normal[1] * vn,
+        up_seed[2] - normal[2] * vn,
+    ])
+    .ok_or_else(|| "degenerate extrusion vertical axis".to_string())?;
+    let u_axis = ext
+        .get("u_axis")
+        .and_then(|v| read_vec3(Some(v)))
+        .and_then(|raw_u| {
+            let un = dot3(raw_u, normal);
+            let uv = dot3(raw_u, v_axis);
+            normalize3([
+                raw_u[0] - normal[0] * un - v_axis[0] * uv,
+                raw_u[1] - normal[1] * un - v_axis[1] * uv,
+                raw_u[2] - normal[2] * un - v_axis[2] * uv,
+            ])
+        })
+        .or_else(|| normalize3(cross3(normal, v_axis)))
+        .ok_or_else(|| "degenerate extrusion u_axis".to_string())?;
+
+    let from_mm = ext
+        .get("extrusion_start")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite())
+        .ok_or_else(|| "invalid extrusion_start".to_string())?
+        * unit_scale;
+    let to_mm = ext
+        .get("extrusion_end")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite())
+        .ok_or_else(|| "invalid extrusion_end".to_string())?
+        * unit_scale;
+    if (to_mm - from_mm).abs() < 1.0 {
+        return Err("extrusion depth is less than 1.0 mm".to_string());
+    }
+
+    let profile = ext
+        .get("profile")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty())
+        .ok_or_else(|| "missing extrusion.profile".to_string())?;
+
+    // For vertical reference planes (`normal.z == 0`), anchor the projected `(u, v)` frame at
+    // `z = lvl_elev + offset_mm` so `line`-based BIMCraft read restores exact 3D Z coordinates
+    // even when IR `origin[2] != lvl_elev + offset_mm`.
+    let anchor_origin = if is_tilted_normal {
+        origin
+    } else {
+        [origin[0], origin[1], lvl_elev + offset_mm]
+    };
+
+    let proj2 = |p: [f64; 3]| -> [f64; 2] {
+        let d = [
+            p[0] - anchor_origin[0],
+            p[1] - anchor_origin[1],
+            p[2] - anchor_origin[2],
+        ];
+        [dot3(d, u_axis), dot3(d, v_axis)]
+    };
+
+    let mut has_arc = false;
+    let mut segs_2d: Vec<([f64; 2], [f64; 2], Option<f64>)> = Vec::with_capacity(profile.len());
+    let mut max_u = 0.0_f64;
+    for seg in profile {
+        let Some(sobj) = seg.as_object() else {
+            continue;
+        };
+        let ctype = sobj
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("line")
+            .to_ascii_lowercase();
+        let (Some(s3), Some(e3)) = (read_vec3(sobj.get("start")), read_vec3(sobj.get("end"))) else {
+            continue;
+        };
+        let s2 = proj2([s3[0] * unit_scale, s3[1] * unit_scale, s3[2] * unit_scale]);
+        let e2 = proj2([e3[0] * unit_scale, e3[1] * unit_scale, e3[2] * unit_scale]);
+        max_u = max_u.max(s2[0]).max(e2[0]);
+        if ctype == "arc" {
+            if let Some(m3) = read_vec3(sobj.get("mid")) {
+                let m2 = proj2([m3[0] * unit_scale, m3[1] * unit_scale, m3[2] * unit_scale]);
+                max_u = max_u.max(m2[0]);
+                if let Some(arc) = bimmux_geom::fit_arc_2d(s2, m2, e2) {
+                    has_arc = true;
+                    segs_2d.push((s2, e2, Some(arc.sweep.to_degrees())));
+                    continue;
+                }
+            }
+        }
+        segs_2d.push((s2, e2, None));
+    }
+    if segs_2d.is_empty() {
+        return Err("extrusion.profile contains no valid segments".to_string());
+    }
+
+    let bimc_profile = if !has_arc {
+        let mut pts: Vec<Value> = Vec::with_capacity(segs_2d.len() + 1);
+        pts.push(json!(segs_2d[0].0));
+        for &(_, e2, _) in &segs_2d {
+            pts.push(json!(e2));
+        }
+        Value::Array(pts)
+    } else {
+        let mut items: Vec<Value> = Vec::with_capacity(segs_2d.len());
+        for &(s2, e2, turn_opt) in &segs_2d {
+            if let Some(td) = turn_opt {
+                items.push(json!({ "start": s2, "end": e2, "turn": td }));
+            } else {
+                items.push(json!({ "start": s2, "end": e2 }));
+            }
+        }
+        Value::Array(items)
+    };
+
+    let mut bimc_ext = Map::new();
+    if is_tilted_normal {
+        bimc_ext.insert(
+            "plane".to_string(),
+            json!({
+                "origin": origin,
+                "u_axis": u_axis,
+                "normal": normal,
+            }),
+        );
+        bimc_ext.insert("profile".to_string(), bimc_profile);
+        bimc_ext.insert("from".to_string(), json!(from_mm));
+        bimc_ext.insert("to".to_string(), json!(to_mm));
+    } else {
+        let line_len = max_u.max(1000.0);
+        let line_p0 = [origin[0], origin[1]];
+        let line_p1 = [origin[0] + u_axis[0] * line_len, origin[1] + u_axis[1] * line_len];
+
+        // Check if the IR normal matches the default left-hand normal of `line` ([-uy, ux, 0]);
+        // if flipped, negate from/to so the BIMCraft extrusion sweeps the exact same 3D volume.
+        let default_left_n = [-u_axis[1], u_axis[0], 0.0];
+        let n_dot = dot3(normal, default_left_n);
+        let (bimc_from, bimc_to, explicit_normal) = if n_dot > 1.0 - 1e-4 {
+            (from_mm, to_mm, None)
+        } else if n_dot < -1.0 + 1e-4 {
+            (-from_mm, -to_mm, None)
+        } else {
+            (from_mm, to_mm, Some(normal))
+        };
+
+        bimc_ext.insert("line".to_string(), json!([line_p0, line_p1]));
+        bimc_ext.insert("profile".to_string(), bimc_profile);
+        bimc_ext.insert("from".to_string(), json!(bimc_from));
+        bimc_ext.insert("to".to_string(), json!(bimc_to));
+        if let Some(en) = explicit_normal {
+            bimc_ext.insert("normal".to_string(), json!(en));
+        }
+    }
+    if let Some(ts) = ext
+        .get("thickness_side")
+        .and_then(Value::as_str)
+        .filter(|s| s.eq_ignore_ascii_case("up"))
+    {
+        bimc_ext.insert("thickness_side".to_string(), json!(ts.to_ascii_lowercase()));
+    }
+
+    // Clear footprint-only roof fields so the record is a clean extrusion roof.
+    for k in ["boundary", "openings", "slope", "gable", "gables", "slopes", "overhang", "courtyards"] {
+        rec.remove(k);
+    }
+    rec.insert("extrusion".to_string(), Value::Object(bimc_ext));
+    Ok(())
 }

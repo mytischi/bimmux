@@ -616,3 +616,106 @@ fn arc227_verify_pitched_gable_roof_matches_exact_bbox_and_volume() {
     );
 }
 
+#[test]
+fn arc250_extrusion_roof_verifies_bbox_volume_and_skips_flat_slab_top_z() {
+    let r = 3000.0_f64;
+    let thick = 30.0_f64;
+    let len = 8000.0_f64;
+    let ir = json!({
+        "schema_version": "0.3",
+        "units": "mm",
+        "elements": [
+            { "sync_key": "lvl/L2", "kind": "level", "name": "Level 2", "elevation": 3000.0 },
+            {
+                "sync_key": "roof/Roof_Vault",
+                "kind": "roof",
+                "level": "Level 2",
+                "offset": 0.0,
+                "thickness_mm": thick,
+                "extrusion": {
+                    "origin": [0.0, 0.0, 3000.0],
+                    "u_axis": [1.0, 0.0, 0.0],
+                    "normal": [0.0, 1.0, 0.0],
+                    "extrusion_start": 0.0,
+                    "extrusion_end": len,
+                    "profile": [
+                        {
+                            "type": "arc",
+                            "start": [0.0, 0.0, 3000.0],
+                            "mid": [3000.0, 0.0, 6000.0],
+                            "end": [6000.0, 0.0, 3000.0]
+                        }
+                    ]
+                }
+            }
+        ]
+    });
+
+    let roof_el = &ir["elements"][1];
+    let expected_mesh = bimmux_geom::build_roof_mesh_from_ir(roof_el, &[], 1.0, 3000.0, thick)
+        .expect("extrusion roof mesh");
+
+    let snap = RevitVerifySnapshot {
+        document: "ExtrusionRoofVerify".into(),
+        elements: vec![
+            RevitElementSnapshot {
+                sync_key: "lvl/L2".into(),
+                element_id: 1,
+                kind: "level".into(),
+                ..Default::default()
+            },
+            raw_mesh_to_revit_element(
+                "roof/Roof_Vault",
+                20,
+                "roof",
+                &expected_mesh,
+                [0.0; 3],
+                &[],
+            ),
+        ],
+        ..Default::default()
+    };
+
+    let rep = verify_ir_against_revit(&ir, &snap, &VerifyOptions::default());
+    assert!(rep.passed, "extrusion roof must pass verify (not no_ir_mesh): {:?}", rep);
+    assert_eq!(rep.summary.matched_ok, 1);
+    assert!(
+        !rep.skipped.iter().any(|s| s.sync_key == "roof/Roof_Vault"),
+        "extrusion roof must not be skipped: {:?}",
+        rep.skipped
+    );
+
+    // collect_slab_top_z_by_key must skip extrusion roofs (never treat them as flat slabs).
+    let mut level_z = HashMap::new();
+    level_z.insert("level 2".to_string(), 3000.0);
+    let ctx = IrV03Context::from_doc(&ir, 1.0, &level_z);
+    let flat_tops =
+        collect_slab_top_z_by_key(ir["elements"].as_array().unwrap(), 1.0, &level_z, &ctx);
+    assert!(
+        !flat_tops.contains_key("roof/roof_vault"),
+        "extrusion roof must not be treated as a flat roof top"
+    );
+
+    let ExpectedGeom::Comparable { parts, .. } = build_expected_element(
+        roof_el,
+        "roof/Roof_Vault",
+        "roof",
+        1.0,
+        &level_z,
+        &ctx,
+        &HashMap::new(),
+        &HashMap::new(),
+    ) else {
+        panic!("expected comparable extrusion roof");
+    };
+    let bb = parts_bbox(&parts).unwrap();
+    assert!((bb[2] - 3000.0).abs() < 1.0, "min_z={}", bb[2]);
+    assert!((bb[5] - 6000.0).abs() < 1.0, "max_z={}", bb[5]);
+    let expected_vol = 0.5 * std::f64::consts::PI * (r * r - (r - thick) * (r - thick)) * len;
+    let vol = parts.iter().map(|p| bimmux_geom::mesh_signed_volume(p).abs()).sum::<f64>();
+    assert!(
+        (vol - expected_vol).abs() / expected_vol < 5e-3,
+        "vol={vol} expected={expected_vol}"
+    );
+}
+
