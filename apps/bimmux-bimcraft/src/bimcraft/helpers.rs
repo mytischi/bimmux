@@ -283,23 +283,8 @@ pub(super) fn sanitize_key_token(raw: &str) -> String {
 }
 
 pub(super) fn map_bimcraft_category_to_revit(cat: &str) -> (&'static str, &'static str) {
-    match cat.trim().to_ascii_lowercase().as_str() {
-        "door" => ("OST_Doors", "wall_opening"),
-        "window" => ("OST_Windows", "wall_opening"),
-        "furniture" => ("OST_Furniture", "level"),
-        "casework" => ("OST_Casework", "level"),
-        "plumbing" | "drain" => ("OST_PlumbingFixtures", "level"),
-        "pipefitting" => ("OST_PipeFitting", "level"),
-        "pipeaccessory" => ("OST_PipeAccessory", "level"),
-        "lighting" => ("OST_LightingFixtures", "level"),
-        "equipment" | "rack" => ("OST_MechanicalEquipment", "level"),
-        "outlet" | "switch" | "dataoutlet" | "voiceoutlet" | "patchpanel" | "inspectionbox" => {
-            ("OST_ElectricalFixtures", "level")
-        }
-        "airterminal" => ("OST_DuctTerminal", "level"),
-        "profile" => ("OST_ProfileFamilies", "profile"),
-        _ => ("OST_GenericModel", "level"),
-    }
+    let (revit_cat, hosting, _) = super::family_emit::map_bimcraft_family_category(cat);
+    (revit_cat, hosting)
 }
 
 pub(super) fn strip_family_prefix<'a>(family_name: &str, type_label: &'a str) -> &'a str {

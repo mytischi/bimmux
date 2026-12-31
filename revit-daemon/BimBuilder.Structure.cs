@@ -1400,16 +1400,7 @@ namespace Bimmux.RevitDaemon
 
                                 ftx.Start();
 
-                                if (Enum.TryParse<BuiltInCategory>(catName, true, out var bic) && bic != BuiltInCategory.OST_GenericModel)
-                                {
-                                    try
-                                    {
-                                        var targetCat = famDoc.Settings.Categories.get_Item(bic);
-                                        if (targetCat != null && famDoc.OwnerFamily != null)
-                                            famDoc.OwnerFamily.FamilyCategory = targetCat;
-                                    }
-                                    catch { }
-                                }
+                                TryAssignLoadableFamilyCategory(b, famDoc, syncKey, famName, catName);
 
                                 if (!string.IsNullOrWhiteSpace(requestedTypeName) && famDoc.FamilyManager != null)
                                 {
