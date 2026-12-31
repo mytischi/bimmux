@@ -212,8 +212,11 @@ namespace Bimmux.RevitDaemon
                 StopAt("elements");
             if (replayPlan != null)
             {
-                foreach (var sk in replayPlan.AllSkipSyncKeys)
-                    RecordFailedSyncKey(sk);
+                foreach (var fe in replayPlan.AllFailedElements)
+                {
+                    if (fe != null && !string.IsNullOrEmpty(fe.SyncKey))
+                        RecordFailedSyncKey(fe.SyncKey);
+                }
                 FailedLevelNames.UnionWith(replayPlan.AllFailedLevelNames);
             }
         }

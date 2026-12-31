@@ -559,5 +559,93 @@ namespace Bimmux.RevitDaemon.Tests
             Assert.Equal("REVIT_TRANSACTION_ROLLED_BACK", reusedEx.ErrorCode);
             Assert.Equal(5, reusedEx.Context["bisect_probes"]);
         }
+
+        [Fact]
+        public void CanShortCircuitAllFailedSlice_DoesNotDropRemainingElementsWhenBatchDisabled()
+        {
+            // --batch-seconds 0 (batchEnabled=false) with mid-loop rollback at element 0 of 10:
+            // MUST NOT short-circuit so elements [1..10) still run via replay.
+            Assert.False(ApplyKeepGoingHelper.CanShortCircuitAllFailedSlice(
+                cleanElementCount: 0, batchEnabled: false, batchProcessedEnd: 1, totalElements: 10));
+
+            // --batch-seconds 0 at the end of the model (all 10 elements processed and failed):
+            // safe to short-circuit.
+            Assert.True(ApplyKeepGoingHelper.CanShortCircuitAllFailedSlice(
+                cleanElementCount: 0, batchEnabled: false, batchProcessedEnd: 10, totalElements: 10));
+
+            // Batched mode (batchEnabled=true) with remaining elements: safe to short-circuit because
+            // CLI resume loop continues with [batchProcessedEnd..totalElements).
+            Assert.True(ApplyKeepGoingHelper.CanShortCircuitAllFailedSlice(
+                cleanElementCount: 0, batchEnabled: true, batchProcessedEnd: 1, totalElements: 10));
+
+            // Whenever clean elements remain in the slice, never short-circuit.
+            Assert.False(ApplyKeepGoingHelper.CanShortCircuitAllFailedSlice(
+                cleanElementCount: 3, batchEnabled: true, batchProcessedEnd: 10, totalElements: 10));
+            Assert.False(ApplyKeepGoingHelper.CanShortCircuitAllFailedSlice(
+                cleanElementCount: 3, batchEnabled: false, batchProcessedEnd: 10, totalElements: 10));
+        }
+
+        [Fact]
+        public void ApplyAllFailedReplayPlan_PreservesUnvisitedPendingSkippedFailuresForLaterBatches()
+        {
+            // Simulate batch 2 resuming at index 5 with an unvisited culprit at index 8 carried from batch 1
+            var elements = new List<Dictionary<string, object>>();
+            for (int i = 0; i < 10; i++)
+                elements.Add(MakeEl($"wall/W{i}", "wall", level: "Level 1"));
+            elements[6] = MakeEl("door/D6", "family_instance", level: "Level 1", hostSyncKey: "wall/W5");
+            elements[8] = MakeEl("railing/bad-8", "railing", level: "Level 1");
+
+            var batch2Snapshot = new ApplyBatch(budgetMs: 30_000, resume: null);
+            batch2Snapshot.AdvanceTo(5);
+            batch2Snapshot.PendingSkippedFailures["railing/bad-8"] = new ApplyFailedElement
+            {
+                SyncKey = "railing/bad-8",
+                Kind = "railing",
+                Code = "REVIT_TRANSACTION_ROLLED_BACK",
+                Message = "Invalid railing path from earlier bisection."
+            };
+
+            // Batch 2 processed [5..7) (wall/W5 + hosted door/D6) and rolled back on wall/W5
+            var bisectReport = new BisectReport { ProbeCount = 2 };
+            bisectReport.Culprits.Add(new BisectCulprit
+            {
+                SyncKey = "wall/W5",
+                Kind = "wall",
+                Index = 5,
+                ErrorMessage = "Invalid wall sketch."
+            });
+
+            var effectivePreSkipped = new HashSet<string>(batch2Snapshot.PendingSkippedFailures.Keys, StringComparer.Ordinal);
+            var replayPlan = ApplyKeepGoingHelper.BuildKeepGoingReplayPlan(
+                elements,
+                batchStartIndex: 5,
+                batchProcessedEnd: 7,
+                previouslySkippedSyncKeys: effectivePreSkipped,
+                priorFailedElements: null,
+                bisectReport: bisectReport,
+                rollbackContext: null);
+
+            Assert.True(replayPlan.NewCulpritsFound);
+            Assert.Equal(0, replayPlan.CleanElementCount);
+            Assert.Contains("railing/bad-8", replayPlan.AllSkipSyncKeys);
+            Assert.Equal(2, replayPlan.AllFailedElements.Count);
+
+            batch2Snapshot.ApplyAllFailedReplayPlan(replayPlan, batchProcessedEnd: 7, totalElements: elements.Count);
+
+            // wall/W5 & door/D6 recorded as failed; unvisited railing/bad-8 MUST remain in PendingSkippedFailures!
+            Assert.Contains("wall/W5", batch2Snapshot.FailedSyncKeys);
+            Assert.Contains("door/D6", batch2Snapshot.FailedSyncKeys);
+            Assert.DoesNotContain("railing/bad-8", batch2Snapshot.FailedSyncKeys);
+            Assert.Contains("railing/bad-8", batch2Snapshot.PendingSkippedFailures.Keys);
+
+            // Verify JSON resume round-trip into batch 3 keeps railing/bad-8 intact
+            var roundTripped = JsonCodec.DeserializeObject(JsonCodec.Serialize(batch2Snapshot.ToResult(elements.Count)));
+            var batch3 = new ApplyBatch(budgetMs: 30_000, resume: JsonCodec.GetObject(roundTripped, "resume"));
+            Assert.Equal(7, batch3.NextIndex);
+            Assert.Contains("wall/W5", batch3.FailedSyncKeys);
+            Assert.Contains("door/D6", batch3.FailedSyncKeys);
+            Assert.Contains("railing/bad-8", batch3.PendingSkippedFailures.Keys);
+            Assert.Equal("Invalid railing path from earlier bisection.", batch3.PendingSkippedFailures["railing/bad-8"].Message);
+        }
     }
 }

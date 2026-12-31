@@ -1114,7 +1114,7 @@ namespace Bimmux.RevitDaemon
                         failedElements, bisectReport, deferredRollbackForBisect.Context);
                     if (replayPlan.NewCulpritsFound)
                     {
-                        if (replayPlan.CleanElementCount == 0)
+                        if (ApplyKeepGoingHelper.CanShortCircuitAllFailedSlice(replayPlan.CleanElementCount, batch.Enabled, batchProcessedEnd, elements.Count))
                         {
                             if (warnings.Count > warningsCountBeforeTx)
                                 warnings.RemoveRange(warningsCountBeforeTx, warnings.Count - warningsCountBeforeTx);

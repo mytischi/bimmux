@@ -120,6 +120,22 @@ namespace Bimmux.RevitDaemon
             return merged;
         }
 
+        /// <summary>
+        /// Returns true when a rolled-back slice with zero clean elements can short-circuit and return
+        /// immediately: either all elements in the model were reached, or batching is enabled so the
+        /// CLI resume loop will continue with the remaining elements. When batching is disabled and
+        /// unvisited elements remain (<c>!batchEnabled &amp;&amp; batchProcessedEnd &lt; totalElements</c>),
+        /// the caller must replay so remaining elements still execute and commit.
+        /// </summary>
+        public static bool CanShortCircuitAllFailedSlice(
+            int cleanElementCount,
+            bool batchEnabled,
+            int batchProcessedEnd,
+            int totalElements)
+        {
+            return cleanElementCount == 0 && (batchEnabled || batchProcessedEnd >= totalElements);
+        }
+
         public static bool ComputePartialSuccess(
             int created,
             int updated,
