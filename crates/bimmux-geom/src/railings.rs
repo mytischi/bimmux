@@ -401,7 +401,7 @@ impl RailingTypeSpec {
             Some(PanelSpec {
                 thickness_mm,
                 offset_mm: num_f64(pn.get("offset_mm").or_else(|| pn.get("offset")), 0.0),
-                bottom_mm: num_f64(pn.get("bottom_mm").or_else(|| pn.get("bottom")), 0.0),
+                bottom_mm: num_f64(pn.get("bottom_mm").or_else(|| pn.get("bottom")).or_else(|| pn.get("bottom_offset_mm")), 0.0),
                 top_rail: pn
                     .get("top_rail")
                     .or_else(|| pn.get("top"))

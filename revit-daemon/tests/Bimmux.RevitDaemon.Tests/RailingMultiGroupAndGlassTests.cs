@@ -12,13 +12,16 @@ namespace Bimmux.RevitDaemon.Tests
         private const long InvalidId = -1;
 
         /// <summary>
-        /// Simulates Revit 2024's verified <c>BalusterInfo</c> / <c>BalusterPattern</c> API behavior:
-        /// - <c>DuplicateSlot</c> returns a new slot with <c>BalusterFamilyId == InvalidId</c>.
-        /// - Assigning <c>BaseReferenceName</c> or <c>TopReferenceName</c> while <c>BalusterFamilyId == InvalidId</c>,
-        ///   or assigning <c>BalusterFamilyId</c> AFTER setting rail references, resets those references back to "Host".
+        /// Simulates both empirically verified Revit <c>BalusterInfo</c> / <c>BalusterPattern</c> API constraints:
+        /// 1. Assigning <c>BalusterFamilyId</c> resets <c>BaseReferenceName</c>/<c>TopReferenceName</c> if called after them,
+        ///    and rail references cannot be bound while <c>BalusterFamilyId == InvalidId</c> (Revit 2024 ordering rule).
+        /// 2. Only row 0 (<c>RowIndex == 0</c>) can directly bind non-<c>Host</c> rail references; writing them on rows
+        ///    <c>&gt; 0</c> silently resets them back to <c>"Host"</c>, whereas <c>DuplicateSlot(0)</c> copies row 0 intact
+        ///    into row 1 (<c>cdbc137</c> workaround).
         /// </summary>
         private sealed class FakeRevit2024BalusterSlot : RailingPatternHelper.IBalusterSlotWriter
         {
+            public int RowIndex { get; set; }
             public long BalusterFamilyId { get; private set; } = InvalidId;
             public string BaseReferenceName { get; private set; } = HostRef;
             public double BaseOffsetFeet { get; private set; }
@@ -27,25 +30,54 @@ namespace Bimmux.RevitDaemon.Tests
             public double LateralOffsetFeet { get; private set; }
             public double DistanceFromPreviousFeet { get; private set; }
             public string Name { get; private set; } = string.Empty;
-            public List<string> CallOrder { get; } = new List<string>();
+            public List<List<string>> WriteCycles { get; } = new List<List<string>>();
             public List<string> OrderingViolations { get; } = new List<string>();
+            public int DirectWritesOnNonZeroRow { get; private set; }
+
+            private List<string> ActiveCycle()
+            {
+                if (WriteCycles.Count == 0)
+                    WriteCycles.Add(new List<string>());
+                return WriteCycles[WriteCycles.Count - 1];
+            }
+
+            public FakeRevit2024BalusterSlot CloneForDuplicate(int newRowIndex) =>
+                new FakeRevit2024BalusterSlot
+                {
+                    RowIndex = newRowIndex,
+                    BalusterFamilyId = BalusterFamilyId,
+                    BaseReferenceName = BaseReferenceName,
+                    BaseOffsetFeet = BaseOffsetFeet,
+                    TopReferenceName = TopReferenceName,
+                    TopOffsetFeet = TopOffsetFeet,
+                    LateralOffsetFeet = LateralOffsetFeet,
+                    DistanceFromPreviousFeet = DistanceFromPreviousFeet,
+                    Name = Name
+                };
 
             public void SetBalusterFamilyId(long familySymbolId)
             {
-                CallOrder.Add("BalusterFamilyId");
-                if (CallOrder.Contains("BaseReferenceName") || CallOrder.Contains("TopReferenceName"))
-                {
-                    OrderingViolations.Add("BalusterFamilyId assigned after rail references (would reset refs to Host in Revit 2024)");
-                    BaseReferenceName = HostRef;
-                    TopReferenceName = HostRef;
-                }
+                if (RowIndex > 0)
+                    DirectWritesOnNonZeroRow++;
+                // Each BalusterFamilyId assignment starts a fresh write cycle and clears stale rail refs (as Revit does).
+                var cycle = new List<string> { "BalusterFamilyId" };
+                WriteCycles.Add(cycle);
                 BalusterFamilyId = familySymbolId;
+                BaseReferenceName = HostRef;
+                TopReferenceName = HostRef;
             }
 
             public void SetBaseReferenceName(string referenceName)
             {
-                CallOrder.Add("BaseReferenceName");
-                if (BalusterFamilyId == InvalidId)
+                if (RowIndex > 0)
+                {
+                    DirectWritesOnNonZeroRow++;
+                    OrderingViolations.Add($"BaseReferenceName written directly on row {RowIndex} (> 0); Revit resets to Host");
+                    BaseReferenceName = HostRef;
+                    return;
+                }
+                ActiveCycle().Add("BaseReferenceName");
+                if (BalusterFamilyId == InvalidId || !ActiveCycle().Contains("BalusterFamilyId"))
                 {
                     OrderingViolations.Add("BaseReferenceName assigned before BalusterFamilyId");
                     BaseReferenceName = HostRef;
@@ -56,14 +88,22 @@ namespace Bimmux.RevitDaemon.Tests
 
             public void SetBaseOffsetFeet(double offsetFeet)
             {
-                CallOrder.Add("BaseOffset");
+                if (RowIndex > 0) DirectWritesOnNonZeroRow++;
+                ActiveCycle().Add("BaseOffset");
                 BaseOffsetFeet = offsetFeet;
             }
 
             public void SetTopReferenceName(string referenceName)
             {
-                CallOrder.Add("TopReferenceName");
-                if (BalusterFamilyId == InvalidId)
+                if (RowIndex > 0)
+                {
+                    DirectWritesOnNonZeroRow++;
+                    OrderingViolations.Add($"TopReferenceName written directly on row {RowIndex} (> 0); Revit resets to Host");
+                    TopReferenceName = HostRef;
+                    return;
+                }
+                ActiveCycle().Add("TopReferenceName");
+                if (BalusterFamilyId == InvalidId || !ActiveCycle().Contains("BalusterFamilyId"))
                 {
                     OrderingViolations.Add("TopReferenceName assigned before BalusterFamilyId");
                     TopReferenceName = HostRef;
@@ -74,25 +114,29 @@ namespace Bimmux.RevitDaemon.Tests
 
             public void SetTopOffsetFeet(double offsetFeet)
             {
-                CallOrder.Add("TopOffset");
+                if (RowIndex > 0) DirectWritesOnNonZeroRow++;
+                ActiveCycle().Add("TopOffset");
                 TopOffsetFeet = offsetFeet;
             }
 
             public void SetLateralOffsetFeet(double offsetFeet)
             {
-                CallOrder.Add("LateralOffset");
+                if (RowIndex > 0) DirectWritesOnNonZeroRow++;
+                ActiveCycle().Add("LateralOffset");
                 LateralOffsetFeet = offsetFeet;
             }
 
             public void SetDistanceFromPreviousFeet(double distanceFeet)
             {
-                CallOrder.Add("DistanceFromPrevious");
+                if (RowIndex > 0) DirectWritesOnNonZeroRow++;
+                ActiveCycle().Add("DistanceFromPrevious");
                 DistanceFromPreviousFeet = distanceFeet;
             }
 
             public void SetName(string name)
             {
-                CallOrder.Add("Name");
+                if (RowIndex > 0) DirectWritesOnNonZeroRow++;
+                ActiveCycle().Add("Name");
                 Name = name;
             }
         }
@@ -101,8 +145,9 @@ namespace Bimmux.RevitDaemon.Tests
         {
             public List<FakeRevit2024BalusterSlot> Slots { get; } = new List<FakeRevit2024BalusterSlot>
             {
-                new FakeRevit2024BalusterSlot()
+                new FakeRevit2024BalusterSlot { RowIndex = 0 }
             };
+            public List<int> DuplicatedIndices { get; } = new List<int>();
 
             public int Count => Slots.Count;
 
@@ -110,13 +155,20 @@ namespace Bimmux.RevitDaemon.Tests
 
             public RailingPatternHelper.IBalusterSlotWriter DuplicateSlot(int index)
             {
-                // Revit 2024 returns a copy starting with an empty BalusterFamilyId (InvalidElementId).
-                var copy = new FakeRevit2024BalusterSlot();
+                DuplicatedIndices.Add(index);
+                var copy = Slots[index].CloneForDuplicate(index + 1);
                 Slots.Insert(index + 1, copy);
+                for (int r = 0; r < Slots.Count; r++)
+                    Slots[r].RowIndex = r;
                 return copy;
             }
 
-            public void RemoveSlot(int index) => Slots.RemoveAt(index);
+            public void RemoveSlot(int index)
+            {
+                Slots.RemoveAt(index);
+                for (int r = 0; r < Slots.Count; r++)
+                    Slots[r].RowIndex = r;
+            }
 
             public void ClearFirstSlot()
             {
@@ -516,17 +568,25 @@ namespace Bimmux.RevitDaemon.Tests
 
             Assert.Empty(issues);
             Assert.Equal(3, fakePattern.Slots.Count);
-
-            for (int i = 0; i < fakePattern.Slots.Count; i++)
+            // Reverse-fill duplicates strictly from row 0 (never writing directly to rows > 0).
+            Assert.Equal(new[] { 0, 0 }, fakePattern.DuplicatedIndices);
+            Assert.All(fakePattern.Slots, s =>
             {
-                var slot = fakePattern.Slots[i];
-                Assert.Empty(slot.OrderingViolations);
-                int famIdx = slot.CallOrder.IndexOf("BalusterFamilyId");
-                int baseIdx = slot.CallOrder.IndexOf("BaseReferenceName");
-                int topIdx = slot.CallOrder.IndexOf("TopReferenceName");
+                Assert.Empty(s.OrderingViolations);
+                Assert.Equal(0, s.DirectWritesOnNonZeroRow);
+            });
+
+            // Row 0 received 3 complete write cycles (entry 2, entry 1, entry 0), each assigning BalusterFamilyId FIRST.
+            var row0 = fakePattern.Slots[0];
+            Assert.Equal(3, row0.WriteCycles.Count);
+            foreach (var cycle in row0.WriteCycles)
+            {
+                int famIdx = cycle.IndexOf("BalusterFamilyId");
+                int baseIdx = cycle.IndexOf("BaseReferenceName");
+                int topIdx = cycle.IndexOf("TopReferenceName");
                 Assert.Equal(0, famIdx);
-                Assert.True(famIdx < baseIdx, $"Slot {i}: BalusterFamilyId must be assigned before BaseReferenceName");
-                Assert.True(famIdx < topIdx, $"Slot {i}: BalusterFamilyId must be assigned before TopReferenceName");
+                Assert.True(famIdx < baseIdx, "BalusterFamilyId must be assigned before BaseReferenceName");
+                Assert.True(famIdx < topIdx, "BalusterFamilyId must be assigned before TopReferenceName");
             }
 
             // Verify every slot retained its exact family ID and supporting rail references (not reset to Host).
@@ -544,6 +604,83 @@ namespace Bimmux.RevitDaemon.Tests
             Assert.Equal(HostRef, fakePattern.Slots[2].BaseReferenceName);
             Assert.Equal("Top Rail", fakePattern.Slots[2].TopReferenceName);
             Assert.Equal(150.0 / 304.8, fakePattern.Slots[2].DistanceFromPreviousFeet, 6);
+        }
+
+        [Fact]
+        public void MultiGroupBalusterPattern_StaggeredSubMillimeterStationsOver17Entries_SortsDeterministicallyWithoutException()
+        {
+            // >= 17 raw stations (triggers .NET IntroSort) with ~0.6 mm staggered shifts across 3 overlapping groups:
+            // Post (idx 0) at k*100 + 1.2, Baluster A (idx 1) at k*100 + 0.6, Baluster B (idx 2) at k*100 + 0.0.
+            // A non-transitive comparator would cycle on (100.0, 100.6, 101.2); strict weak ordering + clustering must not throw.
+            var raw = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["height_mm"] = 1100.0,
+                ["rails"] = new List<object>
+                {
+                    new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["name"] = "Top Rail",
+                        ["width_mm"] = 50.0,
+                        ["depth_mm"] = 40.0,
+                        ["height_mm"] = 1100.0
+                    }
+                },
+                ["posts"] = new List<object>
+                {
+                    new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["name"] = "Post",
+                        ["kind"] = "post",
+                        ["width_mm"] = 40.0,
+                        ["depth_mm"] = 40.0,
+                        ["spacing_mm"] = 100.0,
+                        ["shift_mm"] = 1.2,
+                        ["top_rail"] = "Top Rail"
+                    },
+                    new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["name"] = "Baluster A",
+                        ["kind"] = "baluster",
+                        ["width_mm"] = 16.0,
+                        ["depth_mm"] = 16.0,
+                        ["spacing_mm"] = 100.0,
+                        ["shift_mm"] = 0.6,
+                        ["top_rail"] = "Top Rail"
+                    },
+                    new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["name"] = "Baluster B",
+                        ["kind"] = "baluster",
+                        ["width_mm"] = 16.0,
+                        ["depth_mm"] = 16.0,
+                        ["spacing_mm"] = 100.0,
+                        ["shift_mm"] = 0.0,
+                        ["top_rail"] = "Top Rail"
+                    },
+                    new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["name"] = "Long Post",
+                        ["kind"] = "post",
+                        ["width_mm"] = 50.0,
+                        ["depth_mm"] = 50.0,
+                        ["spacing_mm"] = 800.0,
+                        ["shift_mm"] = 1.2,
+                        ["top_rail"] = "Top Rail"
+                    }
+                }
+            };
+
+            Assert.True(BimBuilder.TryParseRailingSpec(raw, out var spec));
+            // 8*3 + 1 = 25 raw stations (> 17 IntroSort threshold) with staggered 0.6 mm clusters every 100 mm.
+            var plan = BimBuilder.BuildRailingRevitPlan(spec);
+
+            Assert.NotEmpty(plan.Pattern);
+            Assert.True(plan.Pattern.All(e => e.DistanceMm >= 0.0));
+            // Total pattern cycle length (distances + end space) must equal 800 mm.
+            Assert.Equal(800.0, plan.Pattern.Sum(e => e.DistanceMm) + plan.PatternEndSpaceMm, 2);
+            // Posts win over overlapping Baluster A within 0.6 mm at each 100 mm cluster.
+            Assert.DoesNotContain(plan.Pattern, e => e.Name.StartsWith("Baluster A", StringComparison.Ordinal));
+            Assert.Contains(plan.Pattern, e => e.IsPost);
         }
     }
 }

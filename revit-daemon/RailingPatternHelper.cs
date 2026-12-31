@@ -354,44 +354,64 @@ namespace Bimmux.RevitDaemon
                 }
             }
 
+            // 1. Sort strictly by (X, !IsPost, GroupIndex) — a strict weak ordering safe for IntroSort at any size.
             rawStations.Sort((a, b) =>
-            {
-                int cmpX = a.X.CompareTo(b.X);
-                if (Math.Abs(a.X - b.X) > 1.0)
-                    return cmpX;
-                int cmpPost = b.Group.IsPost.CompareTo(a.Group.IsPost);
-                if (cmpPost != 0)
-                    return cmpPost;
-                return a.Group.GroupIndex.CompareTo(b.Group.GroupIndex);
-            });
-
-            // Deduplicate overlapping members at the exact same longitudinal station (keep non-overlapping stacked or offset members).
-            var kept = new List<PatternStation>(rawStations.Count);
-            foreach (var st in rawStations)
-            {
-                bool blocked = false;
-                for (int j = kept.Count - 1; j >= 0; j--)
-                {
-                    if (Math.Abs(kept[j].X - st.X) > 1.0)
-                        break;
-                    if (SpansAndOffsetsOverlap(kept[j].Group, st.Group))
-                    {
-                        blocked = true;
-                        break;
-                    }
-                }
-                if (!blocked)
-                    kept.Add(st);
-            }
-
-            // Re-sort strictly by X then group order so distances are non-negative.
-            kept.Sort((a, b) =>
             {
                 int cmpX = a.X.CompareTo(b.X);
                 if (cmpX != 0) return cmpX;
                 int cmpPost = b.Group.IsPost.CompareTo(a.Group.IsPost);
                 return cmpPost != 0 ? cmpPost : a.Group.GroupIndex.CompareTo(b.Group.GroupIndex);
             });
+
+            // 2. Group consecutive stations within 1.0 mm into clusters, prioritize (IsPost desc, GroupIndex asc)
+            //    within each cluster, and deduplicate overlapping vertical/lateral members deterministically.
+            var kept = new List<PatternStation>(rawStations.Count);
+            int idxStart = 0;
+            while (idxStart < rawStations.Count)
+            {
+                int idxEnd = idxStart + 1;
+                while (idxEnd < rawStations.Count && rawStations[idxEnd].X - rawStations[idxEnd - 1].X <= 1.0)
+                    idxEnd++;
+
+                var cluster = new List<PatternStation>(idxEnd - idxStart);
+                for (int c = idxStart; c < idxEnd; c++)
+                    cluster.Add(rawStations[c]);
+
+                cluster.Sort((a, b) =>
+                {
+                    int cmpPost = b.Group.IsPost.CompareTo(a.Group.IsPost);
+                    if (cmpPost != 0) return cmpPost;
+                    int cmpIdx = a.Group.GroupIndex.CompareTo(b.Group.GroupIndex);
+                    return cmpIdx != 0 ? cmpIdx : a.X.CompareTo(b.X);
+                });
+
+                var clusterKept = new List<PatternStation>(cluster.Count);
+                foreach (var st in cluster)
+                {
+                    bool blocked = false;
+                    for (int j = 0; j < clusterKept.Count; j++)
+                    {
+                        if (Math.Abs(clusterKept[j].X - st.X) <= 1.0 &&
+                            SpansAndOffsetsOverlap(clusterKept[j].Group, st.Group))
+                        {
+                            blocked = true;
+                            break;
+                        }
+                    }
+                    if (!blocked)
+                        clusterKept.Add(st);
+                }
+
+                clusterKept.Sort((a, b) =>
+                {
+                    int cmpX = a.X.CompareTo(b.X);
+                    if (cmpX != 0) return cmpX;
+                    int cmpPost = b.Group.IsPost.CompareTo(a.Group.IsPost);
+                    return cmpPost != 0 ? cmpPost : a.Group.GroupIndex.CompareTo(b.Group.GroupIndex);
+                });
+                kept.AddRange(clusterKept);
+                idxStart = idxEnd;
+            }
 
             // Truncate if deduplicated count still somehow exceeds maxEntries.
             if (kept.Count > maxEntries)
@@ -594,9 +614,10 @@ namespace Bimmux.RevitDaemon
         }
 
         /// <summary>
-        /// Populates all rows of a <c>BalusterPattern</c> via <c>DuplicateSlot</c> in forward order,
-        /// strictly assigning <c>BalusterFamilyId</c> FIRST on every slot (including every newly duplicated slot)
-        /// before assigning rail references and offsets.
+        /// Populates all rows of a <c>BalusterPattern</c> from last entry to first via row 0 + <c>DuplicateSlot(0)</c>.
+        /// Revit's API reliably binds same-transaction family symbols and non-<c>Host</c> rail references only on row 0;
+        /// duplicating row 0 preserves that completed state into row 1. On every row-0 write, <c>WriteBalusterSlot</c>
+        /// strictly assigns <c>BalusterFamilyId</c> FIRST before <c>BaseReferenceName</c>/<c>TopReferenceName</c> and offsets.
         /// </summary>
         internal static void PopulateBalusterPattern(
             IBalusterPatternWriter pattern,
@@ -633,31 +654,19 @@ namespace Bimmux.RevitDaemon
                 count--;
             }
 
-            // Row 0: reuse existing first row.
-            WriteBalusterSlot(
-                pattern.GetSlot(0),
-                resolvedEntries[0].Entry,
-                resolvedEntries[0].FamilySymbolId,
-                isPost: false,
-                allowZeroDistance: false,
-                actualRailNames,
-                hostRef,
-                typeIssues);
-
-            // Rows 1..N-1: DuplicateSlot returns a copy starting with InvalidElementId on Revit 2024;
-            // WriteBalusterSlot assigns BalusterFamilyId FIRST, then rail references & offsets.
-            for (int i = 1; i < resolvedEntries.Count; i++)
+            for (int i = resolvedEntries.Count - 1; i >= 0; i--)
             {
-                var dup = pattern.DuplicateSlot(i - 1);
                 WriteBalusterSlot(
-                    dup,
+                    pattern.GetSlot(0),
                     resolvedEntries[i].Entry,
                     resolvedEntries[i].FamilySymbolId,
                     isPost: false,
-                    allowZeroDistance: true,
+                    allowZeroDistance: i > 0,
                     actualRailNames,
                     hostRef,
                     typeIssues);
+                if (i > 0)
+                    pattern.DuplicateSlot(0);
             }
         }
 
