@@ -488,6 +488,7 @@ pub(super) fn run_pass2(ctx: &mut WriteCtx<'_>) {
                     &mut rec,
                     &guid,
                     sk,
+                    type_name,
                     el,
                     unit_scale,
                     existing_id_by_guid,

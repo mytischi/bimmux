@@ -268,5 +268,94 @@ namespace Bimmux.RevitDaemon.Tests
             Assert.Contains(cands, p => p.EndsWith("Metric Profile.rft", StringComparison.OrdinalIgnoreCase));
             Assert.StartsWith(@"C:\CustomTemplates", cands[0], StringComparison.OrdinalIgnoreCase);
         }
+
+        [Theory]
+        [InlineData(false, 25.0, 25.0 / 304.8)]
+        [InlineData(false, -15.0, -15.0 / 304.8)]
+        [InlineData(false, 0.0, 0.0)]
+        [InlineData(true, 25.0, -25.0 / 304.8)]
+        [InlineData(true, -15.0, 15.0 / 304.8)]
+        [InlineData(true, 0.0, 0.0)]
+        public void WallSweepHelper_ComputeRevitWallOffsetFt_InvertsSignForRevealsOnly(
+            bool isReveal,
+            double offsetMm,
+            double expectedFt)
+        {
+            double actual = WallSweepHelper.ComputeRevitWallOffsetFt(isReveal, offsetMm);
+            Assert.Equal(expectedFt, actual, 6);
+
+            var spec = new WallSweepSpec { IsReveal = isReveal, OffsetMm = offsetMm };
+            Assert.Equal(expectedFt, spec.RevitWallOffsetFt, 6);
+        }
+
+        [Theory]
+        [InlineData(false, false, false)]
+        [InlineData(true, false, true)]
+        [InlineData(false, true, true)]
+        [InlineData(true, true, true)]
+        public void WallSweepHelper_ShouldMutateSweepTypeParameters_NeverMutatesUnownedNativeType(
+            bool matchedExistingOwned,
+            bool duplicatedNew,
+            bool expectedCanMutate)
+        {
+            Assert.Equal(
+                expectedCanMutate,
+                WallSweepHelper.ShouldMutateSweepTypeParameters(matchedExistingOwned, duplicatedNew));
+        }
+
+        [Fact]
+        public void WallSweepHelper_NormalizeSweepProfileCurves_StitchesSub1mmSliverAndKeepsLoopClosed()
+        {
+            // Explicit curve loop containing a 0.6 mm sliver edge (below Revit's ~0.79 mm ShortCurveTolerance)
+            var specCurves = new WallSweepSpec
+            {
+                Id = "sw-sliver",
+                IsReveal = false,
+                ProfileCurves = new List<WallSweepCurve2d>
+                {
+                    new WallSweepCurve2d { Type = "line", Start = new[] { 0.0, 0.0 }, End = new[] { 100.0, 0.0 } },
+                    new WallSweepCurve2d { Type = "line", Start = new[] { 100.0, 0.0 }, End = new[] { 100.0, 0.6 } },
+                    new WallSweepCurve2d { Type = "line", Start = new[] { 100.0, 0.6 }, End = new[] { 100.0, 120.0 } },
+                    new WallSweepCurve2d { Type = "line", Start = new[] { 100.0, 120.0 }, End = new[] { 0.0, 120.0 } },
+                    new WallSweepCurve2d { Type = "line", Start = new[] { 0.0, 120.0 }, End = new[] { 0.0, 0.0 } }
+                }
+            };
+
+            var normCurves = WallSweepHelper.NormalizeSweepProfileCurves(specCurves);
+            Assert.Equal(4, normCurves.Count);
+            for (int i = 0; i < normCurves.Count; i++)
+            {
+                var cur = normCurves[i];
+                var next = normCurves[(i + 1) % normCurves.Count];
+                double len = Math.Sqrt(Math.Pow(cur.End[0] - cur.Start[0], 2) + Math.Pow(cur.End[1] - cur.Start[1], 2));
+                Assert.True(len >= WallSweepHelper.MinSegmentLenMm, $"segment {i} length {len} < 1.0 mm");
+                double gap = Math.Sqrt(Math.Pow(next.Start[0] - cur.End[0], 2) + Math.Pow(next.Start[1] - cur.End[1], 2));
+                Assert.True(gap < 1e-6, $"loop gap {gap} between segments {i} and {(i + 1) % normCurves.Count}");
+            }
+
+            // Polygon with a 0.6 mm micro-edge collapses cleanly to 4 valid segments
+            var specPoly = new WallSweepSpec
+            {
+                Id = "sw-poly-sliver",
+                IsReveal = false,
+                ProfilePolygon = new List<double[]>
+                {
+                    new[] { 0.0, 0.0 },
+                    new[] { 100.0, 0.0 },
+                    new[] { 100.0, 0.6 },
+                    new[] { 100.0, 120.0 },
+                    new[] { 0.0, 120.0 }
+                }
+            };
+            var normPoly = WallSweepHelper.NormalizeSweepProfileCurves(specPoly);
+            Assert.Equal(4, normPoly.Count);
+            for (int i = 0; i < normPoly.Count; i++)
+            {
+                var cur = normPoly[i];
+                var next = normPoly[(i + 1) % normPoly.Count];
+                double gap = Math.Sqrt(Math.Pow(next.Start[0] - cur.End[0], 2) + Math.Pow(next.Start[1] - cur.End[1], 2));
+                Assert.True(gap < 1e-6);
+            }
+        }
     }
 }

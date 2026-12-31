@@ -37,6 +37,7 @@ namespace Bimmux.RevitDaemon
         public string SweepTag => "bimmux:sweep:" + (string.IsNullOrWhiteSpace(Id) ? "0" : Id.Trim());
         public double ElevationFt => ElevationMm / ProfileWallHelper.MmPerFoot;
         public double OffsetFt => OffsetMm / ProfileWallHelper.MmPerFoot;
+        public double RevitWallOffsetFt => WallSweepHelper.ComputeRevitWallOffsetFt(IsReveal, OffsetMm);
         public double SetbackFt => SetbackMm / ProfileWallHelper.MmPerFoot;
     }
 
@@ -47,7 +48,31 @@ namespace Bimmux.RevitDaemon
     internal static class WallSweepHelper
     {
         internal const string SweepTagPrefix = "bimmux:sweep:";
-        internal const double MinSegmentLenMm = 0.5;
+        internal const double MinSegmentLenMm = 1.0;
+
+        /// <summary>
+        /// Computes the signed <c>WallSweepInfo.WallOffset</c> in feet for Revit API.
+        /// Scene IR <c>offset_mm</c> is positive outward from the host wall face for both sweeps and reveals.
+        /// In Revit API, positive <c>WallOffset</c> shifts solid sweeps outward, whereas positive
+        /// <c>WallOffset</c> shifts reveals inward into the wall (and negative moves them outward).
+        /// </summary>
+        internal static double ComputeRevitWallOffsetFt(bool isReveal, double offsetMm)
+        {
+            if (double.IsNaN(offsetMm) || double.IsInfinity(offsetMm))
+                return 0.0;
+            double offsetFt = offsetMm / ProfileWallHelper.MmPerFoot;
+            return isReveal ? -offsetFt : offsetFt;
+        }
+
+        /// <summary>
+        /// Guard preventing mutation of pre-existing native Revit sweep/reveal types.
+        /// Type parameters may only be edited when the type is an existing bimmux-owned type
+        /// or a freshly duplicated copy.
+        /// </summary>
+        internal static bool ShouldMutateSweepTypeParameters(bool matchedExistingOwnedType, bool duplicatedNewType)
+        {
+            return matchedExistingOwnedType || duplicatedNewType;
+        }
 
         internal static bool HasWallSweepsField(Dictionary<string, object> el)
         {
@@ -199,6 +224,26 @@ namespace Bimmux.RevitDaemon
                         Mid = c.Mid != null && c.Mid.Length >= 2 ? new[] { c.Mid[0], c.Mid[1] } : null,
                         End = new[] { c.End[0], c.End[1] }
                     });
+                }
+
+                // Stitch small endpoint gaps (<= MinSegmentLenMm) left behind if a sliver segment was collapsed.
+                for (int i = 0; i < raw.Count; i++)
+                {
+                    int next = (i + 1) % raw.Count;
+                    double gap = Dist2(raw[i].End, raw[next].Start);
+                    if (gap > 1e-6 && gap <= MinSegmentLenMm + 1e-6)
+                    {
+                        if (string.Equals(raw[i].Type, "line", StringComparison.OrdinalIgnoreCase))
+                        {
+                            raw[i].End[0] = raw[next].Start[0];
+                            raw[i].End[1] = raw[next].Start[1];
+                        }
+                        else if (string.Equals(raw[next].Type, "line", StringComparison.OrdinalIgnoreCase))
+                        {
+                            raw[next].Start[0] = raw[i].End[0];
+                            raw[next].Start[1] = raw[i].End[1];
+                        }
+                    }
                 }
             }
             else if (spec.ProfilePolygon != null && spec.ProfilePolygon.Count >= 3)
@@ -466,11 +511,11 @@ namespace Bimmux.RevitDaemon
                 var p = raw[i];
                 if (p == null || p.Length < 2)
                     continue;
-                if (clean.Count > 0 && Dist2(clean[clean.Count - 1], p) < 1e-3)
+                if (clean.Count > 0 && Dist2(clean[clean.Count - 1], p) < MinSegmentLenMm)
                     continue;
                 clean.Add(new[] { p[0], p[1] });
             }
-            if (clean.Count >= 2 && Dist2(clean[0], clean[clean.Count - 1]) < 1e-3)
+            while (clean.Count >= 2 && Dist2(clean[0], clean[clean.Count - 1]) < MinSegmentLenMm)
                 clean.RemoveAt(clean.Count - 1);
             return clean;
         }

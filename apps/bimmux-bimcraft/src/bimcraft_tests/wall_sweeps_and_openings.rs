@@ -281,3 +281,181 @@ fn arc247_profile_openings_rect_and_arched_read_and_write_roundtrip() {
         "arched opening tessellated cleanly to polyline vertices"
     );
 }
+
+#[test]
+fn arc246_write_wall_sweeps_from_meter_units_ir_does_not_rescale_mm_fields() {
+    let mut ir = json!({
+        "schema_version": "0.3",
+        "units": "m",
+        "source": { "id": "test:meter-sweeps" },
+        "elements": [
+            { "sync_key": "lvl/1", "kind": "level", "name": "Level 1", "elevation": 0.0 },
+            {
+                "sync_key": "wall/meter_facade",
+                "kind": "wall",
+                "level": "Level 1",
+                "type_name": "Wall_Facade_200",
+                "height": 3.0,
+                "curve": { "type": "line", "start": [0.0, 0.0, 0.0], "end": [6.0, 0.0, 0.0] },
+                "sweeps": [
+                    {
+                        "id": "sw-cornice-m",
+                        "kind": "sweep",
+                        "orientation": "horizontal",
+                        "side": "exterior",
+                        "elevation_mm": 2700.0,
+                        "offset_mm": 25.0,
+                        "start_mm": 500.0,
+                        "end_mm": 5500.0,
+                        "setback_mm": 50.0,
+                        "width_mm": 150.0,
+                        "height_mm": 200.0
+                    },
+                    {
+                        "id": "sw-pilaster-m",
+                        "kind": "sweep",
+                        "orientation": "vertical",
+                        "side": "interior",
+                        "distance_mm": 3000.0,
+                        "offset_mm": 10.0,
+                        "width_mm": 80.0,
+                        "height_mm": 150.0
+                    }
+                ]
+            }
+        ]
+    });
+    validate_and_enrich_ir(&mut ir).unwrap();
+
+    let res = convert_ir_to_bimc_project_with_diagnostics(&ir, None, None).unwrap();
+    let elems = res.project["elements"].as_object().unwrap();
+    let written_sweeps: Vec<&Value> = elems
+        .values()
+        .filter(|e| e["category"] == "wall_sweep")
+        .collect();
+    assert_eq!(written_sweeps.len(), 2);
+
+    let horiz = written_sweeps
+        .iter()
+        .find(|e| e["orientation"] == "horizontal")
+        .unwrap();
+    assert!((horiz["elevation"].as_f64().unwrap() - 2700.0).abs() < 1e-6);
+    assert!((horiz["offset"].as_f64().unwrap() - 25.0).abs() < 1e-6);
+    assert!((horiz["start_offset"].as_f64().unwrap() - 500.0).abs() < 1e-6);
+    assert!((horiz["end_offset"].as_f64().unwrap() - 5500.0).abs() < 1e-6);
+    assert!((horiz["setback"].as_f64().unwrap() - 50.0).abs() < 1e-6);
+
+    let vert = written_sweeps
+        .iter()
+        .find(|e| e["orientation"] == "vertical")
+        .unwrap();
+    assert!((vert["distance"].as_f64().unwrap() - 3000.0).abs() < 1e-6);
+    assert!((vert["elevation"].as_f64().unwrap() - 3000.0).abs() < 1e-6);
+    assert!((vert["offset"].as_f64().unwrap() - 10.0).abs() < 1e-6);
+}
+
+#[test]
+fn arc246_wall_type_integral_sweeps_roundtrip_without_base_and_deduplicate() {
+    let project = json!({
+        "uid": 24603,
+        "types": {
+            "wall": {
+                "Wall_Facade_200": {
+                    "thickness": 200.0,
+                    "sweeps": [
+                        {
+                            "guid": "wt-sweep-cornice",
+                            "name": "Sweep_Cornice",
+                            "orientation": "horizontal",
+                            "side": "exterior",
+                            "elevation": 2800.0,
+                            "width": 140.0,
+                            "height": 180.0
+                        }
+                    ],
+                    "reveals": [
+                        {
+                            "guid": "wt-reveal-band",
+                            "name": "Reveal_Band",
+                            "orientation": "horizontal",
+                            "side": "exterior",
+                            "elevation": 1200.0,
+                            "width": 30.0,
+                            "height": 50.0
+                        }
+                    ]
+                }
+            }
+        },
+        "library": {
+            "1": { "kind": "type:wall", "name": "Wall_Facade_200", "guid": "wt-facade" }
+        },
+        "elements": {
+            "10": { "guid": "lvl-1", "category": "level", "name": "Level 1", "elevation": 0.0 },
+            "11": {
+                "guid": "wall-a",
+                "category": "wall",
+                "type": "wt-facade",
+                "level": "lvl-1",
+                "start": [0.0, 0.0],
+                "end": [6000.0, 0.0],
+                "height": 3000.0,
+                "params": { "bimmux_sync_key": "wall/facade_a" }
+            },
+            "12": {
+                "guid": "wall-b",
+                "category": "wall",
+                "type": "wt-facade",
+                "level": "lvl-1",
+                "start": [6000.0, 0.0],
+                "end": [6000.0, 4000.0],
+                "height": 3000.0,
+                "params": { "bimmux_sync_key": "wall/facade_b" }
+            }
+        }
+    });
+
+    // 1. Read -> both walls carry the 2 integral wall-type sweeps/reveals
+    let mut ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+    validate_and_enrich_ir(&mut ir).unwrap();
+    for sk in ["wall/facade_a", "wall/facade_b"] {
+        let w = ir["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["sync_key"] == sk)
+            .unwrap();
+        assert_eq!(w["sweeps"].as_array().unwrap().len(), 2);
+    }
+
+    // 2. Fresh write WITHOUT --base -> persisted deduplicated onto types.wall["Wall_Facade_200"]
+    let write_res = convert_ir_to_bimc_project_with_diagnostics(&ir, None, None).unwrap();
+    let wt = &write_res.project["types"]["wall"]["Wall_Facade_200"];
+    assert_eq!(
+        wt["sweeps"].as_array().unwrap().len(),
+        1,
+        "integral sweep must be persisted once on wall type, not dropped or duplicated"
+    );
+    assert_eq!(
+        wt["reveals"].as_array().unwrap().len(),
+        1,
+        "integral reveal must be persisted once on wall type, not dropped or duplicated"
+    );
+
+    // 3. Re-read -> both walls still have both integral sweeps/reveals
+    let mut ir2 =
+        convert_bimc_project(&write_res.project, None, None, "internal", None, false).unwrap();
+    validate_and_enrich_ir(&mut ir2).unwrap();
+    for sk in ["wall/facade_a", "wall/facade_b"] {
+        let w = ir2["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["sync_key"] == sk)
+            .unwrap();
+        let sws = w["sweeps"].as_array().unwrap();
+        assert_eq!(sws.len(), 2);
+        assert!(sws.iter().any(|s| s["kind"] == "sweep" && s["elevation_mm"] == 2800.0));
+        assert!(sws.iter().any(|s| s["kind"] == "reveal" && s["elevation_mm"] == 1200.0));
+    }
+}

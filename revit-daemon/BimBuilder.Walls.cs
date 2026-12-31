@@ -887,7 +887,7 @@ namespace Bimmux.RevitDaemon
                         WallSide = spec.IsInterior ? WallSide.Interior : WallSide.Exterior,
                         Distance = spec.ElevationFt,
                         DistanceMeasuredFrom = DistanceMeasuredFrom.Base,
-                        WallOffset = spec.OffsetFt,
+                        WallOffset = spec.RevitWallOffsetFt,
                         DefaultSetback = spec.SetbackFt,
                         IsCutByInserts = spec.Cuttable,
                         CutsWall = spec.CutsWall
@@ -1091,56 +1091,67 @@ namespace Bimmux.RevitDaemon
             string desiredTypeName = WallSweepHelper.BuildSweepTypeName(spec.Name, spec.IsReveal, profileSig, spec.MaterialName);
             ElementType targetType = allTypes.FirstOrDefault(t =>
                 string.Equals(t.Name, desiredTypeName, StringComparison.OrdinalIgnoreCase));
+            bool matchedExistingOwned = targetType != null;
+            bool duplicatedNew = false;
 
-            if (targetType == null && (profileSym != null || (matId != null && matId != ElementId.InvalidElementId)))
+            if (targetType == null)
             {
                 try
                 {
                     targetType = allTypes[0].Duplicate(desiredTypeName);
+                    duplicatedNew = targetType != null;
                 }
-                catch
+                catch (Exception ex)
                 {
                     targetType = allTypes[0];
+                    b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["source"] = "wall_sweep",
+                        ["severity"] = "warning",
+                        ["code"] = "WALL_SWEEP_TYPE_DUPLICATE_FAILED",
+                        ["sync_key"] = syncKey,
+                        ["sweep_id"] = spec.Id,
+                        ["message"] = $"Failed duplicating WallSweep/Reveal type '{desiredTypeName}' on wall '{syncKey}' ({ex.Message}); reusing native type '{allTypes[0].Name}' without modifying its parameters."
+                    });
                 }
-            }
-            else if (targetType == null)
-            {
-                targetType = allTypes[0];
             }
 
-            if (profileSym != null)
+            if (WallSweepHelper.ShouldMutateSweepTypeParameters(matchedExistingOwned, duplicatedNew))
             {
-                var profParam = targetType.get_Parameter(spec.IsReveal
-                    ? BuiltInParameter.REVEAL_PROFILE_PARAM
-                    : BuiltInParameter.WALL_SWEEP_PROFILE_PARAM)
-                    ?? targetType.get_Parameter(BuiltInParameter.WALL_SWEEP_PROFILE_PARAM);
-                if (profParam != null && !profParam.IsReadOnly)
+                if (profileSym != null)
                 {
-                    try { profParam.Set(profileSym.Id); } catch { }
+                    var profParam = targetType.get_Parameter(spec.IsReveal
+                        ? BuiltInParameter.REVEAL_PROFILE_PARAM
+                        : BuiltInParameter.WALL_SWEEP_PROFILE_PARAM)
+                        ?? targetType.get_Parameter(BuiltInParameter.WALL_SWEEP_PROFILE_PARAM);
+                    if (profParam != null && !profParam.IsReadOnly)
+                    {
+                        try { profParam.Set(profileSym.Id); } catch { }
+                    }
                 }
-            }
-            if (matId != null && matId != ElementId.InvalidElementId)
-            {
-                var matParam = targetType.get_Parameter(BuiltInParameter.MATERIAL_ID_PARAM);
-                if (matParam != null && !matParam.IsReadOnly)
+                if (matId != null && matId != ElementId.InvalidElementId)
                 {
-                    try { matParam.Set(matId); } catch { }
+                    var matParam = targetType.get_Parameter(BuiltInParameter.MATERIAL_ID_PARAM);
+                    if (matParam != null && !matParam.IsReadOnly)
+                    {
+                        try { matParam.Set(matId); } catch { }
+                    }
                 }
-            }
-            var sbParam = targetType.get_Parameter(BuiltInParameter.WALL_SWEEP_DEFAULT_SETBACK_PARAM);
-            if (sbParam != null && !sbParam.IsReadOnly)
-            {
-                try { sbParam.Set(spec.SetbackFt); } catch { }
-            }
-            var cutsParam = targetType.get_Parameter(BuiltInParameter.WALL_SWEEP_CUTS_WALL_PARAM);
-            if (cutsParam != null && !cutsParam.IsReadOnly)
-            {
-                try { cutsParam.Set(spec.CutsWall ? 1 : 0); } catch { }
-            }
-            var cutByParam = targetType.get_Parameter(BuiltInParameter.WALL_SWEEP_CUT_BY_INSERTS_PARAM);
-            if (cutByParam != null && !cutByParam.IsReadOnly)
-            {
-                try { cutByParam.Set(spec.Cuttable ? 1 : 0); } catch { }
+                var sbParam = targetType.get_Parameter(BuiltInParameter.WALL_SWEEP_DEFAULT_SETBACK_PARAM);
+                if (sbParam != null && !sbParam.IsReadOnly)
+                {
+                    try { sbParam.Set(spec.SetbackFt); } catch { }
+                }
+                var cutsParam = targetType.get_Parameter(BuiltInParameter.WALL_SWEEP_CUTS_WALL_PARAM);
+                if (cutsParam != null && !cutsParam.IsReadOnly)
+                {
+                    try { cutsParam.Set(spec.CutsWall ? 1 : 0); } catch { }
+                }
+                var cutByParam = targetType.get_Parameter(BuiltInParameter.WALL_SWEEP_CUT_BY_INSERTS_PARAM);
+                if (cutByParam != null && !cutByParam.IsReadOnly)
+                {
+                    try { cutByParam.Set(spec.Cuttable ? 1 : 0); } catch { }
+                }
             }
 
             return targetType.Id;

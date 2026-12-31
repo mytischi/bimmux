@@ -833,8 +833,59 @@ pub(super) fn handle_standalone_wall_sweep_element(
     }
 }
 
-/// Write IR `wall.sweeps` back into a BIMCraft project (preserving embedded vs standalone origin,
-/// defaulting fresh sweeps to standalone `wall_sweep`/`wall_reveal` elements hosted on the wall).
+fn read_sweep_dim_mm(
+    obj: &Map<String, Value>,
+    mm_key: &str,
+    unit_key: &str,
+    unit_scale: f64,
+) -> Option<f64> {
+    if let Some(v) = obj.get(mm_key).and_then(Value::as_f64).filter(|n| n.is_finite()) {
+        return Some(v);
+    }
+    obj.get(unit_key)
+        .and_then(Value::as_f64)
+        .filter(|n| n.is_finite())
+        .map(|v| v * unit_scale)
+}
+
+fn wall_type_bucket_contains_sweep(arr: &[Value], rec: &Map<String, Value>) -> bool {
+    let rec_guid = rec.get("guid").and_then(Value::as_str).filter(|s| !s.is_empty());
+    let rec_kind = rec.get("kind").and_then(Value::as_str).unwrap_or("sweep");
+    let rec_orient = rec.get("orientation").and_then(Value::as_str).unwrap_or("horizontal");
+    let rec_side = rec.get("side").and_then(Value::as_str).unwrap_or("exterior");
+    let rec_elev = rec.get("elevation").and_then(Value::as_f64).unwrap_or(0.0);
+    let rec_off = rec.get("offset").and_then(Value::as_f64).unwrap_or(0.0);
+    let rec_prof = rec.get("profile");
+
+    for item in arr {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        if let Some(rg) = rec_guid {
+            if obj.get("guid").and_then(Value::as_str) == Some(rg) {
+                return true;
+            }
+        }
+        let kind = obj.get("kind").and_then(Value::as_str).unwrap_or(rec_kind);
+        let orient = obj.get("orientation").and_then(Value::as_str).unwrap_or("horizontal");
+        let side = obj.get("side").and_then(Value::as_str).unwrap_or("exterior");
+        let elev = obj.get("elevation").and_then(Value::as_f64).unwrap_or(0.0);
+        let off = obj.get("offset").and_then(Value::as_f64).unwrap_or(0.0);
+        if kind.eq_ignore_ascii_case(rec_kind)
+            && orient.eq_ignore_ascii_case(rec_orient)
+            && side.eq_ignore_ascii_case(rec_side)
+            && (elev - rec_elev).abs() < 1e-3
+            && (off - rec_off).abs() < 1e-3
+            && obj.get("profile") == rec_prof
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Write IR `wall.sweeps` back into a BIMCraft project (preserving `wall_type`, `embedded`, and
+/// `standalone` origins; defaulting fresh sweeps to standalone `wall_sweep`/`wall_reveal` elements).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn write_ir_wall_sweeps_to_bimc(
     project: &mut Map<String, Value>,
@@ -842,6 +893,7 @@ pub(super) fn write_ir_wall_sweeps_to_bimc(
     wall_rec: &mut Map<String, Value>,
     wall_guid: &str,
     wall_sk: &str,
+    wall_type_name: &str,
     el: &Value,
     unit_scale: f64,
     existing_id_by_guid: &HashMap<String, String>,
@@ -877,9 +929,6 @@ pub(super) fn write_ir_wall_sweeps_to_bimc(
             .and_then(|x| x.get("bimcraft_origin"))
             .and_then(Value::as_str)
             .unwrap_or("standalone");
-        if origin == "wall_type" {
-            continue;
-        }
 
         let kind_str = sw_obj
             .get("kind")
@@ -898,19 +947,12 @@ pub(super) fn write_ir_wall_sweeps_to_bimc(
             .get("side")
             .and_then(Value::as_str)
             .unwrap_or("exterior");
-        let elevation = sw_obj
-            .get("elevation_mm")
-            .or_else(|| sw_obj.get("distance_mm"))
-            .and_then(Value::as_f64)
-            .filter(|v| v.is_finite())
-            .map(|v| v * unit_scale)
+        // All `*_mm` fields are already in millimeters regardless of scene `units`;
+        // only apply `unit_scale` to unitless aliases.
+        let elevation = read_sweep_dim_mm(sw_obj, "elevation_mm", "elevation", unit_scale)
+            .or_else(|| read_sweep_dim_mm(sw_obj, "distance_mm", "distance", unit_scale))
             .unwrap_or(0.0);
-        let offset = sw_obj
-            .get("offset_mm")
-            .and_then(Value::as_f64)
-            .filter(|v| v.is_finite())
-            .map(|v| v * unit_scale)
-            .unwrap_or(0.0);
+        let offset = read_sweep_dim_mm(sw_obj, "offset_mm", "offset", unit_scale).unwrap_or(0.0);
 
         let profile_val = if let Some(curves) = sw_obj
             .get("profile_curves")
@@ -967,36 +1009,22 @@ pub(super) fn write_ir_wall_sweeps_to_bimc(
         rec.insert("orientation".to_string(), json!(orientation));
         rec.insert("side".to_string(), json!(side));
         rec.insert("elevation".to_string(), json!(round3(elevation)));
-        if let Some(dist) = sw_obj
-            .get("distance_mm")
-            .and_then(Value::as_f64)
-            .filter(|v| v.is_finite())
-        {
-            rec.insert("distance".to_string(), json!(round3(dist * unit_scale)));
+        if let Some(dist) = read_sweep_dim_mm(sw_obj, "distance_mm", "distance", unit_scale) {
+            rec.insert("distance".to_string(), json!(round3(dist)));
         }
         if offset.abs() > 1e-6 {
             rec.insert("offset".to_string(), json!(round3(offset)));
         }
-        if let Some(s) = sw_obj
-            .get("start_mm")
-            .and_then(Value::as_f64)
-            .filter(|v| v.is_finite())
-        {
-            rec.insert("start_offset".to_string(), json!(round3(s * unit_scale)));
+        if let Some(s) = read_sweep_dim_mm(sw_obj, "start_mm", "start_offset", unit_scale) {
+            rec.insert("start_offset".to_string(), json!(round3(s)));
         }
-        if let Some(e) = sw_obj
-            .get("end_mm")
-            .and_then(Value::as_f64)
-            .filter(|v| v.is_finite())
-        {
-            rec.insert("end_offset".to_string(), json!(round3(e * unit_scale)));
+        if let Some(e) = read_sweep_dim_mm(sw_obj, "end_mm", "end_offset", unit_scale) {
+            rec.insert("end_offset".to_string(), json!(round3(e)));
         }
-        if let Some(sb) = sw_obj
-            .get("setback_mm")
-            .and_then(Value::as_f64)
-            .filter(|v| v.is_finite() && v.abs() > 1e-6)
+        if let Some(sb) = read_sweep_dim_mm(sw_obj, "setback_mm", "setback", unit_scale)
+            .filter(|v| v.abs() > 1e-6)
         {
-            rec.insert("setback".to_string(), json!(round3(sb * unit_scale)));
+            rec.insert("setback".to_string(), json!(round3(sb)));
         }
         if let Some(cw) = sw_obj.get("cuts_wall").and_then(Value::as_bool) {
             rec.insert("cuts_wall".to_string(), json!(cw));
@@ -1020,7 +1048,31 @@ pub(super) fn write_ir_wall_sweeps_to_bimc(
         }
         rec.insert("profile".to_string(), profile_val);
 
-        if origin == "embedded" {
+        if origin == "wall_type" {
+            if let Some(g) = sw_obj
+                .get("extensions")
+                .and_then(|x| x.get("bimcraft_guid"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                rec.insert("guid".to_string(), json!(g));
+            }
+            let bucket = if is_reveal { "reveals" } else { "sweeps" };
+            let wall_types = object_mut(object_mut(&mut *project, "types"), "wall");
+            let wt_entry = wall_types
+                .entry(wall_type_name.to_string())
+                .or_insert_with(|| Value::Object(Map::new()));
+            if let Some(wt_obj) = wt_entry.as_object_mut() {
+                let arr_val = wt_obj
+                    .entry(bucket.to_string())
+                    .or_insert_with(|| Value::Array(Vec::new()));
+                if let Some(arr) = arr_val.as_array_mut() {
+                    if !wall_type_bucket_contains_sweep(arr, &rec) {
+                        arr.push(Value::Object(rec));
+                    }
+                }
+            }
+        } else if origin == "embedded" {
             if is_reveal {
                 embedded_reveals.push(Value::Object(rec));
             } else {
