@@ -1,0 +1,153 @@
+{
+  "adapters/sketchup/skp_capi.py": {
+    "max_total_lines": 1509
+  },
+  "apps/bimmux-bimcraft/src/drawings/mod.rs": {
+    "max_prod_lines": 1626
+  },
+  "apps/bimmux-bimcraft/src/drawings/sheets.rs": {
+    "max_prod_lines": 2744,
+    "max_total_lines": 2744
+  },
+  "apps/bimmux-bimcraft/src/drawings/views.rs": {
+    "max_prod_lines": 2947,
+    "max_total_lines": 2947
+  },
+  "apps/bimmux-bimcraft/src/ramps.rs": {
+    "max_prod_lines": 2600,
+    "max_total_lines": 2757
+  },
+  "apps/bimmux-bimcraft/src/verify.rs": {
+    "max_prod_lines": 2103,
+    "max_total_lines": 2554
+  },
+  "cli/src/cmd_compare.rs": {
+    "max_prod_lines": 2252,
+    "max_total_lines": 3426
+  },
+  "cli/src/cmd_mcp.rs": {
+    "max_prod_lines": 1792,
+    "max_total_lines": 2564
+  },
+  "cli/src/update.rs": {
+    "max_prod_lines": 1658
+  },
+  "cockpit/src-tauri/src/scene_enrich.rs": {
+    "max_prod_lines": 1567
+  },
+  "cockpit/src-tauri/src/server.rs": {
+    "max_prod_lines": 1509
+  },
+  "cockpit/src/App.tsx": {
+    "max_total_lines": 2454
+  },
+  "cockpit/src/components/ChecksAndRevitPanel.tsx": {
+    "max_total_lines": 954
+  },
+  "cockpit/src/components/MetricsPanel.tsx": {
+    "max_total_lines": 1554
+  },
+  "cockpit/src/components/PropertiesPanel.tsx": {
+    "max_total_lines": 1510
+  },
+  "cockpit/src/components/ViewportHost.tsx": {
+    "max_total_lines": 919
+  },
+  "cockpit/src/i18n.ts": {
+    "max_total_lines": 1439
+  },
+  "crates/bimmux-audit/src/elevation.rs": {
+    "max_prod_lines": 1610
+  },
+  "crates/bimmux-geom/src/bpv1.rs": {
+    "max_prod_lines": 1661
+  },
+  "crates/bimmux-geom/src/railings.rs": {
+    "max_prod_lines": 2894,
+    "max_total_lines": 3189
+  },
+  "crates/bimmux-geom/src/scene.rs": {
+    "max_prod_lines": 1974
+  },
+  "crates/bimmux-geom/src/v03.rs": {
+    "max_prod_lines": 2562,
+    "max_total_lines": 3454
+  },
+  "crates/bimmux-import/src/ifc.rs": {
+    "max_prod_lines": 2622,
+    "max_total_lines": 3495
+  },
+  "crates/bimmux-ir/src/drawing.rs": {
+    "max_prod_lines": 1842
+  },
+  "crates/bimmux-viewer/src/lib.rs": {
+    "max_prod_lines": 2176,
+    "max_total_lines": 3040
+  },
+  "crates/bimmux-workspace/src/family_map.rs": {
+    "max_prod_lines": 1672
+  },
+  "crates/bimmux-workspace/src/zones.rs": {
+    "max_prod_lines": 1678
+  },
+  "extras/agr/bimmux_agr.py": {
+    "max_total_lines": 2268
+  },
+  "revit-daemon/BaselineDiffHelper.cs": {
+    "max_total_lines": 2038
+  },
+  "revit-daemon/BimBuilder.Annotations.cs": {
+    "max_total_lines": 1797
+  },
+  "revit-daemon/BimBuilder.AssociativeAnnotations.cs": {
+    "max_total_lines": 1728
+  },
+  "revit-daemon/BimBuilder.Curtain.cs": {
+    "max_total_lines": 3226
+  },
+  "revit-daemon/BimBuilder.Families.Tier2.cs": {
+    "max_total_lines": 1894
+  },
+  "revit-daemon/BimBuilder.Families.cs": {
+    "max_total_lines": 2596
+  },
+  "revit-daemon/BimBuilder.Mep.cs": {
+    "max_total_lines": 1543
+  },
+  "revit-daemon/BimBuilder.RailingTypes.cs": {
+    "max_total_lines": 3065
+  },
+  "revit-daemon/BimBuilder.SharedParams.cs": {
+    "max_total_lines": 2096
+  },
+  "revit-daemon/BimBuilder.Structure.cs": {
+    "max_total_lines": 1832
+  },
+  "revit-daemon/BimBuilder.Views.cs": {
+    "max_total_lines": 2305
+  },
+  "revit-daemon/BimBuilder.cs": {
+    "max_total_lines": 2693
+  },
+  "revit-daemon/CurtainTypeDiffHelper.cs": {
+    "max_total_lines": 2815
+  },
+  "revit-daemon/DimensionReferenceResolver.cs": {
+    "max_total_lines": 1841
+  },
+  "revit-daemon/DrawingQa.cs": {
+    "max_total_lines": 2012
+  },
+  "revit-daemon/SyncEngine.Drawings.cs": {
+    "max_total_lines": 3370
+  },
+  "revit-daemon/SyncEngine.Pull.cs": {
+    "max_total_lines": 3390
+  },
+  "revit-daemon/ViewCapturer.cs": {
+    "max_total_lines": 1725
+  },
+  "ui/webgpu/src/bridge.ts": {
+    "max_total_lines": 1955
+  }
+}
