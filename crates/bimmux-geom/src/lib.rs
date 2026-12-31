@@ -10,6 +10,7 @@ pub mod primitives;
 pub mod property_line;
 pub mod railings;
 pub mod roof;
+pub mod roof_extrusion;
 pub mod room_separator;
 pub mod scene;
 pub mod section;
@@ -64,6 +65,9 @@ pub use property_line::{
 pub use roof::{
     build_pitched_roof_mesh, build_roof_mesh_from_ir, extract_roof_boundary_and_slopes,
     roof_has_positive_slope, summarize_roof_geom, RoofEdgeSlope, RoofGeomSummary,
+};
+pub use roof_extrusion::{
+    build_extrusion_roof_mesh_from_ir, roof_has_extrusion, summarize_extrusion_roof_geom,
 };
 pub use room_separator::{
     build_room_separator_mesh, room_separator_centerline_segments_mm, room_separator_height_mm,

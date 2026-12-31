@@ -3,7 +3,7 @@ use super::helpers::{
     get_point2, polygon_to_curve_loop, resolve_bimc_height, LevelInfo,
 };
 use super::read::{ReadCtx, ReadElem};
-use super::read_post::attach_bimcraft_params;
+use super::read_post::{attach_bimcraft_params, SkippedBimcElement};
 use super::rooms_stairs::{
     bimc_pts2_to_curve_loop, compute_room_boundary_polygon, extract_bimc_stair_flights,
     extract_points2_mm, polygon_area_xy_mm2, room_polygon_to_curve_loop,
@@ -42,6 +42,8 @@ pub(super) fn convert_spatial_element(ctx: &mut ReadCtx<'_>, elem: ReadElem<'_>)
         skipped_non_model,
         skipped_nested_elements,
         skipped_unsupported_3d,
+        skipped_elements,
+        intentionally_consumed,
         unenclosed_rooms,
         unenclosed_areas,
         ..
@@ -1134,7 +1136,9 @@ pub(super) fn convert_spatial_element(ctx: &mut ReadCtx<'_>, elem: ReadElem<'_>)
                 }
             }
             // Shafts are applied directly as boolean cuts to crossed floors/ceilings/roofs/toposolids.
-            "shaft" => {}
+            "shaft" => {
+                *intentionally_consumed = true;
+            }
             // Deliberately skip Element::Nested (avoid 2x schedule double-counting in Revit)
             // and 2D view/sheet/annotation objects (authored natively in Revit/bimplot).
             "nested" => {
@@ -1178,6 +1182,12 @@ pub(super) fn convert_spatial_element(ctx: &mut ReadCtx<'_>, elem: ReadElem<'_>)
                     .entry(cat_label.to_string())
                     .or_default()
                     .push((*id_str).clone());
+                skipped_elements.push(SkippedBimcElement {
+                    bimcraft_id: (*id_str).clone(),
+                    kind: cat_label.to_string(),
+                    sync_key: rt_sync_key,
+                    reason: format!("unsupported 3D BIMCraft category '{cat_label}'"),
+                });
             }
         }
 }

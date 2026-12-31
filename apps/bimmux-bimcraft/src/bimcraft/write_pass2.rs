@@ -1,5 +1,5 @@
 use super::helpers::{apply_ir_room_bounding_to_bimc, curve_loop_to_pts2, read_point3_mm};
-use super::roofs::apply_ir_roof_slopes_to_bimc_rec;
+use super::roofs::{apply_ir_roof_extrusion_to_bimc_rec, apply_ir_roof_slopes_to_bimc_rec};
 use super::rooms_stairs::{extract_points2_mm, polygon_area_xy_mm2, signed_area_xy};
 use super::wall_profile::{
     base_profile_incompatibility_reason, convert_ir_wall_profile_to_bimc,
@@ -461,6 +461,77 @@ pub(super) fn run_pass2(ctx: &mut WriteCtx<'_>) {
                 }
             }
             "floor" | "roof" | "ceiling" => {
+                // ARC-250: Extrusion roof write/round-trip (no `boundary` required).
+                if kind == "roof" && el.get("extrusion").is_some_and(Value::is_object) {
+                    let (lvl_guid, _) =
+                        resolve_level(level_guid_by_name, el.get("level").and_then(Value::as_str));
+                    let type_name = el
+                        .get("type_name")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("Generic - 300mm");
+                    ensure_bimc_surface_type(
+                        &mut *project,
+                        "roof",
+                        type_name,
+                        el,
+                        unit_scale,
+                        ir_elem_thickness_by_type,
+                        ir_sys_type_thickness,
+                        base_type_thickness,
+                        &mut *fallback_warned_types,
+                        &mut *diagnostics,
+                    );
+                    let lib = object_mut(&mut *project, "library");
+                    let type_guid = ensure_library_entry(lib, &mut *next_id, "type:roof", type_name);
+                    let (id_str, guid, is_upd) = resolve_or_alloc_bimc_slot(
+                        &mut *project,
+                        &mut *next_id,
+                        sk,
+                        el,
+                        existing_id_by_sync_key,
+                        existing_id_by_guid,
+                        "roof",
+                    );
+                    let mut rec = project
+                        .get("elements")
+                        .and_then(Value::as_object)
+                        .and_then(|m| m.get(&id_str))
+                        .and_then(Value::as_object)
+                        .cloned()
+                        .unwrap_or_default();
+                    if let Err(reason) = apply_ir_roof_extrusion_to_bimc_rec(&mut rec, el, unit_scale) {
+                        diagnostics.push(json!({
+                            "filter": "bimmux-bimcraft",
+                            "level": "warn",
+                            "code": "BIMCRAFT_ROOF_EXTRUSION_WRITE_SKIPPED",
+                            "message": format!(
+                                "Extrusion roof '{}' could not be written to BIMCraft: {}.",
+                                sk, reason
+                            ),
+                            "metrics": { "kind": "roof", "sync_key": sk, "reason": reason }
+                        }));
+                        continue;
+                    }
+                    rec.insert("guid".to_string(), json!(guid));
+                    rec.insert("category".to_string(), json!("roof"));
+                    rec.insert("type".to_string(), json!(type_guid));
+                    rec.insert("level".to_string(), json!(lvl_guid));
+                    if let Some(off) = el.get("offset").and_then(Value::as_f64) {
+                        rec.insert("offset".to_string(), json!(off * unit_scale));
+                    }
+                    apply_ir_room_bounding_to_bimc(&mut rec, el);
+                    stamp_bimc_roundtrip_params(&mut rec, sk, revit_uid, el.get("parameters"));
+                    host_guid_by_sync_key.insert(sk.to_string(), guid);
+                    written_elem_id_by_ir_idx.insert(ir_idx, id_str.clone());
+                    object_mut(&mut *project, "elements").insert(id_str, Value::Object(rec));
+                    *written_count += 1;
+                    if is_upd {
+                        *updated_count += 1;
+                    }
+                    continue;
+                }
+
                 let pts = curve_loop_to_pts2(el.get("boundary"), unit_scale);
                 if pts.len() < 3 {
                     continue;

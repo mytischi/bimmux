@@ -422,15 +422,24 @@ fn preflight_validate_element(idx: usize, sync_key: &str, kind: &str, el: &Map<S
             validate_curve(&format!("{}.curve", base_path), sync_key, c, to_mm)?;
         }
         "floor" | "roof" | "ceiling" | "toposolid" | "opening" => {
-            let bnd = el.get("boundary").and_then(Value::as_array).ok_or_else(|| {
-                CliError::validation(
-                    "INVALID_GEOMETRY",
-                    format!("{} '{}' requires a closed 'boundary' curve loop.", kind, sync_key),
-                    "Add 'boundary': [ {type:'line', start:..., end:...}, ... ] forming a closed loop.",
-                    Some(json!({ "path": format!("{}.boundary", base_path), "sync_key": sync_key })),
-                )
-            })?;
-            validate_curve_loop(&format!("{}.boundary", base_path), sync_key, bnd, to_mm)?;
+            if kind == "roof" && el.get("extrusion").is_some_and(Value::is_object) {
+                validate_roof_extrusion(
+                    &format!("{}.extrusion", base_path),
+                    sync_key,
+                    &el["extrusion"],
+                    to_mm,
+                )?;
+            } else {
+                let bnd = el.get("boundary").and_then(Value::as_array).ok_or_else(|| {
+                    CliError::validation(
+                        "INVALID_GEOMETRY",
+                        format!("{} '{}' requires a closed 'boundary' curve loop.", kind, sync_key),
+                        "Add 'boundary': [ {type:'line', start:..., end:...}, ... ] forming a closed loop.",
+                        Some(json!({ "path": format!("{}.boundary", base_path), "sync_key": sync_key })),
+                    )
+                })?;
+                validate_curve_loop(&format!("{}.boundary", base_path), sync_key, bnd, to_mm)?;
+            }
         }
         "property_line" => {
             let path = format!("{}.boundary", base_path);
@@ -962,6 +971,134 @@ fn validate_curve_loop(path: &str, sync_key: &str, segs: &[Value], to_mm: f64) -
                         "sync_key": sync_key,
                         "segment_a": i,
                         "segment_b": next,
+                        "gap_mm": (gap_mm * 10.0).round() / 10.0
+                    })),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_roof_extrusion(
+    path: &str,
+    sync_key: &str,
+    ext: &Value,
+    to_mm: f64,
+) -> Result<(), CliError> {
+    let obj = ext.as_object().ok_or_else(|| {
+        CliError::validation(
+            "INVALID_GEOMETRY",
+            format!("Roof '{}' 'extrusion' must be an object.", sync_key),
+            "Provide { origin, normal, extrusion_start, extrusion_end, profile: [...] }.",
+            Some(json!({ "path": path, "sync_key": sync_key })),
+        )
+    })?;
+    if parse_pt3(obj.get("origin")).is_none() {
+        return Err(CliError::validation(
+            "INVALID_GEOMETRY",
+            format!("Roof '{}' extrusion at {} requires a 3D 'origin' point.", sync_key, path),
+            "Provide 'origin': [x, y, z].",
+            Some(json!({ "path": format!("{}.origin", path), "sync_key": sync_key })),
+        ));
+    }
+    let Some(normal) = parse_pt3(obj.get("normal")) else {
+        return Err(CliError::validation(
+            "INVALID_GEOMETRY",
+            format!("Roof '{}' extrusion at {} requires a 3D 'normal' vector.", sync_key, path),
+            "Provide unit 'normal': [nx, ny, nz].",
+            Some(json!({ "path": format!("{}.normal", path), "sync_key": sync_key })),
+        ));
+    };
+    let nlen = (normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2]).sqrt();
+    if !nlen.is_finite() || nlen < 1e-6 {
+        return Err(CliError::validation(
+            "INVALID_GEOMETRY",
+            format!("Roof '{}' extrusion at {} has a zero-length 'normal'.", sync_key, path),
+            "Provide a non-zero unit extrusion direction vector.",
+            Some(json!({ "path": format!("{}.normal", path), "sync_key": sync_key })),
+        ));
+    }
+    let start = obj
+        .get("extrusion_start")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite())
+        .ok_or_else(|| {
+            CliError::validation(
+                "INVALID_GEOMETRY",
+                format!("Roof '{}' extrusion at {} requires numeric 'extrusion_start'.", sync_key, path),
+                "Provide numeric 'extrusion_start' in document units.",
+                Some(json!({ "path": format!("{}.extrusion_start", path), "sync_key": sync_key })),
+            )
+        })?;
+    let end = obj
+        .get("extrusion_end")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite())
+        .ok_or_else(|| {
+            CliError::validation(
+                "INVALID_GEOMETRY",
+                format!("Roof '{}' extrusion at {} requires numeric 'extrusion_end'.", sync_key, path),
+                "Provide numeric 'extrusion_end' in document units.",
+                Some(json!({ "path": format!("{}.extrusion_end", path), "sync_key": sync_key })),
+            )
+        })?;
+    if (end - start).abs() * to_mm < 1.0 {
+        return Err(CliError::validation(
+            "INVALID_GEOMETRY",
+            format!(
+                "Roof '{}' extrusion at {} has near-zero depth ({:.3} mm).",
+                sync_key,
+                path,
+                (end - start).abs() * to_mm
+            ),
+            "Ensure |extrusion_end - extrusion_start| >= 1.0 mm.",
+            Some(json!({ "path": path, "sync_key": sync_key })),
+        ));
+    }
+    let segs = obj
+        .get("profile")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty())
+        .ok_or_else(|| {
+            CliError::validation(
+                "INVALID_GEOMETRY",
+                format!("Roof '{}' extrusion at {} requires a non-empty 'profile' curve array.", sync_key, path),
+                "Provide 'profile': [ {type:'line'|'arc', ...}, ... ].",
+                Some(json!({ "path": format!("{}.profile", path), "sync_key": sync_key })),
+            )
+        })?;
+    let mut endpoints = Vec::with_capacity(segs.len());
+    for (i, seg) in segs.iter().enumerate() {
+        let c = seg.as_object().ok_or_else(|| {
+            CliError::validation(
+                "INVALID_GEOMETRY",
+                format!("Extrusion profile curve {}.profile[{}] must be an object.", path, i),
+                "Expected {type:'line'|'arc'|'nurbs', ...}.",
+                Some(json!({ "path": format!("{}.profile[{}]", path, i), "sync_key": sync_key })),
+            )
+        })?;
+        validate_curve(&format!("{}.profile[{}]", path, i), sync_key, c, to_mm)?;
+        if let Some(ep) = curve_endpoints(c) {
+            endpoints.push(ep);
+        }
+    }
+    if endpoints.len() == segs.len() && endpoints.len() >= 2 {
+        for i in 0..(endpoints.len() - 1) {
+            let gap_mm = dist3(endpoints[i].1, endpoints[i + 1].0) * to_mm;
+            if gap_mm > 5.0 {
+                return Err(CliError::validation(
+                    "INVALID_GEOMETRY",
+                    format!(
+                        "Roof '{}' extrusion profile at {}.profile has a {:.1} mm gap between segment {} and segment {}.",
+                        sync_key, path, gap_mm, i, i + 1
+                    ),
+                    "Connect consecutive extrusion profile curves head-to-tail within 5 mm.",
+                    Some(json!({
+                        "path": format!("{}.profile", path),
+                        "sync_key": sync_key,
+                        "segment_a": i,
+                        "segment_b": i + 1,
                         "gap_mm": (gap_mm * 10.0).round() / 10.0
                     })),
                 ));
