@@ -793,7 +793,8 @@ pub(super) fn collect_bimc_wall_sweeps_for_wall(
 }
 
 /// Handle a standalone `wall_sweep` / `wall_reveal` element encountered during the element loop:
-/// if its host wall exists, it was already attached to that wall; otherwise emit a structured warning.
+/// if its host wall exists, it was already attached to that wall (returns `None`);
+/// otherwise emits a structured warning and returns `Some(reason)` for explicit skipped reporting.
 pub(super) fn handle_standalone_wall_sweep_element(
     root: &Map<String, Value>,
     id_str: &str,
@@ -801,7 +802,7 @@ pub(super) fn handle_standalone_wall_sweep_element(
     guid: &str,
     walls_by_guid: &HashMap<String, WallInfo>,
     diagnostics_out: &mut Vec<Value>,
-) {
+) -> Option<String> {
     let host = el
         .get("host")
         .or_else(|| el.get("wall"))
@@ -823,14 +824,11 @@ pub(super) fn handle_standalone_wall_sweep_element(
 
     if !host_exists {
         let sweep_id = if !guid.is_empty() { guid } else { id_str };
-        push_sweep_warning(
-            diagnostics_out,
-            None,
-            id_str,
-            sweep_id,
-            &format!("host wall '{}' was not found", host),
-        );
+        let reason = format!("host wall '{}' was not found", host);
+        push_sweep_warning(diagnostics_out, None, id_str, sweep_id, &reason);
+        return Some(reason);
     }
+    None
 }
 
 fn read_sweep_dim_mm(
