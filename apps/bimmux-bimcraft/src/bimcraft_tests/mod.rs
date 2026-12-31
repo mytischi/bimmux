@@ -7,6 +7,7 @@ mod families_write_sketch;
 mod openings_doors_windows;
 mod roofs_and_write_base;
 mod stairs_ramps_railings;
+mod wall_sweeps_and_openings;
 mod walls_and_profiles;
 
 fn signed_mesh_volume(mesh: &Value) -> f64 {

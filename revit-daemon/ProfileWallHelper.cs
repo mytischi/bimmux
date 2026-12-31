@@ -175,6 +175,45 @@ namespace Bimmux.RevitDaemon
     }
 
     /// <summary>
+    /// Lateral normal drift and exact XY compensation vector for non-centerline profiled walls after
+    /// <c>Wall.Create(doc, profile, ...)</c> + <c>Flip()</c> (ARC-253).
+    /// </summary>
+    internal readonly struct ProfileWallLateralCompensationResult
+    {
+        public bool NeedsTranslation { get; }
+        public double LateralDriftMm { get; }
+        public double DeltaXMm { get; }
+        public double DeltaYMm { get; }
+        public double NormalX { get; }
+        public double NormalY { get; }
+        public double ExpectedNormalMm { get; }
+        public double ActualNormalMm { get; }
+
+        public double DeltaXFt => DeltaXMm / ProfileWallHelper.MmPerFoot;
+        public double DeltaYFt => DeltaYMm / ProfileWallHelper.MmPerFoot;
+
+        public ProfileWallLateralCompensationResult(
+            bool needsTranslation,
+            double lateralDriftMm,
+            double deltaXMm,
+            double deltaYMm,
+            double normalX,
+            double normalY,
+            double expectedNormalMm,
+            double actualNormalMm)
+        {
+            NeedsTranslation = needsTranslation;
+            LateralDriftMm = lateralDriftMm;
+            DeltaXMm = deltaXMm;
+            DeltaYMm = deltaYMm;
+            NormalX = normalX;
+            NormalY = normalY;
+            ExpectedNormalMm = expectedNormalMm;
+            ActualNormalMm = actualNormalMm;
+        }
+    }
+
+    /// <summary>
     /// Pure-managed constraint, join-policy, centerline-drift, and bounding-box verification helpers
     /// for Revit profiled walls (<c>Wall.Create(doc, profile, ...)</c>). Kept free of RevitAPI types
     /// so all rules are thoroughly covered by headless xUnit tests.
@@ -724,6 +763,168 @@ namespace Bimmux.RevitDaemon
                 warning["sketch_length_delta_mm"] = Math.Round(cmp.SketchLengthDeltaMm.Value, 2);
 
             return warning;
+        }
+
+        /// <summary>
+        /// Extracts raw IR inner opening curve loops (<c>profile_openings</c>) from a wall element (ARC-247).
+        /// </summary>
+        internal static List<IList<object>> ExtractProfileOpeningLoopsRaw(Dictionary<string, object> el)
+        {
+            var loops = new List<IList<object>>();
+            if (el == null || !el.TryGetValue("profile_openings", out var raw) || !(raw is IList<object> arr))
+                return loops;
+
+            for (int i = 0; i < arr.Count; i++)
+            {
+                if (arr[i] is IList<object> loop && loop.Count > 0)
+                    loops.Add(loop);
+            }
+            return loops;
+        }
+
+        /// <summary>
+        /// Computes the signed perpendicular distance (mm) from the wall centerline to the given location line
+        /// along the wall's exterior normal (+thickness/2 for finish_face_exterior, -thickness/2 for finish_face_interior, 0 for wall_centerline).
+        /// </summary>
+        internal static double ComputeLocationLineOffsetFromCenterlineMm(
+            string locationLine,
+            double wallThicknessMm,
+            double? coreCenterOffsetFromWallCenterMm = null,
+            double? coreThicknessMm = null)
+        {
+            if (string.IsNullOrWhiteSpace(locationLine) ||
+                double.IsNaN(wallThicknessMm) || double.IsInfinity(wallThicknessMm) || wallThicknessMm <= 0.0)
+            {
+                return 0.0;
+            }
+
+            double coreCenter = coreCenterOffsetFromWallCenterMm ?? 0.0;
+            double coreThick = (coreThicknessMm.HasValue && coreThicknessMm.Value > 0.0)
+                ? coreThicknessMm.Value
+                : wallThicknessMm;
+
+            switch (locationLine.Trim().ToLowerInvariant())
+            {
+                case "wall_centerline":
+                    return 0.0;
+                case "finish_face_exterior":
+                    return wallThicknessMm * 0.5;
+                case "finish_face_interior":
+                    return -wallThicknessMm * 0.5;
+                case "core_centerline":
+                    return coreCenter;
+                case "core_face_exterior":
+                    return coreCenter + coreThick * 0.5;
+                case "core_face_interior":
+                    return coreCenter - coreThick * 0.5;
+                default:
+                    return 0.0;
+            }
+        }
+
+        /// <summary>
+        /// Computes the lateral shift (mm) that Revit's <c>Wall.Flip()</c> would impose when flipping a wall
+        /// whose <c>WALL_KEY_REF_PARAM</c> is set to <paramref name="locationLine"/> (ARC-253).
+        /// Flipping across a face offset <c>d</c> from the wall centerline shifts the wall body by <c>2 * d</c>
+        /// (e.g., +/- 200 mm for a 200 mm finish-face wall).
+        /// </summary>
+        internal static double ComputeFlipLateralShiftMm(
+            string locationLine,
+            double wallThicknessMm,
+            bool currentFlipped,
+            bool targetFlipped,
+            double? coreCenterOffsetFromWallCenterMm = null,
+            double? coreThicknessMm = null)
+        {
+            if (currentFlipped == targetFlipped)
+                return 0.0;
+
+            double offset = ComputeLocationLineOffsetFromCenterlineMm(
+                locationLine,
+                wallThicknessMm,
+                coreCenterOffsetFromWallCenterMm,
+                coreThicknessMm);
+
+            double dirSign = currentFlipped ? -1.0 : 1.0;
+            return 2.0 * offset * dirSign;
+        }
+
+        /// <summary>
+        /// Measures the post-create / post-flip lateral normal drift of a profiled wall's physical bounding box
+        /// relative to its expected IR profile plane and returns the exact XY translation vector needed to restore
+        /// the physical body to within <paramref name="toleranceMm"/> (ARC-253).
+        /// Because the XY footprint of any constant-thickness planar vertical wall is point-symmetric about its
+        /// horizontal centerline regardless of Z-profile asymmetry or plan rotation, the AABB center's projection
+        /// onto the wall normal equals the exact physical centerline along the normal.
+        /// </summary>
+        internal static ProfileWallLateralCompensationResult ComputeProfileWallLateralCompensationMm(
+            IList<Point3Mm> profilePointsMm,
+            ProfileWallBboxMm actualBboxMm,
+            (double X, double Y)? axisStartMm = null,
+            (double X, double Y)? axisEndMm = null,
+            double toleranceMm = 0.5)
+        {
+            if (profilePointsMm == null || profilePointsMm.Count < 2)
+            {
+                return new ProfileWallLateralCompensationResult(
+                    needsTranslation: false,
+                    lateralDriftMm: 0.0,
+                    deltaXMm: 0.0,
+                    deltaYMm: 0.0,
+                    normalX: 0.0,
+                    normalY: 1.0,
+                    expectedNormalMm: 0.0,
+                    actualNormalMm: 0.0);
+            }
+
+            var (ux, uy) = ResolveProfileAxisDirectionXy(profilePointsMm, axisStartMm, axisEndMm);
+            double nx = -uy;
+            double ny = ux;
+
+            double expNormalSum = 0.0;
+            int validCount = 0;
+            for (int i = 0; i < profilePointsMm.Count; i++)
+            {
+                var p = profilePointsMm[i];
+                if (double.IsNaN(p.X) || double.IsInfinity(p.X) ||
+                    double.IsNaN(p.Y) || double.IsInfinity(p.Y))
+                    continue;
+                expNormalSum += p.X * nx + p.Y * ny;
+                validCount++;
+            }
+
+            if (validCount == 0)
+            {
+                return new ProfileWallLateralCompensationResult(
+                    needsTranslation: false,
+                    lateralDriftMm: 0.0,
+                    deltaXMm: 0.0,
+                    deltaYMm: 0.0,
+                    normalX: nx,
+                    normalY: ny,
+                    expectedNormalMm: 0.0,
+                    actualNormalMm: 0.0);
+            }
+
+            double expectedNormalMm = expNormalSum / validCount;
+            double actualCenterX = (actualBboxMm.MinX + actualBboxMm.MaxX) * 0.5;
+            double actualCenterY = (actualBboxMm.MinY + actualBboxMm.MaxY) * 0.5;
+            double actualNormalMm = actualCenterX * nx + actualCenterY * ny;
+
+            double driftMm = actualNormalMm - expectedNormalMm;
+            bool needsMove = !double.IsNaN(driftMm) && !double.IsInfinity(driftMm) && Math.Abs(driftMm) > toleranceMm;
+            double deltaXMm = needsMove ? -driftMm * nx : 0.0;
+            double deltaYMm = needsMove ? -driftMm * ny : 0.0;
+
+            return new ProfileWallLateralCompensationResult(
+                needsTranslation: needsMove,
+                lateralDriftMm: driftMm,
+                deltaXMm: deltaXMm,
+                deltaYMm: deltaYMm,
+                normalX: nx,
+                normalY: ny,
+                expectedNormalMm: expectedNormalMm,
+                actualNormalMm: actualNormalMm);
         }
 
         private static string FormatDeltaReason(string label, double deltaMm)

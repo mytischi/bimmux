@@ -8,9 +8,12 @@ mod polygon;
 mod ramps;
 mod stairs;
 mod wall_profile;
+mod wall_sweeps;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod wall_sweeps_tests;
 
 pub type RawMesh = (Vec<[f64; 3]>, Vec<[u32; 3]>);
 
@@ -39,5 +42,10 @@ pub use stairs::{
     build_railing_mesh, build_stair_mesh, extract_stair_or_ramp_flights, HostFlightSegment,
 };
 pub use wall_profile::{
-    extrude_wall_profile_mesh, extract_curve_loop_3d, parse_wall_profile_2d, WallProfile2d,
+    extrude_wall_profile_mesh, extract_curve_loop_3d, parse_wall_profile_2d,
+    parse_wall_profile_with_openings_2d, WallProfile2d,
+};
+pub use wall_sweeps::{
+    apply_wall_sweeps_to_meshes, parse_wall_sweeps, subtract_aabb_3d, WallSweepKind,
+    WallSweepOrientation, WallSweepSide, WallSweepSpec,
 };

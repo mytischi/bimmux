@@ -355,7 +355,8 @@ pub fn extract_curve_loop_3d(segs: &[Value], scale: f64) -> Vec<[f64; 3]> {
     out
 }
 
-/// Parsed 2D local-plane representation of a `wall.profile` 3D closed curve loop.
+/// Parsed 2D local-plane representation of a `wall.profile` 3D closed curve loop
+/// plus optional inner opening loops (`wall.profile_openings`).
 #[derive(Debug, Clone)]
 pub struct WallProfile2d {
     /// World point (mm) corresponding to local `(u=0, v=0, w=0)`.
@@ -368,6 +369,8 @@ pub struct WallProfile2d {
     pub w_axis: [f64; 3],
     /// Cleaned CCW outer polygon in local `(u, v)` coordinates (mm).
     pub outer_uv: Vec<[f64; 2]>,
+    /// Cleaned CCW inner opening polygons (`wall.profile_openings`) in local `(u, v)` coordinates (mm).
+    pub openings_uv: Vec<Vec<[f64; 2]>>,
     /// Span along `u_axis` (mm).
     pub len_mm: f64,
     /// Span along `v_axis` (mm).
@@ -494,10 +497,54 @@ pub fn parse_wall_profile_2d(
         v_axis,
         w_axis,
         outer_uv,
+        openings_uv: Vec::new(),
         len_mm,
         height_mm,
         is_vertical,
     })
+}
+
+/// Parse a `wall.profile` outer loop AND optional `wall.profile_openings` inner curve loops
+/// (preserving circular arcs and NURBS via smooth 3D curve sampling) into a single `WallProfile2d`.
+pub fn parse_wall_profile_with_openings_2d(
+    profile_segs: &[Value],
+    raw_openings: Option<&[Value]>,
+    curve: Option<&Value>,
+    scale: f64,
+) -> Option<WallProfile2d> {
+    let mut prof = parse_wall_profile_2d(profile_segs, curve, scale)?;
+    let Some(opening_loops) = raw_openings else {
+        return Some(prof);
+    };
+
+    for loop_val in opening_loops {
+        let Some(segs) = loop_val.as_array() else {
+            continue;
+        };
+        let pts_3d = extract_curve_loop_3d(segs, scale);
+        if pts_3d.len() < 3 {
+            continue;
+        }
+        let mut uv_pts: Vec<[f64; 2]> = Vec::with_capacity(pts_3d.len());
+        let mut planar = true;
+        for &p in &pts_3d {
+            let rel = sub3(p, prof.origin);
+            let w_off = dot3(rel, prof.w_axis).abs();
+            if w_off > 50.0 {
+                planar = false;
+                break;
+            }
+            uv_pts.push([dot3(rel, prof.u_axis), dot3(rel, prof.v_axis)]);
+        }
+        if !planar {
+            continue;
+        }
+        let cleaned = clean_ring_2d(&uv_pts, true);
+        if cleaned.len() >= 3 {
+            prof.openings_uv.push(cleaned);
+        }
+    }
+    Some(prof)
 }
 
 fn point_to_segment_dist_sq_2d(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
@@ -544,31 +591,57 @@ fn seg_seg_dist_sq_2d(a0: [f64; 2], a1: [f64; 2], b0: [f64; 2], b1: [f64; 2]) ->
         .min(point_to_segment_dist_sq_2d(b1, a0, a1))
 }
 
-/// Returns true iff rectangle `[u0, u1] x [v0, v1]` lies strictly inside `outer` with at least
-/// `margin` clearance from every edge of `outer` (safe for 2D bridge-cutting triangulation).
-fn rect_strictly_inside_polygon_2d(rect: [f64; 4], outer: &[[f64; 2]], margin: f64) -> bool {
-    let [u0, u1, v0, v1] = rect;
-    let corners = [[u0, v0], [u1, v0], [u1, v1], [u0, v1]];
-    for c in corners {
-        if !point_in_polygon_2d(c, outer) {
+/// Returns true iff polygon `hole` lies strictly inside `outer` with at least `margin` clearance
+/// from every vertex and edge of `outer` (safe for 2D bridge-cutting triangulation).
+fn polygon_strictly_inside_polygon_2d(hole: &[[f64; 2]], outer: &[[f64; 2]], margin: f64) -> bool {
+    if hole.len() < 3 || outer.len() < 3 {
+        return false;
+    }
+    for &p in hole {
+        if !point_in_polygon_2d(p, outer) {
+            return false;
+        }
+    }
+    for &v in outer {
+        if point_in_polygon_2d(v, hole) {
             return false;
         }
     }
     let margin_sq = margin * margin;
-    let n = outer.len();
-    for &v in outer {
-        if v[0] >= u0 - margin && v[0] <= u1 + margin && v[1] >= v0 - margin && v[1] <= v1 + margin
-        {
-            return false;
+    let nh = hole.len();
+    let no = outer.len();
+    for i in 0..nh {
+        let ha = hole[i];
+        let hb = hole[(i + 1) % nh];
+        for j in 0..no {
+            let oa = outer[j];
+            let ob = outer[(j + 1) % no];
+            if seg_seg_dist_sq_2d(ha, hb, oa, ob) <= margin_sq {
+                return false;
+            }
         }
     }
-    for e in 0..4 {
-        let ra = corners[e];
-        let rb = corners[(e + 1) % 4];
-        for i in 0..n {
-            let oa = outer[i];
-            let ob = outer[(i + 1) % n];
-            if seg_seg_dist_sq_2d(ra, rb, oa, ob) <= margin_sq {
+    true
+}
+
+/// Returns true iff two 2D polygons are strictly disjoint with at least `margin` clearance.
+fn polygons_disjoint_2d(a: &[[f64; 2]], b: &[[f64; 2]], margin: f64) -> bool {
+    let margin_sq = margin * margin;
+    let na = a.len();
+    let nb = b.len();
+    if na < 3 || nb < 3 {
+        return true;
+    }
+    if point_in_polygon_2d(a[0], b) || point_in_polygon_2d(b[0], a) {
+        return false;
+    }
+    for i in 0..na {
+        let a0 = a[i];
+        let a1 = a[(i + 1) % na];
+        for j in 0..nb {
+            let b0 = b[j];
+            let b1 = b[(j + 1) % nb];
+            if seg_seg_dist_sq_2d(a0, a1, b0, b1) <= margin_sq {
                 return false;
             }
         }
@@ -577,7 +650,8 @@ fn rect_strictly_inside_polygon_2d(rect: [f64; 4], outer: &[[f64; 2]], margin: f
 }
 
 /// Extrude a parsed `WallProfile2d` symmetrically along `±w_axis * (thickness_mm / 2)` into a
-/// closed, watertight, outward-oriented 3D triangle mesh, cutting any rectangular openings
+/// closed, watertight, outward-oriented 3D triangle mesh, cutting both `profile.openings_uv`
+/// (arbitrary 2D polygons including arched tops) and hosted rectangular `openings_uv`
 /// `[u_min, u_max, v_min, v_max]` cleanly out of the wall body.
 pub fn extrude_wall_profile_mesh(
     profile: &WallProfile2d,
@@ -590,40 +664,48 @@ pub fn extrude_wall_profile_mesh(
     let half_t = thickness_mm * 0.5;
     const HOLE_MARGIN_MM: f64 = 1.0;
 
-    let valid_ops: Vec<[f64; 4]> = openings_uv
-        .iter()
-        .copied()
-        .filter(|&[u0, u1, v0, v1]| {
-            u0.is_finite()
-                && u1.is_finite()
-                && v0.is_finite()
-                && v1.is_finite()
-                && (u1 - u0) > 1.0
-                && (v1 - v0) > 1.0
-        })
-        .collect();
+    enum OpeningCandidate {
+        Rect([f64; 4]),
+        Poly(Vec<[f64; 2]>),
+    }
+
+    let mut all_polys: Vec<(Vec<[f64; 2]>, OpeningCandidate)> = Vec::new();
+
+    for hole in &profile.openings_uv {
+        if hole.len() >= 3 {
+            all_polys.push((hole.clone(), OpeningCandidate::Poly(hole.clone())));
+        }
+    }
+    for &[u0, u1, v0, v1] in openings_uv {
+        if u0.is_finite()
+            && u1.is_finite()
+            && v0.is_finite()
+            && v1.is_finite()
+            && (u1 - u0) > 1.0
+            && (v1 - v0) > 1.0
+        {
+            let rect_poly = vec![[u0, v0], [u1, v0], [u1, v1], [u0, v1]];
+            all_polys.push((rect_poly, OpeningCandidate::Rect([u0, u1, v0, v1])));
+        }
+    }
 
     let mut interior_holes: Vec<Vec<[f64; 2]>> = Vec::new();
-    let mut csg_openings: Vec<[f64; 4]> = Vec::new();
+    let mut csg_openings: Vec<OpeningCandidate> = Vec::new();
 
-    for (i, &op) in valid_ops.iter().enumerate() {
-        let overlaps_other = valid_ops.iter().enumerate().any(|(j, &other)| {
-            i != j
-                && op[0] <= other[1] + HOLE_MARGIN_MM
-                && other[0] <= op[1] + HOLE_MARGIN_MM
-                && op[2] <= other[3] + HOLE_MARGIN_MM
-                && other[2] <= op[3] + HOLE_MARGIN_MM
-        });
-        if !overlaps_other && rect_strictly_inside_polygon_2d(op, &profile.outer_uv, HOLE_MARGIN_MM)
+    for (i, (poly, cand)) in all_polys.iter().enumerate() {
+        let overlaps_other = all_polys
+            .iter()
+            .enumerate()
+            .any(|(j, (other, _))| i != j && !polygons_disjoint_2d(poly, other, HOLE_MARGIN_MM));
+        if !overlaps_other
+            && polygon_strictly_inside_polygon_2d(poly, &profile.outer_uv, HOLE_MARGIN_MM)
         {
-            interior_holes.push(vec![
-                [op[0], op[2]],
-                [op[1], op[2]],
-                [op[1], op[3]],
-                [op[0], op[3]],
-            ]);
+            interior_holes.push(poly.clone());
         } else {
-            csg_openings.push(op);
+            match cand {
+                OpeningCandidate::Rect(r) => csg_openings.push(OpeningCandidate::Rect(*r)),
+                OpeningCandidate::Poly(p) => csg_openings.push(OpeningCandidate::Poly(p.clone())),
+            }
         }
     }
 
@@ -650,22 +732,49 @@ pub fn extrude_wall_profile_mesh(
     let mut mesh: RawMesh = (verts_uvw.into_iter().map(map_pt).collect(), tris);
 
     // Subtract boundary-touching / boundary-crossing / overlapping openings via exact 3D BSP CSG.
-    for [u0, u1, v0, v1] in csg_openings {
+    for cand in csg_openings {
         let pad_w = half_t + 50.0;
-        let u0_eff = if u0 <= 1e-3 { u0 - 50.0 } else { u0 };
-        let u1_eff = if u1 >= profile.len_mm - 1e-3 {
-            u1 + 50.0
-        } else {
-            u1
+        let void_mesh: RawMesh = match cand {
+            OpeningCandidate::Rect([u0, u1, v0, v1]) => {
+                let u0_eff = if u0 <= 1e-3 { u0 - 50.0 } else { u0 };
+                let u1_eff = if u1 >= profile.len_mm - 1e-3 {
+                    u1 + 50.0
+                } else {
+                    u1
+                };
+                let v0_eff = if v0 <= 1e-3 { v0 - 50.0 } else { v0 };
+                let v1_eff = if v1 >= profile.height_mm - 1e-3 {
+                    v1 + 50.0
+                } else {
+                    v1
+                };
+                let (v_verts, v_tris) = axis_box([u0_eff, v0_eff, -pad_w], [u1_eff, v1_eff, pad_w]);
+                (v_verts.into_iter().map(map_pt).collect(), v_tris)
+            }
+            OpeningCandidate::Poly(mut poly) => {
+                // Pad vertices lying directly on the wall outer bounds outward slightly so BSP
+                // CSG cleanly pierces boundary-touching openings (e.g. floor-level arches).
+                for pt in &mut poly {
+                    if pt[0] <= 1e-3 {
+                        pt[0] -= 5.0;
+                    } else if pt[0] >= profile.len_mm - 1e-3 {
+                        pt[0] += 5.0;
+                    }
+                    if pt[1] <= 1e-3 {
+                        pt[1] -= 5.0;
+                    } else if pt[1] >= profile.height_mm - 1e-3 {
+                        pt[1] += 5.0;
+                    }
+                }
+                let cleaned = clean_ring_2d(&poly, true);
+                let Some((v_verts, v_tris)) =
+                    extruded_polygon_prism_with_holes(&cleaned, &[], -pad_w, pad_w)
+                else {
+                    continue;
+                };
+                (v_verts.into_iter().map(map_pt).collect(), v_tris)
+            }
         };
-        let v0_eff = if v0 <= 1e-3 { v0 - 50.0 } else { v0 };
-        let v1_eff = if v1 >= profile.height_mm - 1e-3 {
-            v1 + 50.0
-        } else {
-            v1
-        };
-        let (v_verts, v_tris) = axis_box([u0_eff, v0_eff, -pad_w], [u1_eff, v1_eff, pad_w]);
-        let void_mesh: RawMesh = (v_verts.into_iter().map(map_pt).collect(), v_tris);
         mesh = crate::csg::subtract_mesh(&mesh, &void_mesh)?;
     }
 
