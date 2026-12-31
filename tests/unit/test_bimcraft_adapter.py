@@ -1676,6 +1676,7 @@ def test_arc226_bimcraft_wall_profile_schema_v04_and_roundtrip(tmp_path: Path):
     w_axis_guid = "22222221-1111-4222-8222-222222222221"
     w_rot_guid = "22222222-2222-4222-8222-222222222222"
     w_hole_guid = "22222223-3333-4222-8222-222222222223"
+    w_slanted_guid = "22222224-4444-4222-8222-222222222224"
     wt_guid = "33333333-3333-4333-8333-333333333331"
 
     ca = math.cos(math.pi / 4.0)
@@ -1733,6 +1734,18 @@ def test_arc226_bimcraft_wall_profile_schema_v04_and_roundtrip(tmp_path: Path):
                     [[1500.0, 1000.0], [3000.0, 1000.0], [3000.0, 2500.0], [1500.0, 2500.0]],
                 ],
             },
+            "100005": {
+                "guid": w_slanted_guid,
+                "category": "wall",
+                "type": wt_guid,
+                "level": lvl_guid,
+                "start": [0.0, 12000.0],
+                "end": [6000.0, 12000.0],
+                "height": 3000.0,
+                "slant": 10.0,
+                "params": {"bimmux_sync_key": "wall/slanted_with_profile"},
+                "profile": [[[0.0, 0.0], [6000.0, 0.0], [3000.0, 4000.0]]],
+            },
         },
     }
 
@@ -1779,15 +1792,21 @@ def test_arc226_bimcraft_wall_profile_schema_v04_and_roundtrip(tmp_path: Path):
         abs=1e-6,
     )
 
-    # Multi-loop wall must not silently drop: emits structured warning containing sync_key
-    assert "profile" not in walls[w_hole_guid]
+    # Multi-loop wall (ARC-247) preserves outer profile and inner profile_openings
+    assert len(walls[w_hole_guid]["profile"]) == 4
+    hole_openings = walls[w_hole_guid]["profile_openings"]
+    assert len(hole_openings) == 1
+    assert len(hole_openings[0]) == 4
+
+    # Slanted wall with profile must not silently drop: emits structured warning containing sync_key
+    assert "profile" not in walls[w_slanted_guid]
     prof_warns = [
         d for d in ir_doc.get("diagnostics", [])
         if d.get("level") == "warn" and d.get("code") == "BIMCRAFT_WALL_PROFILE_UNSUPPORTED"
     ]
     assert len(prof_warns) == 1
-    assert "wall/gable_with_hole" in prof_warns[0]["message"]
-    assert prof_warns[0]["metrics"]["sync_key"] == "wall/gable_with_hole"
+    assert "wall/slanted_with_profile" in prof_warns[0]["message"]
+    assert prof_warns[0]["metrics"]["sync_key"] == "wall/slanted_with_profile"
 
     # Write back with --base and verify with bimcraft-cli.exe info if available
     bimc_rt = tmp_path / "gable_roundtrip.bimc"
