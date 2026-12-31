@@ -928,3 +928,72 @@ fn arc185_railing_diagnostics_for_missing_type_and_unsupported_hosts() {
             && d["message"].as_str().unwrap_or("").contains("FloorEdgeGuard")
     }));
 }
+
+#[test]
+fn arc255_glass_only_and_multi_group_baluster_railings_roundtrip() {
+    let project = json!({
+        "uid": 25501,
+        "library": {
+            "1": { "kind": "type:railing", "name": "Railing_Glass_Parapet", "guid": "rt-glass-only" },
+            "2": { "kind": "type:railing", "name": "Railing_MultiGroup", "guid": "rt-multi" },
+            "3": { "kind": "material", "name": "Mat_DarkMetal", "guid": "mat-dark" },
+            "4": { "kind": "material", "name": "Mat_GlassClear", "guid": "mat-glass" }
+        },
+        "materials": {
+            "Mat_DarkMetal": { "color": [42, 46, 52] },
+            "Mat_GlassClear": { "color": [180, 218, 236], "transparency": 70 }
+        },
+        "types": {
+            "railing": {
+                "Railing_Glass_Parapet": {
+                    "height": 1100.0,
+                    "rails": [],
+                    "posts": [],
+                    "panel": { "thickness": 16.0, "bottom": 40.0, "material": "mat-glass" }
+                },
+                "Railing_MultiGroup": {
+                    "height": 1100.0,
+                    "rails": [
+                        { "name": "Top Rail", "shape": "rectangle", "width": 50.0, "depth": 40.0, "height": 1100.0, "material": "mat-dark" },
+                        { "name": "Mid Rail", "shape": "rectangle", "width": 30.0, "depth": 20.0, "height": 600.0, "material": "mat-dark" },
+                        { "name": "Bottom Rail", "shape": "rectangle", "width": 30.0, "depth": 20.0, "height": 100.0, "material": "mat-dark" }
+                    ],
+                    "posts": [
+                        { "name": "Main Post", "kind": "post", "shape": "rectangle", "width": 50.0, "depth": 50.0, "spacing": 1200.0, "top": "Top Rail", "material": "mat-dark" },
+                        { "name": "Lower Bar", "kind": "baluster", "shape": "rectangle", "width": 16.0, "depth": 16.0, "spacing": 150.0, "bottom": "Bottom Rail", "top": "Mid Rail", "material": "mat-dark" },
+                        { "name": "Upper Bar", "kind": "baluster", "shape": "circle", "width": 12.0, "spacing": 300.0, "bottom": "Mid Rail", "top": "Top Rail", "material": "mat-dark" }
+                    ]
+                }
+            }
+        },
+        "elements": {
+            "1": { "guid": "l1", "category": "level", "name": "Level 1", "elevation": 0.0 },
+            "2": { "guid": "rl-glass", "category": "railing", "type": "rt-glass-only", "level": "l1", "path": [[0.0, 0.0], [3600.0, 0.0]] },
+            "3": { "guid": "rl-multi", "category": "railing", "type": "rt-multi", "level": "l1", "path": [[0.0, 2000.0], [3600.0, 2000.0]] }
+        }
+    });
+
+    let mut ir1 = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+    validate_and_enrich_ir(&mut ir1).unwrap();
+
+    let stypes = ir1["system_types"].as_array().unwrap();
+    let glass = stypes.iter().find(|t| t["name"] == "Railing_Glass_Parapet").expect("glass-only type");
+    assert_eq!(glass["railing"]["rails"].as_array().unwrap().len(), 0);
+    assert_eq!(glass["railing"]["posts"].as_array().unwrap().len(), 0);
+    assert_eq!(glass["railing"]["panel"]["thickness_mm"], 16.0);
+    assert_eq!(glass["railing"]["panel"]["material"], "Mat_GlassClear");
+
+    let multi = stypes.iter().find(|t| t["name"] == "Railing_MultiGroup").expect("multi-group type");
+    assert_eq!(multi["railing"]["rails"].as_array().unwrap().len(), 3);
+    assert_eq!(multi["railing"]["posts"].as_array().unwrap().len(), 3);
+
+    let (bimc2, _, _) = convert_ir_to_bimc_project(&ir1, None, Some("Roundtrip")).unwrap();
+    let mut ir2 = convert_bimc_project(&bimc2, None, None, "internal", None, false).unwrap();
+    validate_and_enrich_ir(&mut ir2).unwrap();
+
+    let stypes2 = ir2["system_types"].as_array().unwrap();
+    let glass2 = stypes2.iter().find(|t| t["name"] == "Railing_Glass_Parapet").expect("roundtrip glass-only");
+    let multi2 = stypes2.iter().find(|t| t["name"] == "Railing_MultiGroup").expect("roundtrip multi-group");
+    assert_eq!(glass, glass2);
+    assert_eq!(multi, multi2);
+}

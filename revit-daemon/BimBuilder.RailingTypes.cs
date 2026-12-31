@@ -155,6 +155,7 @@ namespace Bimmux.RevitDaemon
             public double TopHeightMm { get; set; }
             public double OffsetMm { get; set; }
             public string Material { get; set; }
+            public bool IsSynthesizedPanel { get; set; }
         }
 
         internal sealed class RailingRevitBalusterEntry
@@ -495,7 +496,7 @@ namespace Bimmux.RevitDaemon
                     {
                         ThicknessMm = t,
                         OffsetMm = ReadOptionalDouble(pn, 0.0, "offset_mm", "offset"),
-                        BottomMm = ReadOptionalDouble(pn, 0.0, "bottom_mm", "bottom"),
+                        BottomMm = ReadOptionalDouble(pn, 0.0, "bottom_mm", "bottom", "bottom_offset_mm"),
                         TopRail = string.IsNullOrEmpty(topRail) ? null : topRail,
                         TopGapMm = ReadOptionalDouble(pn, 0.0, "top_gap_mm", "top_gap"),
                         SideGapMm = ReadOptionalDouble(pn, 0.0, "side_gap_mm", "side_gap"),
@@ -689,38 +690,34 @@ namespace Bimmux.RevitDaemon
                 };
             }
 
-            // 2. Posts & balusters
+            // 2. Posts & balusters (all groups transferred via RailingPatternHelper)
             var postGroups = spec.Posts.Where(p => !p.IsBaluster).ToList();
             var balusterGroups = spec.Posts.Where(p => p.IsBaluster).ToList();
+            var repeatingPosts = postGroups.Where(p => p.SpacingMm > 1.0).ToList();
+            var repeatingBalusters = balusterGroups.Where(p => p.SpacingMm > 1.0).ToList();
+            int totalRepeatingGroups = repeatingPosts.Count + repeatingBalusters.Count;
 
-            if (postGroups.Count > 1)
-                NoteSimplification($"multiple post definitions ({postGroups.Count}); only the first post group is applied");
-            if (balusterGroups.Count > 1)
-                NoteSimplification($"multiple baluster definitions ({balusterGroups.Count}); only the first baluster group is applied");
-
-            var primaryPost = postGroups.FirstOrDefault();
-            var primaryBaluster = balusterGroups.FirstOrDefault();
-
-            foreach (var p in new[] { primaryPost, primaryBaluster }.Where(x => x != null))
+            foreach (var p in spec.Posts)
             {
                 string label = string.IsNullOrWhiteSpace(p.Name) ? (p.IsBaluster ? "baluster" : "post") : p.Name;
                 if (p.SkipLandings) NoteSimplification($"{label} skip_landings is not supported in Revit railing types");
                 if (p.FlightEnds) NoteSimplification($"{label} flight_ends is not supported in Revit railing types");
                 if (p.Single) NoteSimplification($"{label} single placement is not supported in Revit railing types");
-                if (Math.Abs(p.ShiftMm) > 0.1) NoteSimplification($"{label} shift_mm is not supported in Revit railing types");
+                if (totalRepeatingGroups <= 1 && Math.Abs(p.ShiftMm) > 0.1) NoteSimplification($"{label} shift_mm is not supported in Revit railing types");
                 if (p.Steps > 1) NoteSimplification($"{label} steps={p.Steps} cannot be represented as balusters per tread in Revit");
             }
 
             // Start / Corner / End posts
-            if (primaryPost != null && !primaryPost.SkipEnds)
+            var endPostSpec = postGroups.FirstOrDefault(p => !p.SkipEnds);
+            var primaryBaluster = balusterGroups.FirstOrDefault();
+            if (endPostSpec != null)
             {
-                var postEntry = MakePostOrBalusterEntry(primaryPost, 0.0, "Post");
+                var postEntry = MakePostOrBalusterEntry(endPostSpec, 0.0, "Post");
                 plan.StartPost = postEntry;
                 plan.CornerPost = postEntry;
                 plan.EndPost = postEntry;
             }
-
-            else if (primaryPost == null && primaryBaluster != null && !primaryBaluster.Single &&
+            else if (postGroups.Count == 0 && primaryBaluster != null && !primaryBaluster.Single &&
                      string.Equals(NormalizeRailingJustify(primaryBaluster.Justify), "spread", StringComparison.Ordinal))
             {
                 // Without posts, evenly spread balusters also stand at the ends and corners.
@@ -732,9 +729,8 @@ namespace Bimmux.RevitDaemon
             }
 
             // Stair baluster per tread (steps == 1)
-            var perTreadSpec = (primaryBaluster != null && primaryBaluster.Steps == 1)
-                ? primaryBaluster
-                : (primaryPost != null && primaryPost.Steps == 1 ? primaryPost : null);
+            var perTreadSpec = balusterGroups.FirstOrDefault(b => b.Steps == 1)
+                ?? postGroups.FirstOrDefault(p => p.Steps == 1);
             if (perTreadSpec != null)
             {
                 plan.UseBalusterPerTread = true;
@@ -742,19 +738,19 @@ namespace Bimmux.RevitDaemon
                 plan.PerTreadBaluster = MakePostOrBalusterEntry(perTreadSpec, 0.0, perTreadSpec.IsBaluster ? "Baluster" : "Post");
             }
 
-            // Main BalusterPattern
-            bool hasMidPost = primaryPost != null && primaryPost.SpacingMm > 1.0;
-            bool hasBaluster = primaryBaluster != null && primaryBaluster.SpacingMm > 1.0;
+            // Main BalusterPattern & infill panel (framed bay panel or synthesized continuous rail for glass-only/frameless)
+            var bayPost = repeatingPosts.FirstOrDefault();
             bool hasPanel = spec.Panel != null && spec.Panel.ThicknessMm > 0.1;
+            bool panelUsedAsBaluster = false;
 
-            plan.Justification = NormalizeRailingJustify(primaryBaluster?.Justify ?? primaryPost?.Justify ?? "spread");
+            plan.Justification = NormalizeRailingJustify(primaryBaluster?.Justify ?? (bayPost ?? endPostSpec)?.Justify ?? "spread");
 
             if (hasPanel)
             {
-                if (hasMidPost)
+                if (bayPost != null)
                 {
-                    double bayMm = primaryPost.SpacingMm;
-                    double postDepthMm = ResolveRailingSectionDepthMm(primaryPost.IsCircle, primaryPost.WidthMm, primaryPost.DepthMm);
+                    double bayMm = bayPost.SpacingMm;
+                    double postDepthMm = ResolveRailingSectionDepthMm(bayPost.IsCircle, bayPost.WidthMm, bayPost.DepthMm);
                     double panelWidthMm = bayMm - postDepthMm - 2.0 * spec.Panel.SideGapMm;
                     if (panelWidthMm >= 10.0)
                     {
@@ -776,61 +772,45 @@ namespace Bimmux.RevitDaemon
                             TopOffsetMm = pv.TopOffsetMm,
                             Material = (spec.Panel.Material ?? string.Empty).Trim()
                         });
-                        plan.Pattern.Add(MakePostOrBalusterEntry(primaryPost, halfBay, "Post"));
+                        plan.Pattern.Add(MakePostOrBalusterEntry(bayPost, halfBay, "Post"));
                         plan.PatternEndSpaceMm = 0.0;
-                        if (hasBaluster)
+                        panelUsedAsBaluster = true;
+                        if (repeatingBalusters.Count > 0)
                             NoteSimplification("balusters combined with infill panel are omitted in Revit baluster pattern");
                     }
                     else
                     {
                         NoteSimplification($"infill panel width ({FormatSizeMm(panelWidthMm)} mm) is too small for post spacing {FormatSizeMm(bayMm)} mm; panel not transferred");
-                        hasPanel = false;
                     }
                 }
                 else
                 {
-                    NoteSimplification($"infill panel (thickness {FormatSizeMm(spec.Panel.ThicknessMm)} mm) has no post spacing_mm for Revit baluster panel bays; panel not transferred");
-                    hasPanel = false;
+                    // Frameless / glass-only railing (panel without post bays): synthesize a continuous NonContinuousRail entry.
+                    RailingPatternHelper.TrySynthesizeContinuousPanelRail(spec, plan, railBySourceName, usedRailNames, NoteSimplification);
                 }
             }
 
-            if (!hasPanel)
+            if (!panelUsedAsBaluster)
             {
-                if (hasMidPost && hasBaluster)
+                (double BottomMm, double TopMm) ResolveVerticalSpanMm(RailingRevitBalusterEntry e)
                 {
-                    double bayMm = primaryPost.SpacingMm;
-                    double balMm = primaryBaluster.SpacingMm;
-                    int subdivisions = Math.Max(1, (int)Math.Round(bayMm / balMm));
-                    if (subdivisions == 1)
-                    {
-                        plan.Pattern.Add(MakePostOrBalusterEntry(primaryPost, bayMm, "Post"));
-                        if (balMm < bayMm * 0.99 || balMm > bayMm * 1.01)
-                            NoteSimplification($"baluster spacing ({FormatSizeMm(balMm)} mm) merged into post bay ({FormatSizeMm(bayMm)} mm)");
-                    }
-                    else if (subdivisions <= MaxBalusterPatternSubdivisions)
-                    {
-                        double stepMm = Math.Round(bayMm / subdivisions, 3);
-                        for (int k = 0; k < subdivisions - 1; k++)
-                            plan.Pattern.Add(MakePostOrBalusterEntry(primaryBaluster, stepMm, $"Baluster {k + 1}"));
-                        plan.Pattern.Add(MakePostOrBalusterEntry(primaryPost, stepMm, "Post"));
-                    }
-                    else
-                    {
-                        NoteSimplification($"intermediate post spacing ({FormatSizeMm(bayMm)} mm) vs baluster spacing ({FormatSizeMm(balMm)} mm) exceeds {MaxBalusterPatternSubdivisions} pattern entries; intermediate posts omitted");
-                        plan.Pattern.Add(MakePostOrBalusterEntry(primaryBaluster, balMm, "Baluster"));
-                    }
-                    plan.PatternEndSpaceMm = 0.0;
+                    double zBot = (!string.IsNullOrWhiteSpace(e.BaseRef) && railBySourceName.TryGetValue(e.BaseRef, out var br))
+                        ? br.CenterHeightMm + e.BaseOffsetMm
+                        : e.BaseOffsetMm;
+                    double zTop = (!string.IsNullOrWhiteSpace(e.TopRef) && railBySourceName.TryGetValue(e.TopRef, out var tr))
+                        ? tr.CenterHeightMm + e.TopOffsetMm
+                        : e.TopOffsetMm;
+                    return (zBot, zTop);
                 }
-                else if (hasBaluster)
-                {
-                    plan.Pattern.Add(MakePostOrBalusterEntry(primaryBaluster, primaryBaluster.SpacingMm, "Baluster"));
-                    plan.PatternEndSpaceMm = 0.0;
-                }
-                else if (hasMidPost)
-                {
-                    plan.Pattern.Add(MakePostOrBalusterEntry(primaryPost, primaryPost.SpacingMm, "Post"));
-                    plan.PatternEndSpaceMm = 0.0;
-                }
+
+                RailingPatternHelper.BuildMultiGroupBalusterPattern(
+                    repeatingPosts,
+                    repeatingBalusters,
+                    MakePostOrBalusterEntry,
+                    ResolveVerticalSpanMm,
+                    MaxBalusterPatternSubdivisions,
+                    plan,
+                    NoteSimplification);
             }
 
             return plan;
@@ -1160,6 +1140,15 @@ namespace Bimmux.RevitDaemon
         {
             createdOrUpdated = false;
             var plan = BuildRailingRevitPlan(spec);
+            if (!RailingPatternHelper.IsRealizablePlan(plan, out var unsupportedReason))
+            {
+                string key = string.IsNullOrWhiteSpace(requestedName) ? syncKey : requestedName;
+                if (b.WarnedRailingTypes.Add(key ?? string.Empty))
+                    b.Warnings.Add(RailingPatternHelper.BuildUnsupportedRailingWarning(
+                        syncKey ?? requestedName ?? string.Empty,
+                        $"Railing type '{requestedName ?? syncKey}' cannot be realized in Revit: {unsupportedReason}."));
+                return null;
+            }
             string planHash = ComputeRailingPlanHash(plan);
             string size = FormatSizeMm(plan.HeightMm);
             string baseName = OwnTypeName(requestedName, "bimmux Railing " + size);
@@ -1502,7 +1491,7 @@ namespace Bimmux.RevitDaemon
             try { pat.ExcessLengthFillBalusterId = ElementId.InvalidElementId; } catch { }
 
             // Pre-resolve symbols so a failed panel family collapses cleanly into the post spacing instead of leaving half-spacing.
-            var resolvedEntries = new List<(RailingRevitBalusterEntry Entry, FamilySymbol Symbol)>();
+            var resolvedEntries = new List<(RailingRevitBalusterEntry Entry, long FamilySymbolId)>();
             double carryDistanceMm = 0.0;
             foreach (var entry in plan.Pattern)
             {
@@ -1542,60 +1531,15 @@ namespace Bimmux.RevitDaemon
                     };
                     carryDistanceMm = 0.0;
                 }
-                resolvedEntries.Add((effective, sym));
+                resolvedEntries.Add((effective, sym.Id.Value));
             }
 
-            int count = pat.GetBalusterCount();
-            if (resolvedEntries.Count == 0)
-            {
-                while (count > 1)
-                {
-                    pat.RemoveBaluster(count - 1);
-                    count--;
-                }
-                if (count == 1)
-                {
-                    var row0 = pat.GetBaluster(0);
-                    try
-                    {
-                        row0.BalusterFamilyId = ElementId.InvalidElementId;
-                    }
-                    catch
-                    {
-                        try { pat.RemoveBaluster(0); } catch { }
-                    }
-                }
-                return;
-            }
-
-            if (count == 0)
-            {
-                typeIssues.Add("seed railing type has 0 baluster pattern rows; Revit API cannot insert into an empty BalusterPattern");
-                return;
-            }
-
-            while (count > 1)
-            {
-                pat.RemoveBaluster(count - 1);
-                count--;
-            }
-
-            // Revit takes a family type created in the same transaction, and references to rails, only in the first row:
-            // in the other rows the API reads and writes the reference as "Host". A copy of the first row goes right
-            // after it and keeps everything, so fill the rows from last to first.
-            for (int i = resolvedEntries.Count - 1; i >= 0; i--)
-            {
-                ApplyResolvedBalusterInfo(
-                    pat.GetBaluster(0),
-                    resolvedEntries[i].Entry,
-                    resolvedEntries[i].Symbol,
-                    isPost: false,
-                    actualRailNames,
-                    hostRef,
-                    typeIssues);
-                if (i > 0)
-                    pat.DuplicateBaluster(0);
-            }
+            RailingPatternHelper.PopulateBalusterPattern(
+                new RevitBalusterPatternWriter(pat),
+                resolvedEntries,
+                actualRailNames,
+                hostRef,
+                typeIssues);
         }
 
         private static void ApplyBalusterInfo(
@@ -1625,54 +1569,15 @@ namespace Bimmux.RevitDaemon
                 return;
             }
 
-            ApplyResolvedBalusterInfo(target, entry, sym, isPost, actualRailNames, hostRef, typeIssues);
-        }
-
-        private static void ApplyResolvedBalusterInfo(
-            BalusterInfo target,
-            RailingRevitBalusterEntry entry,
-            FamilySymbol sym,
-            bool isPost,
-            Dictionary<string, string> actualRailNames,
-            string hostRef,
-            List<string> typeIssues)
-        {
-            try
-            {
-                if (target.BalusterFamilyId != sym.Id)
-                    target.BalusterFamilyId = sym.Id;
-                target.BaseReferenceName = ResolveActualRailReference(entry.BaseRef, actualRailNames, hostRef);
-                target.BaseOffset = entry.BaseOffsetMm / 304.8;
-                target.TopReferenceName = ResolveActualRailReference(entry.TopRef, actualRailNames, hostRef);
-                target.TopOffset = entry.TopOffsetMm / 304.8;
-                target.Offset = entry.OffsetMm / 304.8;
-
-                if (!isPost)
-                {
-                    target.DistanceFromPreviousOrSpace = Math.Max(1.0 / 304.8, entry.DistanceMm / 304.8);
-                }
-                else if (Math.Abs(target.DistanceFromPreviousOrSpace) > 1e-6)
-                {
-                    try { target.DistanceFromPreviousOrSpace = 0.0; } catch { }
-                }
-
-                string cleanName = SanitizeRailingMemberName(entry.Name, string.Empty);
-                if (!string.IsNullOrEmpty(cleanName))
-                {
-                    try { target.Name = cleanName; } catch { }
-                }
-            }
-            catch (Exception ex)
-            {
-                typeIssues.Add($"failed applying baluster '{entry.Name}' ({ex.Message})");
-            }
-        }
-
-        private static string ResolveActualRailReference(string refName, Dictionary<string, string> actualRailNames, string hostRef)
-        {
-            if (string.IsNullOrWhiteSpace(refName))
-                return hostRef;
-            return actualRailNames.TryGetValue(refName, out var actual) ? actual : hostRef;
+            RailingPatternHelper.WriteBalusterSlot(
+                new RevitBalusterSlotWriter(target, isPost),
+                entry,
+                sym.Id.Value,
+                isPost,
+                allowZeroDistance: false,
+                actualRailNames,
+                hostRef,
+                typeIssues);
         }
 
         private static PatternJustification MapPatternJustification(string justify)

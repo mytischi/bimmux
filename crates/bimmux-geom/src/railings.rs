@@ -1169,6 +1169,106 @@ pub fn follow_stair_ground(
     straighten(&line, 0.5)
 }
 
+fn resolve_railing_host_and_spec<'a>(
+    el: &Value,
+    v03_ctx: &'a IrV03Context<'_>,
+) -> (Option<&'a [HostFlightSegment]>, Option<&'a HostStairGround>, Option<RailingTypeSpec>) {
+    let hk = el.get("host_sync_key").and_then(Value::as_str).map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty());
+    let flights = hk.as_deref().and_then(|k| v03_ctx.host_flights.get(k)).map(Vec::as_slice);
+    let stair = hk.as_deref().and_then(|k| v03_ctx.host_stairs.get(k));
+    (flights, stair, resolve_railing_spec(el, &v03_ctx.railings))
+}
+
+fn rgba_to_rgb_u8(c: [f32; 4]) -> [u8; 3] {
+    [
+        (c[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+        (c[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+        (c[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+    ]
+}
+
+/// Build colored, grouped railing mesh parts using IR v0.3 materials on rails, posts, balusters,
+/// panels, and `part_edits` (falling back to element-level `material` / default railing color only
+/// when no part material is specified).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_railing_parts_v03(
+    el: &Value,
+    scale: f64,
+    level_z: &HashMap<String, f64>,
+    v03_ctx: &IrV03Context<'_>,
+    fallback_rgba: [f32; 4],
+    color_rgb: &mut [u8; 3],
+    opacity: &mut f32,
+    effective_material: &mut String,
+) -> Vec<(RawMesh, u32, [f32; 4])> {
+    let (host_flights, host_stair, spec) = resolve_railing_host_and_spec(el, v03_ctx);
+    let Some(spec) = spec else {
+        return build_railing_mesh(el, scale, level_z, host_flights)
+            .map(|m| vec![(m, crate::bpv1::ROLE_SOLID, fallback_rgba)])
+            .unwrap_or_default();
+    };
+    let raw_parts = build_typed_railing_parts(el, scale, level_z, host_flights, &spec, host_stair);
+    if raw_parts.is_empty() {
+        return Vec::new();
+    }
+    let el_has_override = el.get("color_rgb").is_some()
+        || el.get("opacity").is_some()
+        || el.get("material").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty());
+    let default_solid_rgba = if !el_has_override && spec.panel.is_some() && fallback_rgba[3] < 0.75 {
+        let (c, op, _) = crate::bpv1::kind_style("railing");
+        [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0, op]
+    } else {
+        fallback_rgba
+    };
+    let mut order: Vec<([u8; 3], u16)> = Vec::new();
+    let mut grouped = HashMap::new();
+    let mut first_mat: Option<String> = None;
+    for (mesh, part_kind, mat_name) in raw_parts {
+        let trimmed = mat_name.trim();
+        let part_fb = if part_kind == RailingPartKind::Panel { fallback_rgba } else { default_solid_rgba };
+        let rgba = if !trimmed.is_empty() {
+            if first_mat.is_none() {
+                first_mat = Some(trimmed.to_string());
+            }
+            if let Some((rgb, op)) = v03_ctx.lookup_material(trimmed) {
+                [rgb[0] as f32 / 255.0, rgb[1] as f32 / 255.0, rgb[2] as f32 / 255.0, op]
+            } else {
+                let lc = trimmed.to_lowercase();
+                if lc.contains("glass") || lc.contains("glaz") || lc.contains("стекл") {
+                    [132.0 / 255.0, 206.0 / 255.0, 238.0 / 255.0, 0.42]
+                } else {
+                    part_fb
+                }
+            }
+        } else {
+            part_fb
+        };
+        let key = (rgba_to_rgb_u8(rgba), (rgba[3].clamp(0.0, 1.0) * 1000.0).round() as u16);
+        if !grouped.contains_key(&key) {
+            order.push(key);
+        }
+        grouped.entry(key).or_insert_with(|| (rgba, Vec::new())).1.push(mesh);
+    }
+    let mut out = Vec::with_capacity(order.len());
+    for key in order {
+        if let Some((rgba, meshes)) = grouped.remove(&key) {
+            if let Some(merged) = merge_raw_meshes(meshes) {
+                out.push((merged, crate::bpv1::ROLE_SOLID, rgba));
+            }
+        }
+    }
+    if let Some((_, _, first_c)) = out.first() {
+        *color_rgb = rgba_to_rgb_u8(*first_c);
+        *opacity = first_c[3];
+    }
+    if effective_material.is_empty() {
+        if let Some(m) = first_mat {
+            *effective_material = m;
+        }
+    }
+    out
+}
+
 /// Build a railing mesh using IR v0.3 context (`system_types[kind == "railing"]`, inline
 /// `railing_type`, and host stair ground). When no typed railing spec is present, falls back to
 /// the exact legacy default builder `primitives::build_railing_mesh`.
@@ -1178,19 +1278,7 @@ pub fn build_railing_mesh_v03(
     level_z: &HashMap<String, f64>,
     v03_ctx: &IrV03Context<'_>,
 ) -> Option<RawMesh> {
-    let host_key_lc = el
-        .get("host_sync_key")
-        .and_then(Value::as_str)
-        .map(|s| s.trim().to_lowercase())
-        .filter(|s| !s.is_empty());
-    let host_flights = host_key_lc
-        .as_deref()
-        .and_then(|hk| v03_ctx.host_flights.get(hk))
-        .map(Vec::as_slice);
-    let host_stair = host_key_lc
-        .as_deref()
-        .and_then(|hk| v03_ctx.host_stairs.get(hk));
-    let spec = resolve_railing_spec(el, &v03_ctx.railings);
+    let (host_flights, host_stair, spec) = resolve_railing_host_and_spec(el, v03_ctx);
     match spec {
         Some(ref s) => build_typed_railing_mesh(el, scale, level_z, host_flights, s, host_stair),
         None => build_railing_mesh(el, scale, level_z, host_flights),
@@ -1203,8 +1291,40 @@ pub fn resolve_railing_spec(el: &Value, catalog: &RailingCatalog) -> Option<Rail
     if let Some(inline) = el.get("railing_type").and_then(RailingTypeSpec::from_ir_value) {
         return Some(inline);
     }
-    let tn = el.get("type_name").and_then(Value::as_str)?;
-    catalog.get(tn).cloned()
+    catalog.get(el.get("type_name").and_then(Value::as_str)?).cloned()
+}
+
+/// Build per-part watertight, outward-oriented 3D meshes tagged with `(part_kind, material_name)`.
+pub(crate) fn build_typed_railing_parts(
+    el: &Value,
+    scale: f64,
+    level_z: &HashMap<String, f64>,
+    host_flights: Option<&[HostFlightSegment]>,
+    spec: &RailingTypeSpec,
+    host_stair: Option<&HostStairGround>,
+) -> Vec<(RawMesh, RailingPartKind, String)> {
+    let base_off = el.get("base_offset").and_then(Value::as_f64).unwrap_or(0.0) * scale;
+    let flip = el.get("flip").and_then(Value::as_bool).unwrap_or(false);
+    let edge_inset = el
+        .get("edge_inset_mm")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(spec.edge_inset_mm);
+    let lvl = el.get("level").and_then(Value::as_str).unwrap_or("");
+    let lvl_z_opt = (!lvl.is_empty()).then(|| level_z.get(&lvl.to_lowercase()).copied()).flatten();
+    let chains = extract_railing_chains(el, scale, lvl_z_opt, base_off, edge_inset, host_flights, host_stair, spec);
+    if chains.is_empty() {
+        return Vec::new();
+    }
+    let edits: Vec<RailingPartEdit> = el
+        .get("part_edits")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(RailingPartEdit::from_ir_value).collect())
+        .unwrap_or_default();
+    chains
+        .into_iter()
+        .flat_map(|chain| build_chain_parts(spec, chain, host_stair, host_flights, base_off, flip, &edits))
+        .collect()
 }
 
 /// Build a watertight, outward-oriented 3D mesh for a typed `railing` element following
@@ -1217,41 +1337,10 @@ pub fn build_typed_railing_mesh(
     spec: &RailingTypeSpec,
     host_stair: Option<&HostStairGround>,
 ) -> Option<RawMesh> {
-    let base_off = el.get("base_offset").and_then(Value::as_f64).unwrap_or(0.0) * scale;
-    let flip = el.get("flip").and_then(Value::as_bool).unwrap_or(false);
-    let edge_inset = el
-        .get("edge_inset_mm")
-        .and_then(Value::as_f64)
-        .filter(|v| v.is_finite() && *v >= 0.0)
-        .unwrap_or(spec.edge_inset_mm);
-    let lvl = el.get("level").and_then(Value::as_str).unwrap_or("");
-    let lvl_z_opt = (!lvl.is_empty())
-        .then(|| level_z.get(&lvl.to_lowercase()).copied())
-        .flatten();
-
-    let chains = extract_railing_chains(el, scale, lvl_z_opt, base_off, edge_inset, host_flights, host_stair, spec);
-    if chains.is_empty() {
-        return None;
-    }
-
-    let edits: Vec<RailingPartEdit> = el
-        .get("part_edits")
-        .and_then(Value::as_array)
-        .map(|arr| arr.iter().filter_map(RailingPartEdit::from_ir_value).collect())
-        .unwrap_or_default();
-
-    let mut meshes: Vec<RawMesh> = Vec::new();
-    for chain in chains {
-        meshes.extend(build_chain_parts(
-            spec,
-            chain,
-            host_stair,
-            host_flights,
-            base_off,
-            flip,
-            &edits,
-        ));
-    }
+    let meshes: Vec<RawMesh> = build_typed_railing_parts(el, scale, level_z, host_flights, spec, host_stair)
+        .into_iter()
+        .map(|(m, _, _)| m)
+        .collect();
     merge_raw_meshes(meshes)
 }
 
@@ -1340,6 +1429,7 @@ struct PartKey {
     kind: RailingPartKind,
     name: String,
     index: usize,
+    material: String,
 }
 
 enum BuiltPart {
@@ -1380,7 +1470,7 @@ fn build_chain_parts(
     lift: f64,
     flip: bool,
     edits: &[RailingPartEdit],
-) -> Vec<RawMesh> {
+) -> Vec<(RawMesh, RailingPartKind, String)> {
     let (mut rails, mut posts, mut panel) = spec.stack();
     if flip {
         for r in &mut rails {
@@ -1422,11 +1512,7 @@ fn build_chain_parts(
             built.push(BuiltPart::Sweep {
                 path,
                 profile: profile.clone(),
-                key: PartKey {
-                    kind: RailingPartKind::Rail,
-                    name: r.name.clone(),
-                    index: k,
-                },
+                key: PartKey { kind: RailingPartKind::Rail, name: r.name.clone(), index: k, material: r.material.clone() },
             });
         }
     }
@@ -1536,11 +1622,7 @@ fn build_chain_parts(
         } else {
             RailingPartKind::Baluster
         };
-        let key = PartKey {
-            kind,
-            name: p.name.clone(),
-            index,
-        };
+        let key = PartKey { kind, name: p.name.clone(), index, material: p.material.clone() };
         match p.shape {
             PartShape::Circle => {
                 built.push(BuiltPart::UprightTube {
@@ -1629,11 +1711,7 @@ fn build_chain_parts(
                     ring,
                     z_bot: [zb0, zb1, zb1, zb0],
                     z_top: [zt0, zt1, zt1, zt0],
-                    key: PartKey {
-                        kind: RailingPartKind::Panel,
-                        name: String::new(),
-                        index: bay,
-                    },
+                    key: PartKey { kind: RailingPartKind::Panel, name: String::new(), index: bay, material: pn.material.clone() },
                 });
             }
         }
@@ -1656,38 +1734,32 @@ fn build_chain_parts(
                 continue;
             };
             match part {
-                BuiltPart::Sweep { path, .. } => {
+                BuiltPart::Sweep { path, key, .. } => {
                     *path = extend_path(path, e.extend_start_mm, e.extend_end_mm);
+                    if let Some(ref m) = e.material { key.material = m.clone(); }
                 }
-                BuiltPart::UprightBox { bottom, top, .. }
-                | BuiltPart::UprightTube { bottom, top, .. } => {
-                    if let Some(h) = e.height_mm {
-                        *top = *bottom + h;
-                    }
+                BuiltPart::UprightBox { bottom, top, key, .. }
+                | BuiltPart::UprightTube { bottom, top, key, .. } => {
+                    if let Some(h) = e.height_mm { *top = *bottom + h; }
+                    if let Some(ref m) = e.material { key.material = m.clone(); }
                 }
-                BuiltPart::PanelPrism { .. } => {}
+                BuiltPart::PanelPrism { key, .. } => {
+                    if let Some(ref m) = e.material { key.material = m.clone(); }
+                }
             }
         }
     }
 
-    // 5. Tessellate into outward-oriented watertight RawMesh parts
+    // 5. Tessellate into outward-oriented watertight RawMesh parts tagged with part kind & material
     let mut meshes = Vec::with_capacity(built.len());
     for part in built {
         match part {
-            BuiltPart::Sweep { path, profile, .. } => {
+            BuiltPart::Sweep { path, profile, key } => {
                 if let Some(m) = sweep_mesh(&path, &profile) {
-                    meshes.push(m);
+                    meshes.push((m, key.kind, key.material));
                 }
             }
-            BuiltPart::UprightBox {
-                center,
-                u,
-                width,
-                depth,
-                bottom,
-                top,
-                ..
-            } => {
+            BuiltPart::UprightBox { center, u, width, depth, bottom, top, key } => {
                 let a = mul2(u, depth / 2.0);
                 let n = mul2(perp2(u), width / 2.0);
                 let footprint = [
@@ -1697,28 +1769,17 @@ fn build_chain_parts(
                     add2(sub2(center, a), n),
                 ];
                 if let Some(m) = extruded_polygon_prism_with_holes(&footprint, &[], bottom, top) {
-                    meshes.push(m);
+                    meshes.push((m, key.kind, key.material));
                 }
             }
-            BuiltPart::UprightTube {
-                center,
-                radius,
-                bottom,
-                top,
-                ..
-            } => {
+            BuiltPart::UprightTube { center, radius, bottom, top, key } => {
                 if let Some(m) = vertical_tube_mesh(center, radius, bottom, top) {
-                    meshes.push(m);
+                    meshes.push((m, key.kind, key.material));
                 }
             }
-            BuiltPart::PanelPrism {
-                ring,
-                z_bot,
-                z_top,
-                ..
-            } => {
+            BuiltPart::PanelPrism { ring, z_bot, z_top, key } => {
                 if let Some(m) = sloped_quad_prism_mesh(ring, z_bot, z_top) {
-                    meshes.push(m);
+                    meshes.push((m, key.kind, key.material));
                 }
             }
         }
@@ -2745,83 +2806,22 @@ fn resolve_stair_base_z(
     }
 }
 
-fn add2(a: [f64; 2], b: [f64; 2]) -> [f64; 2] {
-    [a[0] + b[0], a[1] + b[1]]
-}
-
-fn sub2(a: [f64; 2], b: [f64; 2]) -> [f64; 2] {
-    [a[0] - b[0], a[1] - b[1]]
-}
-
-fn mul2(a: [f64; 2], k: f64) -> [f64; 2] {
-    [a[0] * k, a[1] * k]
-}
-
-fn dot2(a: [f64; 2], b: [f64; 2]) -> f64 {
-    a[0] * b[0] + a[1] * b[1]
-}
-
-fn len2(a: [f64; 2]) -> f64 {
-    a[0].hypot(a[1])
-}
-
-fn dist2(a: [f64; 2], b: [f64; 2]) -> f64 {
-    (a[0] - b[0]).hypot(a[1] - b[1])
-}
-
-fn unit2(a: [f64; 2]) -> [f64; 2] {
-    let l = len2(a);
-    if l > 1e-12 {
-        [a[0] / l, a[1] / l]
-    } else {
-        [0.0, 0.0]
-    }
-}
-
-fn perp2(a: [f64; 2]) -> [f64; 2] {
-    [-a[1], a[0]]
-}
-
-fn lerp2(a: [f64; 2], b: [f64; 2], t: f64) -> [f64; 2] {
-    [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]
-}
-
-fn add3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
-}
-
-fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
-
-fn mul3(a: [f64; 3], k: f64) -> [f64; 3] {
-    [a[0] * k, a[1] * k, a[2] * k]
-}
-
-fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
-}
-
-fn len3(a: [f64; 3]) -> f64 {
-    dot3(a, a).sqrt()
-}
-
-fn unit3(a: [f64; 3]) -> [f64; 3] {
-    let l = len3(a);
-    if l > 1e-12 {
-        mul3(a, 1.0 / l)
-    } else {
-        [0.0; 3]
-    }
-}
+fn add2(a: [f64; 2], b: [f64; 2]) -> [f64; 2] { [a[0] + b[0], a[1] + b[1]] }
+fn sub2(a: [f64; 2], b: [f64; 2]) -> [f64; 2] { [a[0] - b[0], a[1] - b[1]] }
+fn mul2(a: [f64; 2], k: f64) -> [f64; 2] { [a[0] * k, a[1] * k] }
+fn dot2(a: [f64; 2], b: [f64; 2]) -> f64 { a[0] * b[0] + a[1] * b[1] }
+fn len2(a: [f64; 2]) -> f64 { a[0].hypot(a[1]) }
+fn dist2(a: [f64; 2], b: [f64; 2]) -> f64 { (a[0] - b[0]).hypot(a[1] - b[1]) }
+fn unit2(a: [f64; 2]) -> [f64; 2] { let l = len2(a); if l > 1e-12 { [a[0] / l, a[1] / l] } else { [0.0, 0.0] } }
+fn perp2(a: [f64; 2]) -> [f64; 2] { [-a[1], a[0]] }
+fn lerp2(a: [f64; 2], b: [f64; 2], t: f64) -> [f64; 2] { [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t] }
+fn add3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] { [a[0] + b[0], a[1] + b[1], a[2] + b[2]] }
+fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] { [a[0] - b[0], a[1] - b[1], a[2] - b[2]] }
+fn mul3(a: [f64; 3], k: f64) -> [f64; 3] { [a[0] * k, a[1] * k, a[2] * k] }
+fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
+fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] { [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]] }
+fn len3(a: [f64; 3]) -> f64 { dot3(a, a).sqrt() }
+fn unit3(a: [f64; 3]) -> [f64; 3] { let l = len3(a); if l > 1e-12 { mul3(a, 1.0 / l) } else { [0.0; 3] } }
 
 fn point_in_poly(ring: &[[f64; 2]], p: [f64; 2]) -> bool {
     let n = ring.len();

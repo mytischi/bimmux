@@ -2095,4 +2095,72 @@ mod tests {
         let type_only = els.iter().find(|e| e["sync_key"] == "gm/type_class_only").unwrap();
         assert_eq!(type_only["ifc_class"], "IfcRailing");
     }
+
+    #[test]
+    fn arc252_scene_railing_emits_per_material_mesh_parts_and_not_default_blue() {
+        let ir = json!({
+            "schema_version": "0.3",
+            "units": "mm",
+            "materials": [
+                { "name": "Mat_DarkMetal", "color_rgb": [42, 46, 52] },
+                { "name": "Mat_GlassClear", "color_rgb": [180, 218, 236], "transparency": 70 }
+            ],
+            "system_types": [{
+                "kind": "railing",
+                "name": "Railing_Glass_Parapet",
+                "height_mm": 1100.0,
+                "railing": {
+                    "height_mm": 1100.0,
+                    "rails": [{
+                        "name": "Top Rail",
+                        "width_mm": 60.0,
+                        "depth_mm": 40.0,
+                        "height_mm": 1100.0,
+                        "material": "Mat_DarkMetal"
+                    }],
+                    "posts": [],
+                    "panel": {
+                        "thickness_mm": 14.0,
+                        "bottom_mm": 0.0,
+                        "top_rail": "Top Rail",
+                        "top_gap_mm": 5.0,
+                        "material": "Mat_GlassClear"
+                    }
+                }
+            }],
+            "elements": [
+                { "kind": "level", "sync_key": "lvl/L1", "name": "Level 1", "elevation": 0.0 },
+                {
+                    "kind": "railing",
+                    "sync_key": "railing/parapet_01",
+                    "level": "Level 1",
+                    "type_name": "Railing_Glass_Parapet",
+                    "path": [{ "type": "line", "start": [0.0, 0.0, 0.0], "end": [3000.0, 0.0, 0.0] }]
+                },
+                {
+                    "kind": "railing",
+                    "sync_key": "railing/parapet_coping",
+                    "level": "Level 1",
+                    "material": "Mat_DarkMetal",
+                    "path": [{ "type": "line", "start": [0.0, 1500.0, 0.0], "end": [3000.0, 1500.0, 0.0] }]
+                }
+            ]
+        });
+
+        let scene = ir_to_viewer_scene(&ir, None, None, &SceneOptions::default());
+        let els = scene["elements"].as_array().unwrap();
+        let glass_rl = els.iter().find(|e| e["sync_key"] == "railing/parapet_01").unwrap();
+        assert_eq!(glass_rl["color_rgb"], json!([42, 46, 52]));
+        assert_eq!(glass_rl["material"], "Mat_DarkMetal");
+
+        let meshes = glass_rl["meshes"].as_array().unwrap();
+        assert_eq!(meshes.len(), 2, "expected dark metal rail part + translucent glass panel part");
+        assert!(meshes.iter().any(|m| m["color_rgb"] == json!([42, 46, 52]) && m["opacity"].as_f64().unwrap() > 0.95));
+        assert!(meshes.iter().any(|m| m["color_rgb"] == json!([180, 218, 236]) && m["opacity"].as_f64().unwrap() < 0.45));
+        assert!(meshes.iter().all(|m| m["color_rgb"] != json!([120, 145, 168])));
+
+        let coping_rl = els.iter().find(|e| e["sync_key"] == "railing/parapet_coping").unwrap();
+        assert_eq!(coping_rl["color_rgb"], json!([42, 46, 52]));
+        assert_eq!(coping_rl["meshes"][0]["color_rgb"], json!([42, 46, 52]));
+    }
 }

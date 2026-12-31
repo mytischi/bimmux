@@ -213,6 +213,7 @@ namespace Bimmux.RevitDaemon
             var famSymbols = new FilteredElementCollector(doc).OfClass(typeof(FamilySymbol)).Cast<FamilySymbol>().ToList();
 
             // IR v0.3 Pass-0 awareness: count pending system_types[] and family_definitions[] as available in Plan
+            var unsupportedRailingTypes = RailingPatternHelper.CollectUnsupportedRailingTypeWarnings(ir, planWarnings);
             if (ir.TryGetValue("system_types", out var sysPlanObj) && sysPlanObj is IList<object> sysPlanList)
             {
                 foreach (var st in sysPlanList.OfType<Dictionary<string, object>>())
@@ -225,7 +226,8 @@ namespace Bimmux.RevitDaemon
                     else if (stKind == "ceiling") ceilingTypes.Add(stName);
                     else if (stKind == "roof") roofTypes.Add(stName);
                     else if (stKind == "toposolid") toposolidTypes.Add(stName);
-                    else if (stKind == "railing" && BimBuilder.TryParseRailingSystemTypeSpec(st, out _)) railingTypes.Add(stName);
+                    else if (stKind == "railing" && !unsupportedRailingTypes.Contains(stName) && BimBuilder.TryParseRailingSystemTypeSpec(st, out _))
+                        railingTypes.Add(stName);
                 }
             }
 
