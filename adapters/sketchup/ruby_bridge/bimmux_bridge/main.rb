@@ -10,7 +10,7 @@ require 'time'
 require 'securerandom'
 
 module BimmuxBridge
-  BIMMUX_VERSION = '0.9.2'
+  BIMMUX_VERSION = '0.9.3'
   INCH_TO_MM = 25.4
   MM_TO_INCH = 1.0 / 25.4
 

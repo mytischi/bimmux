@@ -47,7 +47,7 @@ from ._scene_primitives import (
     sanitize_sync_key,
 )
 
-BIMMUX_VERSION = "0.9.2"
+BIMMUX_VERSION = "0.9.3"
 
 
 def _resolve_bimmux_version() -> str:
