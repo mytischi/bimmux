@@ -418,5 +418,146 @@ namespace Bimmux.RevitDaemon.Tests
             Assert.Contains("wall/mutated-after-snapshot", batch2.FailedSyncKeys);
             Assert.Contains("Level Bad", batch2.FailedLevelNames);
         }
+
+        [Fact]
+        public void IsTransactionRollbackException_IdentifiesOnlyRevitTransactionRollbackForMidLoopRethrow()
+        {
+            var rollbackEx = BatchTransactionContext.BuildRollbackException(
+                "RolledBack",
+                new List<Dictionary<string, object>>());
+            Assert.True(ApplyKeepGoingHelper.IsTransactionRollbackException(rollbackEx));
+
+            var shortCurveEx = new BimmuxException("SHORT_CURVE", "Curve too short.");
+            Assert.False(ApplyKeepGoingHelper.IsTransactionRollbackException(shortCurveEx));
+            Assert.False(ApplyKeepGoingHelper.IsTransactionRollbackException(new InvalidOperationException("generic")));
+            Assert.False(ApplyKeepGoingHelper.IsTransactionRollbackException(null));
+        }
+
+        [Fact]
+        public void PrepareForReplay_ResetsBudgetTimerAndCarriesUnvisitedSkippedCulpritsAcrossResumeBoundary()
+        {
+            // Simulate a batch snapshot whose original stopwatch has already exceeded a tiny budget (25 ms)
+            var original = new ApplyBatch(budgetMs: 25, resume: null);
+            var staleSnapshot = original.CreateReplaySnapshot();
+            System.Threading.Thread.Sleep(40);
+            Assert.True(staleSnapshot.ShouldStop(unitsDone: 1), "stale pre-bisect snapshot timer should be expired");
+
+            var replayFailures = new List<ApplyFailedElement>
+            {
+                new ApplyFailedElement
+                {
+                    SyncKey = "wall/bad-1",
+                    Kind = "wall",
+                    Code = "SHORT_CURVE",
+                    Message = "Too short."
+                },
+                new ApplyFailedElement
+                {
+                    SyncKey = "railing/bad-8",
+                    Kind = "railing",
+                    Code = "REVIT_TRANSACTION_ROLLED_BACK",
+                    Message = "Invalid railing path."
+                },
+                ApplyKeepGoingHelper.BuildHostFailedElement("trim/on-bad-8", "family_instance", "railing/bad-8")
+            };
+
+            // PrepareForReplay right before recursive Apply gets a fresh stopwatch (not expired)
+            // and seeds PendingSkippedFailures with all isolated culprits.
+            var replayBatch = staleSnapshot.PrepareForReplay(replayFailures);
+            Assert.True(replayBatch.ElapsedMilliseconds < staleSnapshot.ElapsedMilliseconds);
+            Assert.Equal(3, replayBatch.PendingSkippedFailures.Count);
+
+            // Simulate replay visiting wall/bad-1 (index 1), then stopping at a budget boundary at index 5
+            // before reaching railing/bad-8 (index 8) and trim/on-bad-8 (index 9).
+            replayBatch.RecordFailedSyncKey("wall/bad-1");
+            replayBatch.AdvanceTo(5);
+            replayBatch.StopAt("elements");
+
+            Assert.DoesNotContain("wall/bad-1", replayBatch.PendingSkippedFailures.Keys);
+            Assert.Contains("railing/bad-8", replayBatch.PendingSkippedFailures.Keys);
+            Assert.Contains("trim/on-bad-8", replayBatch.PendingSkippedFailures.Keys);
+
+            // Serialize via JSON round-trip (as CLI <-> daemon pipe does) and restore in batch 2
+            var batchResult = replayBatch.ToResult(elementsTotal: 10);
+            var serialized = JsonCodec.Serialize(batchResult);
+            var roundTripped = JsonCodec.DeserializeObject(serialized);
+            var resumeObj = JsonCodec.GetObject(roundTripped, "resume");
+
+            var batch2 = new ApplyBatch(budgetMs: 30_000, resume: resumeObj);
+            Assert.Equal(5, batch2.NextIndex);
+            Assert.Contains("wall/bad-1", batch2.FailedSyncKeys);
+            Assert.Equal(2, batch2.PendingSkippedFailures.Count);
+            Assert.Equal("REVIT_TRANSACTION_ROLLED_BACK", batch2.PendingSkippedFailures["railing/bad-8"].Code);
+            Assert.Equal("Invalid railing path.", batch2.PendingSkippedFailures["railing/bad-8"].Message);
+            Assert.Equal(ApplyKeepGoingHelper.HostFailedCode, batch2.PendingSkippedFailures["trim/on-bad-8"].Code);
+        }
+
+        [Fact]
+        public void ApplyAllFailedReplayPlan_PreservesFailedLevelNamesInResumeTokenForSubsequentBatches()
+        {
+            var elements = new List<Dictionary<string, object>>
+            {
+                MakeEl("level/L1", "level", name: "Level 1"),
+                MakeEl("wall/W1", "wall", level: "Level 1"),
+                MakeEl("wall/W2", "wall", level: "Level 1"),
+                MakeEl("wall/W3", "wall", level: "Level 1")
+            };
+
+            // First batch processed [0..2) (level/L1 + wall/W1) and all elements in that slice failed
+            var bisectReport = new BisectReport { ProbeCount = 2 };
+            bisectReport.Culprits.Add(new BisectCulprit
+            {
+                SyncKey = "level/L1",
+                Kind = "level",
+                Index = 0,
+                ErrorMessage = "Can't edit monitored level."
+            });
+
+            var replayPlan = ApplyKeepGoingHelper.BuildKeepGoingReplayPlan(
+                elements,
+                batchStartIndex: 0,
+                batchProcessedEnd: 2,
+                previouslySkippedSyncKeys: null,
+                priorFailedElements: null,
+                bisectReport: bisectReport,
+                rollbackContext: null);
+
+            Assert.Equal(0, replayPlan.CleanElementCount);
+            Assert.Contains("Level 1", replayPlan.AllFailedLevelNames);
+
+            var snapshot = new ApplyBatch(budgetMs: 30_000, resume: null);
+            snapshot.ApplyAllFailedReplayPlan(replayPlan, batchProcessedEnd: 2, totalElements: elements.Count);
+
+            Assert.False(snapshot.Complete);
+            Assert.Equal(2, snapshot.NextIndex);
+            Assert.Contains("level/L1", snapshot.FailedSyncKeys);
+            Assert.Contains("wall/W1", snapshot.FailedSyncKeys);
+            Assert.Contains("Level 1", snapshot.FailedLevelNames);
+
+            // Round-trip resume token into batch 2 and verify wall/W2 (index 2) gets HOST_FAILED
+            var resumeToken = Assert.IsType<Dictionary<string, object>>(snapshot.ToResult(elements.Count)["resume"]);
+            var batch2 = new ApplyBatch(budgetMs: 30_000, resume: resumeToken);
+            Assert.Contains("Level 1", batch2.FailedLevelNames);
+            Assert.True(ApplyKeepGoingHelper.TryFindFailedDependency(
+                elements[2],
+                batch2.FailedSyncKeys,
+                batch2.FailedLevelNames,
+                out var failedHost));
+            Assert.Equal("Level 1", failedHost);
+        }
+
+        [Fact]
+        public void BuildRollbackExceptionFromReport_ReusesSingleBisectReportWithoutReRunningProbes()
+        {
+            var originalEx = BatchTransactionContext.BuildRollbackException(
+                "RolledBack",
+                new List<Dictionary<string, object>>());
+            var emptyReport = new BisectReport { ProbeCount = 5 };
+            var lastEl = new LastElementContext { SyncKey = "wall/W1", Kind = "wall", Index = 0, Total = 4 };
+
+            var reusedEx = SyncEngine.BuildRollbackExceptionFromReport(originalEx, emptyReport, lastEl);
+            Assert.Equal("REVIT_TRANSACTION_ROLLED_BACK", reusedEx.ErrorCode);
+            Assert.Equal(5, reusedEx.Context["bisect_probes"]);
+        }
     }
 }

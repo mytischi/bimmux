@@ -101,6 +101,25 @@ namespace Bimmux.RevitDaemon
         public const string KeepGoingHint =
             "Pass --keep-going to commit valid elements while skipping failures.";
 
+        /// <summary>
+        /// Returns true when a per-element exception represents a transaction-level rollback
+        /// (e.g. thrown by <c>CommitActiveTransaction()</c> inside <c>RunOutsideTransaction</c>)
+        /// and must propagate to the outer rollback-bisect/replay handler instead of being swallowed.
+        /// </summary>
+        public static bool IsTransactionRollbackException(Exception ex)
+        {
+            return ex is BimmuxException be &&
+                string.Equals(be.ErrorCode, "REVIT_TRANSACTION_ROLLED_BACK", StringComparison.Ordinal);
+        }
+
+        public static HashSet<string> UnionKeys(ISet<string> a, ISet<string> b)
+        {
+            var merged = new HashSet<string>(StringComparer.Ordinal);
+            if (a != null) merged.UnionWith(a);
+            if (b != null) merged.UnionWith(b);
+            return merged;
+        }
+
         public static bool ComputePartialSuccess(
             int created,
             int updated,

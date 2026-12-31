@@ -39,11 +39,20 @@ namespace Bimmux.RevitDaemon
         public HashSet<string> FailedSyncKeys { get; } = new HashSet<string>(StringComparer.Ordinal);
         public HashSet<string> FailedLevelNames { get; } = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
+        /// <summary>
+        /// Failing elements isolated by rollback-bisection in <c>--keep-going</c> mode that have not yet been
+        /// visited when a replay stops at a time-budget boundary; carried through the resume token so later
+        /// batches skip them directly without repeating rollback and bisection.
+        /// </summary>
+        public Dictionary<string, ApplyFailedElement> PendingSkippedFailures { get; } =
+            new Dictionary<string, ApplyFailedElement>(StringComparer.Ordinal);
+
         /// <summary>Part of the work this call stopped at: "families", "definitions", "elements" or null when finished.</summary>
         public string StoppedAt { get; private set; }
 
         public bool Enabled => _budgetMs > 0;
         public bool Complete => StoppedAt == null;
+        internal long ElapsedMilliseconds => _elapsed.ElapsedMilliseconds;
 
         private ApplyBatch(int budgetMs, bool resumed)
         {
@@ -100,12 +109,35 @@ namespace Bimmux.RevitDaemon
                 foreach (var k in flNames.Select(Convert.ToString).Where(k => !string.IsNullOrEmpty(k)))
                     FailedLevelNames.Add(k);
             }
+            if (resume != null && resume.TryGetValue("pending_skipped_failures", out var psfObj) && psfObj is IList<object> psfList)
+            {
+                foreach (var item in psfList)
+                {
+                    if (item is Dictionary<string, object> d)
+                    {
+                        string sk = JsonCodec.GetString(d, "sync_key", string.Empty);
+                        if (!string.IsNullOrEmpty(sk))
+                        {
+                            PendingSkippedFailures[sk] = new ApplyFailedElement
+                            {
+                                SyncKey = sk,
+                                Kind = JsonCodec.GetString(d, "kind", string.Empty),
+                                Code = JsonCodec.GetString(d, "code", "REVIT_TRANSACTION_ROLLED_BACK"),
+                                Message = JsonCodec.GetString(d, "message", string.Empty)
+                            };
+                        }
+                    }
+                }
+            }
         }
 
         public void RecordFailedSyncKey(string syncKey, string failedLevelName = null)
         {
             if (!string.IsNullOrEmpty(syncKey))
+            {
                 FailedSyncKeys.Add(syncKey);
+                PendingSkippedFailures.Remove(syncKey);
+            }
             if (!string.IsNullOrWhiteSpace(failedLevelName))
                 FailedLevelNames.Add(failedLevelName.Trim());
         }
@@ -128,7 +160,62 @@ namespace Bimmux.RevitDaemon
             copy.RecreatedSyncKeys.UnionWith(RecreatedSyncKeys);
             copy.FailedSyncKeys.UnionWith(FailedSyncKeys);
             copy.FailedLevelNames.UnionWith(FailedLevelNames);
+            foreach (var kv in PendingSkippedFailures)
+            {
+                copy.PendingSkippedFailures[kv.Key] = new ApplyFailedElement
+                {
+                    SyncKey = kv.Value.SyncKey,
+                    Kind = kv.Value.Kind,
+                    Code = kv.Value.Code,
+                    Message = kv.Value.Message
+                };
+            }
             return copy;
+        }
+
+        /// <summary>
+        /// Creates a fresh-budget replay copy right before re-running clean elements in <c>--keep-going</c>
+        /// mode (so the time-budget stopwatch starts at 0 instead of inheriting time spent in the rolled-back
+        /// attempt and bisection) and seeds <see cref="PendingSkippedFailures"/> so any unvisited culprit
+        /// survives if replay hits a budget boundary.
+        /// </summary>
+        public ApplyBatch PrepareForReplay(IReadOnlyList<ApplyFailedElement> replayFailedElements)
+        {
+            var replay = CreateReplaySnapshot();
+            if (replayFailedElements != null)
+            {
+                foreach (var fe in replayFailedElements)
+                {
+                    if (fe != null && !string.IsNullOrEmpty(fe.SyncKey))
+                    {
+                        replay.PendingSkippedFailures[fe.SyncKey] = new ApplyFailedElement
+                        {
+                            SyncKey = fe.SyncKey,
+                            Kind = fe.Kind,
+                            Code = fe.Code,
+                            Message = fe.Message
+                        };
+                    }
+                }
+            }
+            return replay;
+        }
+
+        /// <summary>
+        /// Advances this snapshot across a rolled-back slice whose elements all failed (<c>CleanElementCount == 0</c>),
+        /// preserving both <c>FailedSyncKeys</c> and <c>FailedLevelNames</c> in the resume token for later batches.
+        /// </summary>
+        public void ApplyAllFailedReplayPlan(KeepGoingReplayPlan replayPlan, int batchProcessedEnd, int totalElements)
+        {
+            AdvanceTo(batchProcessedEnd);
+            if (batchProcessedEnd < totalElements)
+                StopAt("elements");
+            if (replayPlan != null)
+            {
+                foreach (var sk in replayPlan.AllSkipSyncKeys)
+                    RecordFailedSyncKey(sk);
+                FailedLevelNames.UnionWith(replayPlan.AllFailedLevelNames);
+            }
         }
 
         public void ProtectElementId(long elementId)
@@ -178,7 +265,7 @@ namespace Bimmux.RevitDaemon
             if (!Complete)
             {
                 map["stopped_at"] = StoppedAt;
-                map["resume"] = new Dictionary<string, object>(StringComparer.Ordinal)
+                var resumeDict = new Dictionary<string, object>(StringComparer.Ordinal)
                 {
                     ["next_index"] = NextIndex,
                     ["mep_mutated"] = MepMutated,
@@ -191,6 +278,14 @@ namespace Bimmux.RevitDaemon
                     ["failed_sync_keys"] = FailedSyncKeys.OrderBy(k => k, StringComparer.Ordinal).Cast<object>().ToList(),
                     ["failed_level_names"] = FailedLevelNames.OrderBy(k => k, StringComparer.OrdinalIgnoreCase).Cast<object>().ToList()
                 };
+                if (PendingSkippedFailures.Count > 0)
+                {
+                    resumeDict["pending_skipped_failures"] = PendingSkippedFailures.Values
+                        .OrderBy(f => f.SyncKey, StringComparer.Ordinal)
+                        .Select(f => (object)f.ToDictionary())
+                        .ToList();
+                }
+                map["resume"] = resumeDict;
             }
             return map;
         }
