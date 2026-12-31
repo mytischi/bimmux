@@ -342,19 +342,8 @@ namespace Bimmux.RevitDaemon
                     catch { }
 
                     // 1a. Set category on clean Generic Model template for non-wall-opening categories
-                    if (!isWallOpening && Enum.TryParse<BuiltInCategory>(category, true, out var targetBic) &&
-                        targetBic != BuiltInCategory.OST_GenericModel &&
-                        targetBic != BuiltInCategory.OST_Doors &&
-                        targetBic != BuiltInCategory.OST_Windows)
-                    {
-                        try
-                        {
-                            var targetCat = famDoc.Settings.Categories.get_Item(targetBic);
-                            if (targetCat != null && famDoc.OwnerFamily != null && famDoc.OwnerFamily.FamilyCategory?.Id != targetCat.Id)
-                                famDoc.OwnerFamily.FamilyCategory = targetCat;
-                        }
-                        catch { }
-                    }
+                    if (!isWallOpening)
+                        TryAssignLoadableFamilyCategory(b, famDoc, key, famName, category);
 
                     // 1a-bis. Apply Stage 3 family behavior flags (Shared, Work Plane-Based, Always Vertical, Cut with Voids)
                     ApplyFamilyOptionsFlags(famDoc, def, hosting);

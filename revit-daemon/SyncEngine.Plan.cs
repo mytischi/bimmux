@@ -352,6 +352,11 @@ namespace Bimmux.RevitDaemon
                     }
 
                     string displayFamName = existingLoadedFam?.Name ?? famSanitized;
+                    var famCatCheck = FamilyCategoryHelper.CheckLoadableFamilyCategory(JsonCodec.GetString(fd, "category", FamilyCategoryHelper.FallbackGenericModel));
+                    if (!famCatCheck.IsAssignable &&
+                        policyDecision.Action != NativeFamilyPolicyHelper.ActionBlockedNative &&
+                        policyDecision.Action != NativeFamilyPolicyHelper.ActionReuseNative)
+                        planWarnings.Add(FamilyCategoryHelper.BuildCategoryNotAssignableWarning(fk, displayFamName, famCatCheck, "plan_family_category"));
                     seenFamilyActionNames.Add(displayFamName);
                     familyActions.Add(NativeFamilyPolicyHelper.BuildFamilyActionEntry(
                         displayFamName,
@@ -419,6 +424,11 @@ namespace Bimmux.RevitDaemon
                 }
 
                 string displayFamName = existingLoadedFam?.Name ?? famSanitized;
+                var compCatCheck = FamilyCategoryHelper.CheckLoadableFamilyCategory(JsonCodec.GetString(compEl, "category", FamilyCategoryHelper.FallbackGenericModel));
+                if (!compCatCheck.IsAssignable &&
+                    policyDecision.Action != NativeFamilyPolicyHelper.ActionBlockedNative &&
+                    policyDecision.Action != NativeFamilyPolicyHelper.ActionReuseNative)
+                    planWarnings.Add(FamilyCategoryHelper.BuildCategoryNotAssignableWarning(compSk, displayFamName, compCatCheck, "plan_family_category"));
                 if (!string.IsNullOrEmpty(displayFamName) && seenFamilyActionNames.Add(displayFamName))
                 {
                     int compCount = elements.Count(e =>

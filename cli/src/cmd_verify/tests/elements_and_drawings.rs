@@ -535,3 +535,159 @@ fn drawing_qa_attach_updates_verify_report_and_extracts_expected_tags() {
     assert!(rep.drawing_qa.is_some());
 }
 
+#[test]
+fn arc254_verify_warns_when_non_assignable_family_category_falls_back_to_generic_model() {
+    let ir = json!({
+        "schema_version": "0.3",
+        "units": "mm",
+        "family_definitions": [
+            {
+                "key": "sample/Stair_Flight_Fam",
+                "name": "Stair_Flight_Fam",
+                "category": "OST_Stairs",
+                "parametric": {
+                    "forms": [{
+                        "kind": "box_extrusion",
+                        "x0": "0", "x1": "1200",
+                        "y0": "0", "y1": "3000",
+                        "z0": "0", "z1": "3000"
+                    }]
+                }
+            },
+            {
+                "key": "sample/Column_Custom",
+                "name": "Column_Custom",
+                "category": "OST_Columns",
+                "parametric": {
+                    "forms": [{
+                        "kind": "box_extrusion",
+                        "x0": "-200", "x1": "200",
+                        "y0": "-200", "y1": "200",
+                        "z0": "0", "z1": "3000"
+                    }]
+                }
+            }
+        ],
+        "elements": [
+            { "sync_key": "lvl/1", "kind": "level", "name": "Level 1", "elevation": 0.0 },
+            {
+                "sync_key": "stair/custom_1",
+                "kind": "family_instance",
+                "family_ref": "sample/Stair_Flight_Fam",
+                "family_name": "Stair_Flight_Fam",
+                "level": "Level 1",
+                "location": [0.0, 0.0, 0.0]
+            },
+            {
+                "sync_key": "col/custom_1",
+                "kind": "family_instance",
+                "family_ref": "sample/Column_Custom",
+                "family_name": "Column_Custom",
+                "level": "Level 1",
+                "location": [5000.0, 0.0, 0.0]
+            }
+        ]
+    });
+
+    let stair_box = bimmux_geom::axis_box([0.0, 0.0, 0.0], [1200.0, 3000.0, 3000.0]);
+    let mut stair_snap = raw_mesh_to_revit_element(
+        "stair/custom_1",
+        901,
+        "family_instance",
+        &stair_box,
+        [0.0; 3],
+        &[],
+    );
+    stair_snap.category = "OST_GenericModel".to_string();
+
+    let col_box = bimmux_geom::axis_box([4800.0, -200.0, 0.0], [5200.0, 200.0, 3000.0]);
+    let mut col_snap = raw_mesh_to_revit_element(
+        "col/custom_1",
+        902,
+        "column",
+        &col_box,
+        [0.0; 3],
+        &[],
+    );
+    col_snap.category = "OST_Columns".to_string();
+
+    let snap = RevitVerifySnapshot {
+        document: "CategoryFallbackDoc".to_string(),
+        elements: vec![
+            RevitElementSnapshot {
+                sync_key: "lvl/1".to_string(),
+                element_id: 900,
+                kind: "level".to_string(),
+                ..Default::default()
+            },
+            stair_snap,
+            col_snap,
+        ],
+        ..Default::default()
+    };
+
+    let rep = verify_ir_against_revit(&ir, &snap, &VerifyOptions::default());
+    assert!(rep.passed, "geometry matches so verify should still pass: {rep:?}");
+    assert_eq!(rep.summary.matched_ok, 2);
+    assert_eq!(rep.warnings.len(), 1, "expected 1 category fallback warning: {:?}", rep.warnings);
+    let w = &rep.warnings[0];
+    assert_eq!(w.code, "FAMILY_CATEGORY_NOT_ASSIGNABLE");
+    assert_eq!(w.severity, "warning");
+    assert_eq!(w.sync_key, "stair/custom_1");
+    assert_eq!(w.family.as_deref(), Some("Stair_Flight_Fam"));
+    assert_eq!(w.requested_category.as_deref(), Some("OST_Stairs"));
+    assert_eq!(w.actual_category.as_deref(), Some("OST_GenericModel"));
+    assert!(w.message.contains("OST_Stairs"));
+    assert!(w.message.contains("OST_GenericModel"));
+    let rec = w.recommendation.as_deref().unwrap_or("");
+    assert!(rec.contains("kind: \"stair\""), "expected native stair suggestion: {rec}");
+
+    // Inline component_family requesting OST_Walls that fell back to OST_GenericModel also warns
+    let ir_inline = json!({
+        "schema_version": "0.3",
+        "units": "mm",
+        "elements": [
+            { "sync_key": "lvl/1", "kind": "level", "name": "Level 1", "elevation": 0.0 },
+            {
+                "sync_key": "comp/wall_box",
+                "kind": "component_family",
+                "family_name": "Wall_Box_Fam",
+                "category": "OST_Walls",
+                "level": "Level 1",
+                "mesh": {
+                    "vertices": [[0,0,0],[1000,0,0],[1000,200,0],[0,200,0],[0,0,2500],[1000,0,2500],[1000,200,2500],[0,200,2500]],
+                    "faces": [[0,3,2],[0,2,1],[4,5,6],[4,6,7],[0,1,5],[0,5,4],[1,2,6],[1,6,5],[2,3,7],[2,7,6],[3,0,4],[3,4,7]]
+                }
+            }
+        ]
+    });
+    let wall_box = bimmux_geom::axis_box([0.0, 0.0, 0.0], [1000.0, 200.0, 2500.0]);
+    let mut comp_snap = raw_mesh_to_revit_element(
+        "comp/wall_box",
+        903,
+        "family_instance",
+        &wall_box,
+        [0.0; 3],
+        &[],
+    );
+    comp_snap.category = "OST_GenericModel".to_string();
+    let snap_inline = RevitVerifySnapshot {
+        document: "InlineFallbackDoc".to_string(),
+        elements: vec![
+            RevitElementSnapshot {
+                sync_key: "lvl/1".to_string(),
+                element_id: 900,
+                kind: "level".to_string(),
+                ..Default::default()
+            },
+            comp_snap,
+        ],
+        ..Default::default()
+    };
+    let rep_inline = verify_ir_against_revit(&ir_inline, &snap_inline, &VerifyOptions::default());
+    assert_eq!(rep_inline.warnings.len(), 1);
+    assert_eq!(rep_inline.warnings[0].code, "FAMILY_CATEGORY_NOT_ASSIGNABLE");
+    assert_eq!(rep_inline.warnings[0].requested_category.as_deref(), Some("OST_Walls"));
+    assert_eq!(rep_inline.warnings[0].actual_category.as_deref(), Some("OST_GenericModel"));
+}
+

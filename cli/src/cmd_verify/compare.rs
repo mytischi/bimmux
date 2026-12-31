@@ -8,7 +8,7 @@ use super::normalize::{collect_slab_top_z_by_key, normalize_ir_for_geom};
 use super::{
     DifferingElement, DrawingsVerifyStatus, MissingInRevit, RevitElementSnapshot,
     RevitVerifySnapshot, SkippedElement, VerifyOptions, VerifyReport, VerifySummary,
-    VerifyTolerances,
+    VerifyTolerances, VerifyWarning,
 };
 use bimmux_geom::{extract_curve_loop_xy, is_round_column, IrV03Context, RawMesh};
 use serde_json::Value;
@@ -116,6 +116,116 @@ pub(super) enum ExpectedGeom {
     },
 }
 
+fn non_assignable_family_category_recommendation(requested_cat: &str) -> Option<&'static str> {
+    match requested_cat.trim().to_ascii_lowercase().as_str() {
+        "ost_stairs" | "ost_stairsruns" | "ost_stairslandings" | "ost_stairsstringercarriage" => {
+            Some("Use native kind: \"stair\" for straight/standard flights, or accept OST_GenericModel for custom sculptural stair geometry.")
+        }
+        "ost_walls" | "ost_stackedwalls" => {
+            Some("Use native kind: \"wall\" for walls, or keep OST_GenericModel for custom wall-like components.")
+        }
+        "ost_floors" | "ost_flooropening" => {
+            Some("Use native kind: \"floor\" for floor slabs, or keep OST_GenericModel for custom slab components.")
+        }
+        "ost_roofs" | "ost_roofsoffit" | "ost_fascia" | "ost_gutter" => {
+            Some("Use native kind: \"roof\" for roofs, or keep OST_GenericModel for custom roof components.")
+        }
+        "ost_ceilings" => {
+            Some("Use native kind: \"ceiling\" for ceilings, or keep OST_GenericModel for custom ceiling elements.")
+        }
+        "ost_ramps" => {
+            Some("Use native kind: \"ramp\" for ramps, or keep OST_GenericModel for custom ramp geometry.")
+        }
+        "ost_stairsrailing" | "ost_railings" | "ost_railinghandrail" | "ost_railingtoprail" => {
+            Some("Use native kind: \"railing\" for railings, or keep OST_GenericModel for custom balustrade components.")
+        }
+        "ost_toposolid" | "ost_topography" | "ost_buildingpad" => {
+            Some("Use native kind: \"toposolid\" for terrain, or keep OST_GenericModel for custom site solids.")
+        }
+        "ost_rooms" | "ost_areas" | "ost_mepspaces" => {
+            Some("Use native kind: \"room\" or \"area\" for spatial elements.")
+        }
+        "ost_curtainwallmullions" | "ost_curtaingrids" => {
+            Some("Use native curtain wall system_types (kind: \"mullion\") or OST_ProfileFamilies for custom mullion profiles.")
+        }
+        "ost_levels" | "ost_grids" => Some("Use native kind: \"level\" or \"grid\" for datums."),
+        "ost_shaftopening" | "ost_siteproperty" => {
+            Some("Use native kind: \"opening\" or \"property_line\" instead.")
+        }
+        "ost_pipecurves" | "ost_flexpipecurves" | "ost_ductcurves" | "ost_flexductcurves"
+        | "ost_cabletray" | "ost_conduit" => {
+            Some("Use native MEP kinds (pipe, duct, cable_tray, conduit) or a loadable fitting/equipment category.")
+        }
+        _ => None,
+    }
+}
+
+fn check_family_category_fallback(
+    el: &Value,
+    sync_key: &str,
+    kind: &str,
+    rel: &RevitElementSnapshot,
+    fam_cat_by_key: &HashMap<String, (String, String)>,
+    fam_cat_by_name: &HashMap<String, (String, String)>,
+) -> Option<VerifyWarning> {
+    let resolved = el
+        .get("family_ref")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .and_then(|k| fam_cat_by_key.get(&k).cloned())
+        .or_else(|| {
+            el.get("family_name")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .and_then(|n| fam_cat_by_name.get(&n).cloned())
+        })
+        .or_else(|| {
+            if kind == "component_family" {
+                let cat = el.get("category").and_then(Value::as_str)?.trim();
+                let name = el
+                    .get("family_name")
+                    .or_else(|| el.get("name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or(sync_key)
+                    .trim();
+                Some((name.to_string(), cat.to_string()))
+            } else {
+                None
+            }
+        });
+
+    let (fam_name, req_cat) = resolved?;
+    let recommendation = non_assignable_family_category_recommendation(&req_cat)?;
+    let actual_cat = rel.category.trim();
+    if actual_cat.eq_ignore_ascii_case(&req_cat) {
+        return None;
+    }
+    let is_fallback = actual_cat.eq_ignore_ascii_case("OST_GenericModel")
+        || (actual_cat.is_empty()
+            && matches!(rel.kind.as_str(), "family_instance" | "component_family" | ""));
+    if !is_fallback {
+        return None;
+    }
+    let actual_display = if actual_cat.is_empty() {
+        "OST_GenericModel"
+    } else {
+        actual_cat
+    };
+    Some(VerifyWarning {
+        code: "FAMILY_CATEGORY_NOT_ASSIGNABLE".to_string(),
+        severity: "warning".to_string(),
+        sync_key: sync_key.to_string(),
+        family: Some(fam_name.clone()),
+        requested_category: Some(req_cat.clone()),
+        actual_category: Some(actual_display.to_string()),
+        message: format!(
+            "Family '{}' ({}) requested Revit category '{}', which cannot be assigned to a loadable .rfa family; Revit holds '{}'.",
+            fam_name, sync_key, req_cat, actual_display
+        ),
+        recommendation: Some(recommendation.to_string()),
+    })
+}
+
 fn supports_room_bounding_kind(kind: &str) -> bool {
     matches!(kind, "wall" | "floor" | "ceiling" | "roof" | "column")
 }
@@ -205,6 +315,45 @@ pub fn verify_ir_against_revit(
         }
     }
 
+    // Index family_definitions categories by key and name for ARC-254 non-assignable category checks
+    let mut fam_cat_by_key: HashMap<String, (String, String)> = HashMap::new();
+    let mut fam_cat_by_name: HashMap<String, (String, String)> = HashMap::new();
+    if let Some(fdefs) = ir.get("family_definitions").and_then(Value::as_array) {
+        for fd in fdefs {
+            let cat = fd
+                .get("category")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if cat.is_empty() {
+                continue;
+            }
+            let key = fd
+                .get("key")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let name = fd
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(key);
+            if !key.is_empty() {
+                fam_cat_by_key.insert(
+                    key.to_ascii_lowercase(),
+                    (name.to_string(), cat.to_string()),
+                );
+            }
+            if !name.is_empty() {
+                fam_cat_by_name.insert(
+                    name.to_ascii_lowercase(),
+                    (name.to_string(), cat.to_string()),
+                );
+            }
+        }
+    }
+
     // Index Revit snapshot elements by sync_key
     let mut revit_by_key: HashMap<&str, &RevitElementSnapshot> = HashMap::new();
     for rel in &snapshot.elements {
@@ -226,6 +375,7 @@ pub fn verify_ir_against_revit(
     let mut differing: Vec<DifferingElement> = Vec::new();
     let mut missing_in_revit: Vec<MissingInRevit> = Vec::new();
     let mut skipped: Vec<SkippedElement> = Vec::new();
+    let mut warnings: Vec<VerifyWarning> = Vec::new();
 
     // Per-wall records for straight plain walls with `join_ends: true` so joined corners
     // (mitre in IR vs butt joint in Revit) and mid-span X crossings can be verified by group.
@@ -245,6 +395,18 @@ pub fn verify_ir_against_revit(
             .unwrap_or_else(|| format!("el_{}", idx));
 
         let revit_el = revit_by_key.get(sync_key.as_str()).copied();
+        if let Some(rel) = revit_el {
+            if let Some(warn) = check_family_category_fallback(
+                el,
+                &sync_key,
+                &kind,
+                rel,
+                &fam_cat_by_key,
+                &fam_cat_by_name,
+            ) {
+                warnings.push(warn);
+            }
+        }
 
         let expected = build_expected_element(
             el,
@@ -680,6 +842,9 @@ pub fn verify_ir_against_revit(
     skipped.sort_by(|a, b| {
         (a.sync_key.as_str(), a.reason.as_str()).cmp(&(b.sync_key.as_str(), b.reason.as_str()))
     });
+    warnings.sort_by(|a, b| {
+        (a.sync_key.as_str(), a.code.as_str()).cmp(&(b.sync_key.as_str(), b.code.as_str()))
+    });
 
     let passed = differing.is_empty() && missing_in_revit.is_empty();
 
@@ -733,6 +898,7 @@ pub fn verify_ir_against_revit(
         differing,
         missing_in_revit,
         skipped,
+        warnings,
     }
 }
 

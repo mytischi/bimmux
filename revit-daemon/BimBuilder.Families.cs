@@ -1183,6 +1183,7 @@ namespace Bimmux.RevitDaemon
                 string rfaToLoad = null;
                 string resolvedTier = "tier3_baked";
                 Dictionary<string, object> tier2Report = null;
+                WarnIfNonAssignableFamilyCategory(b, key, famName, category);
 
                 if (precompiled != null && precompiled.TryGetValue(key, out var preInfo) &&
                     !string.IsNullOrEmpty(preInfo.CachePath) && File.Exists(preInfo.CachePath))
@@ -1865,19 +1866,7 @@ namespace Bimmux.RevitDaemon
                     ftx.Start();
 
                     // Set category only if template isn't already dedicated (never recategorize Generic Model to Door/Window)
-                    if (Enum.TryParse<BuiltInCategory>(category, true, out var bic) &&
-                        bic != BuiltInCategory.OST_GenericModel &&
-                        bic != BuiltInCategory.OST_Doors &&
-                        bic != BuiltInCategory.OST_Windows)
-                    {
-                        try
-                        {
-                            var targetCat = famDoc.Settings.Categories.get_Item(bic);
-                            if (targetCat != null && famDoc.OwnerFamily != null && famDoc.OwnerFamily.FamilyCategory?.Id != targetCat.Id)
-                                famDoc.OwnerFamily.FamilyCategory = targetCat;
-                        }
-                        catch { }
-                    }
+                    TryAssignLoadableFamilyCategory(b, famDoc, key, famName, category);
 
                     ApplyFamilyOptionsFlags(famDoc, def, hosting);
 
