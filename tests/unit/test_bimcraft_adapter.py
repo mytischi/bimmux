@@ -1792,11 +1792,13 @@ def test_arc226_bimcraft_wall_profile_schema_v04_and_roundtrip(tmp_path: Path):
         abs=1e-6,
     )
 
-    # Multi-loop wall (ARC-247) preserves outer profile and inner profile_openings
+    # Multi-loop wall (ARC-247) preserves outer profile and inner profile_openings with project_base shift
     assert len(walls[w_hole_guid]["profile"]) == 4
     hole_openings = walls[w_hole_guid]["profile_openings"]
     assert len(hole_openings) == 1
     assert len(hole_openings[0]) == 4
+    assert hole_openings[0][0]["start"] == pytest.approx([1000.0, 7000.0, 1900.0], abs=1e-6)
+    assert hole_openings[0][2]["start"] == pytest.approx([2500.0, 7000.0, 3400.0], abs=1e-6)
 
     # Slanted wall with profile must not silently drop: emits structured warning containing sync_key
     assert "profile" not in walls[w_slanted_guid]
@@ -1822,6 +1824,8 @@ def test_arc226_bimcraft_wall_profile_schema_v04_and_roundtrip(tmp_path: Path):
     assert rt_walls[w_axis_guid]["profile"][0][3] == pytest.approx([3000.0, 5000.0], abs=1e-5)
     assert rt_walls[w_rot_guid]["profile"][0][2] == pytest.approx([3000.0, 4500.0], abs=1e-5)
     assert len(rt_walls[w_hole_guid]["profile"]) == 2
+    assert rt_walls[w_hole_guid]["profile"][1][0] == pytest.approx([1500.0, 1000.0], abs=1e-5)
+    assert rt_walls[w_hole_guid]["profile"][1][2] == pytest.approx([3000.0, 2500.0], abs=1e-5)
 
     bimcraft_cli_env = os.environ.get("BIMCRAFT_CLI")
     bimcraft_cli = Path(bimcraft_cli_env) if bimcraft_cli_env else (Path(w) if (w := shutil.which("bimcraft-cli")) else None)
