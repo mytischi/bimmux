@@ -961,6 +961,7 @@ namespace Bimmux.RevitDaemon
             bool allowLossy = JsonCodec.GetBool(paramObj, "allow_lossy", false);
             bool bisectOnRollback = JsonCodec.GetBool(paramObj, "bisect_on_rollback", false);
             bool keepExistingLevels = JsonCodec.GetBool(paramObj, "keep_existing_levels", false);
+            bool keepGoing = JsonCodec.GetBool(paramObj, "keep_going", false);
             var onlyPatterns = ExtractStringListParam(paramObj, "only_patterns");
             var unmatchedIrOnlyPatterns = ExtractStringListParam(paramObj, "unmatched_ir_only_patterns");
             var explicitDeleteKeys = ExtractStringListParam(paramObj, "explicit_delete_keys");
@@ -996,7 +997,7 @@ namespace Bimmux.RevitDaemon
                         throw new InvalidOperationException("No active Revit document is open.");
                     GuardPolicy.AssertExpectedDocument(doc, expectedDoc);
                     GuardPolicy.AssertWritable(doc, Process.GetCurrentProcess().Id, uiapp.Application.VersionNumber);
-                    return SyncEngine.Apply(doc, ir, prune, fallbackTypes, applyAnnotations, applyColors, baseDir, warnings, progress, ApplyBatch.FromParams(paramObj), onlyPatterns, unmatchedIrOnlyPatterns, sharedParamsPath, bisectOnRollback, familyPolicy, allowLossy, baselineIr, explicitDeleteKeys, keepExistingLevels);
+                    return SyncEngine.Apply(doc, ir, prune, fallbackTypes, applyAnnotations, applyColors, baseDir, warnings, progress, ApplyBatch.FromParams(paramObj), onlyPatterns, unmatchedIrOnlyPatterns, sharedParamsPath, bisectOnRollback, familyPolicy, allowLossy, baselineIr, explicitDeleteKeys, keepExistingLevels, keepGoing);
                 }, timeoutMs: clampedTimeoutMs, suppressDialogs: true, progress: progress).ConfigureAwait(false);
 
                 return outcome.Ok

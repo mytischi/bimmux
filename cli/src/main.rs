@@ -46,6 +46,9 @@ fn main() -> ExitCode {
                 );
             } else {
                 err.print_human();
+                if let Some(extra) = cmd_sync::format_failed_elements_error_extra(&err) {
+                    eprint!("{}", extra);
+                }
             }
             err.exit_code
         }
@@ -121,6 +124,7 @@ fn run(cli: &Cli, json_mode: bool) -> Result<u8, CliError> {
             baseline,
             delete_keys,
             keep_existing_levels,
+            keep_going,
         } => cmd_sync::run_apply(
             cli,
             input.as_deref(),
@@ -140,6 +144,7 @@ fn run(cli: &Cli, json_mode: bool) -> Result<u8, CliError> {
             baseline.as_deref(),
             delete_keys,
             *keep_existing_levels,
+            *keep_going,
             json_mode,
         ),
         Commands::Verify(v) => cmd_verify::run_verify(cli, v, json_mode),

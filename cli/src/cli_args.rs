@@ -225,6 +225,10 @@ pub enum Commands {
         /// Keep existing Revit level elevations untouched and compensate Z deltas into dependent element offsets
         #[arg(long)]
         keep_existing_levels: bool,
+
+        /// Commit valid elements even when some elements fail; reports all failed sync_keys and exits with code 5 on partial failure
+        #[arg(long)]
+        keep_going: bool,
     },
 
     /// Verify live Revit geometry, volumes, materials, presence, and (--drawings) 2D drawing QA against Revit (read-only)

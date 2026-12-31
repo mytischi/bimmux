@@ -1,6 +1,98 @@
 //! Human-readable output formatters for `plan` and `apply`.
 
+use crate::errors::CliError;
 use serde_json::Value;
+
+pub(crate) fn format_failed_elements_lines(
+    failed_elements: &Value,
+    include_keep_going_hint: bool,
+) -> Vec<String> {
+    let Some(arr) = failed_elements.as_array() else {
+        return Vec::new();
+    };
+    if arr.is_empty() {
+        return Vec::new();
+    }
+
+    let mut group_order: Vec<String> = Vec::new();
+    let mut groups: std::collections::HashMap<String, Vec<&Value>> =
+        std::collections::HashMap::new();
+
+    for item in arr {
+        let raw_kind = item
+            .get("kind")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let kind = if raw_kind.is_empty() {
+            "unknown".to_string()
+        } else {
+            raw_kind.to_string()
+        };
+        if !groups.contains_key(&kind) {
+            group_order.push(kind.clone());
+        }
+        groups.entry(kind).or_default().push(item);
+    }
+
+    let mut lines = Vec::new();
+    lines.push(format!("  Failed elements ({}):", arr.len()));
+    for kind in &group_order {
+        let Some(items) = groups.get(kind) else {
+            continue;
+        };
+        lines.push(format!("    [{}] ({}):", kind, items.len()));
+        for item in items {
+            let sk = item
+                .get("sync_key")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("(unknown)");
+            let code = item
+                .get("code")
+                .or_else(|| item.get("error_code"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("REVIT_API_ERROR");
+            let msg = item
+                .get("message")
+                .or_else(|| item.get("error"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if msg.is_empty() {
+                lines.push(format!("      - {} [{}]", sk, code));
+            } else {
+                lines.push(format!("      - {} [{}]: {}", sk, code, msg));
+            }
+        }
+    }
+    if include_keep_going_hint {
+        lines.push(
+            "  Hint: pass --keep-going to commit valid elements while skipping failures."
+                .to_string(),
+        );
+    }
+    lines
+}
+
+pub fn format_failed_elements_error_extra(err: &CliError) -> Option<String> {
+    let failed = err
+        .context
+        .as_ref()
+        .and_then(|c| c.get("failed_elements"))?;
+    let hint_already_mentions = err
+        .hint
+        .as_deref()
+        .is_some_and(|h| h.contains("--keep-going"));
+    let lines = format_failed_elements_lines(failed, !hint_already_mentions);
+    if lines.is_empty() {
+        return None;
+    }
+    let mut out = lines.join("\n");
+    out.push('\n');
+    Some(out)
+}
 
 pub(crate) fn format_plan_lossy_line(res: &Value) -> Option<String> {
     res.get("lossy_summary")
@@ -388,10 +480,17 @@ pub(crate) fn print_plan_human(res: &Value, latency_ms: f64) {
 
 pub(crate) fn print_apply_human(res: &Value, warnings: &Value, latency_ms: f64) {
     let s = &res["summary"];
+    let partial_tag = if res["partial_success"].as_bool() == Some(true) {
+        " [partial]"
+    } else {
+        ""
+    };
+    let keep_going = res["keep_going"].as_bool().unwrap_or(false);
     println!(
-        "Apply on '{}' ({:.1} ms): +{} created, ~{} updated, @{} adopted, ↻{} recreated, -{} deleted, ={} skipped, !{} failed",
+        "Apply on '{}' ({:.1} ms){}: +{} created, ~{} updated, @{} adopted, ↻{} recreated, -{} deleted, ={} skipped, !{} failed",
         res["document"].as_str().unwrap_or("?"),
         latency_ms,
+        partial_tag,
         s["created"].as_u64().unwrap_or(0),
         s["updated"].as_u64().unwrap_or(0),
         s["adopted"].as_u64().unwrap_or(0),
@@ -400,6 +499,9 @@ pub(crate) fn print_apply_human(res: &Value, warnings: &Value, latency_ms: f64) 
         s["skipped"].as_u64().unwrap_or(0),
         s["failed"].as_u64().unwrap_or(0),
     );
+    for line in format_failed_elements_lines(&res["failed_elements"], !keep_going) {
+        println!("{}", line);
+    }
     for line in format_baseline_diff_lines(res) {
         println!("{}", line);
     }

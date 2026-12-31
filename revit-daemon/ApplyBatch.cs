@@ -36,12 +36,20 @@ namespace Bimmux.RevitDaemon
         public HashSet<long> ProtectedElementIds { get; } = new HashSet<long>();
         public HashSet<string> PreservedAdoptedNativeKeys { get; } = new HashSet<string>(StringComparer.Ordinal);
         public HashSet<string> RecreatedSyncKeys { get; } = new HashSet<string>(StringComparer.Ordinal);
+        public HashSet<string> FailedSyncKeys { get; } = new HashSet<string>(StringComparer.Ordinal);
+        public HashSet<string> FailedLevelNames { get; } = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         /// <summary>Part of the work this call stopped at: "families", "definitions", "elements" or null when finished.</summary>
         public string StoppedAt { get; private set; }
 
         public bool Enabled => _budgetMs > 0;
         public bool Complete => StoppedAt == null;
+
+        private ApplyBatch(int budgetMs, bool resumed)
+        {
+            _budgetMs = Math.Max(0, budgetMs);
+            Resumed = resumed;
+        }
 
         public ApplyBatch(int budgetMs, Dictionary<string, object> resume)
         {
@@ -82,6 +90,45 @@ namespace Bimmux.RevitDaemon
                 foreach (var k in recKeys.Select(Convert.ToString).Where(k => !string.IsNullOrEmpty(k)))
                     RecreatedSyncKeys.Add(k);
             }
+            if (resume != null && resume.TryGetValue("failed_sync_keys", out var fsObj) && fsObj is IList<object> fsKeys)
+            {
+                foreach (var k in fsKeys.Select(Convert.ToString).Where(k => !string.IsNullOrEmpty(k)))
+                    FailedSyncKeys.Add(k);
+            }
+            if (resume != null && resume.TryGetValue("failed_level_names", out var flObj) && flObj is IList<object> flNames)
+            {
+                foreach (var k in flNames.Select(Convert.ToString).Where(k => !string.IsNullOrEmpty(k)))
+                    FailedLevelNames.Add(k);
+            }
+        }
+
+        public void RecordFailedSyncKey(string syncKey, string failedLevelName = null)
+        {
+            if (!string.IsNullOrEmpty(syncKey))
+                FailedSyncKeys.Add(syncKey);
+            if (!string.IsNullOrWhiteSpace(failedLevelName))
+                FailedLevelNames.Add(failedLevelName.Trim());
+        }
+
+        public ApplyBatch CreateReplaySnapshot()
+        {
+            var copy = new ApplyBatch(_budgetMs, Resumed)
+            {
+                NextIndex = NextIndex,
+                MepMutated = MepMutated,
+                ProjectInfoDone = ProjectInfoDone,
+                ColorViewId = ColorViewId,
+                FamiliesPrepared = FamiliesPrepared,
+                FamiliesDone = FamiliesDone,
+                FamiliesTotal = FamiliesTotal
+            };
+            copy.FailedFamilies.UnionWith(FailedFamilies);
+            copy.ProtectedElementIds.UnionWith(ProtectedElementIds);
+            copy.PreservedAdoptedNativeKeys.UnionWith(PreservedAdoptedNativeKeys);
+            copy.RecreatedSyncKeys.UnionWith(RecreatedSyncKeys);
+            copy.FailedSyncKeys.UnionWith(FailedSyncKeys);
+            copy.FailedLevelNames.UnionWith(FailedLevelNames);
+            return copy;
         }
 
         public void ProtectElementId(long elementId)
@@ -140,7 +187,9 @@ namespace Bimmux.RevitDaemon
                     ["failed_families"] = FailedFamilies.OrderBy(k => k, StringComparer.Ordinal).Cast<object>().ToList(),
                     ["protected_element_ids"] = ProtectedElementIds.OrderBy(id => id).Cast<object>().ToList(),
                     ["preserved_adopted_native_keys"] = PreservedAdoptedNativeKeys.OrderBy(k => k, StringComparer.Ordinal).Cast<object>().ToList(),
-                    ["recreated_sync_keys"] = RecreatedSyncKeys.OrderBy(k => k, StringComparer.Ordinal).Cast<object>().ToList()
+                    ["recreated_sync_keys"] = RecreatedSyncKeys.OrderBy(k => k, StringComparer.Ordinal).Cast<object>().ToList(),
+                    ["failed_sync_keys"] = FailedSyncKeys.OrderBy(k => k, StringComparer.Ordinal).Cast<object>().ToList(),
+                    ["failed_level_names"] = FailedLevelNames.OrderBy(k => k, StringComparer.OrdinalIgnoreCase).Cast<object>().ToList()
                 };
             }
             return map;
