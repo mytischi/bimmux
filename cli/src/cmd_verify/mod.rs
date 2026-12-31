@@ -114,6 +114,8 @@ pub struct RevitElementSnapshot {
     #[serde(default)]
     pub kind: String,
     #[serde(default)]
+    pub category: String,
+    #[serde(default)]
     pub family_name: String,
     #[serde(default)]
     pub type_name: String,
@@ -242,6 +244,22 @@ pub struct DrawingQaReport {
     pub door_hinges: Vec<Value>,
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct VerifyWarning {
+    pub code: String,
+    pub severity: String,
+    pub sync_key: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub family: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub requested_category: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub actual_category: Option<String>,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recommendation: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct VerifyReport {
     pub ok: bool,
@@ -259,6 +277,8 @@ pub struct VerifyReport {
     pub differing: Vec<DifferingElement>,
     pub missing_in_revit: Vec<MissingInRevit>,
     pub skipped: Vec<SkippedElement>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<VerifyWarning>,
 }
 
 pub fn run_verify(cli: &Cli, args: &VerifyArgs, json_mode: bool) -> Result<u8, CliError> {
@@ -521,6 +541,15 @@ pub fn print_verify_human(report: &VerifyReport) {
                 "    - sync_key={}{} kind={}: {}",
                 s.sync_key, id_part, s.kind, s.reason
             );
+        }
+    }
+    if !report.warnings.is_empty() {
+        println!("  warnings ({}):", report.warnings.len());
+        for w in &report.warnings {
+            println!("    - [{}] {} ({}): {}", w.severity, w.code, w.sync_key, w.message);
+            if let Some(ref rec) = w.recommendation {
+                println!("      recommendation: {}", rec);
+            }
         }
     }
     if let Some(ref drw) = report.drawings {

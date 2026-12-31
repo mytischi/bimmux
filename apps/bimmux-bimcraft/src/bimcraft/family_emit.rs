@@ -4,9 +4,97 @@ use super::family_parametric::{
 };
 use super::family_sketch::{eval_formula_params_into_vars, extract_plane_frames};
 use super::helpers::{
-    build_box_mesh, get_point2, map_bimcraft_category_to_revit, merge_raw_meshes,
-    sanitize_key_token, short_guid_slug,
+    build_box_mesh, get_point2, merge_raw_meshes, sanitize_key_token, short_guid_slug,
 };
+
+/// Maps a BIMCraft family `category` string to `(revit_ost_category, default_hosting, is_mapped)`.
+/// Returns `is_mapped == false` only for non-empty unrecognized categories so callers emit
+/// `BIMCRAFT_FAMILY_CATEGORY_FALLBACK` instead of falling back to `OST_GenericModel` silently.
+pub(super) fn map_bimcraft_family_category(cat: &str) -> (&'static str, &'static str, bool) {
+    let trimmed = cat.trim();
+    if trimmed.is_empty() {
+        return ("OST_GenericModel", "level", true);
+    }
+    let norm = trimmed.to_ascii_lowercase().replace(['-', ' '], "_");
+    match norm.as_str() {
+        "door" | "doors" => ("OST_Doors", "wall_opening", true),
+        "window" | "windows" => ("OST_Windows", "wall_opening", true),
+        "column" | "columns" => ("OST_Columns", "level", true),
+        "structural_column" | "structural_columns" | "structuralcolumn" => {
+            ("OST_StructuralColumns", "level", true)
+        }
+        "beam" | "beams" | "structural_framing" | "structuralframing" => {
+            ("OST_StructuralFraming", "level", true)
+        }
+        "foundation" | "structural_foundation" | "structuralfoundation" => {
+            ("OST_StructuralFoundation", "level", true)
+        }
+        "furniture" => ("OST_Furniture", "level", true),
+        "furniture_system" | "furniture_systems" | "furnituresystem" | "furnituresystems" => {
+            ("OST_FurnitureSystems", "level", true)
+        }
+        "casework" => ("OST_Casework", "level", true),
+        "plumbing"
+        | "plumbing_fixture"
+        | "plumbing_fixtures"
+        | "plumbingfixture"
+        | "plumbingfixtures"
+        | "drain" => ("OST_PlumbingFixtures", "level", true),
+        "pipefitting" | "pipe_fitting" | "pipe_fittings" => ("OST_PipeFitting", "level", true),
+        "pipeaccessory" | "pipe_accessory" | "pipe_accessories" => {
+            ("OST_PipeAccessory", "level", true)
+        }
+        "ductfitting" | "duct_fitting" | "duct_fittings" => ("OST_DuctFitting", "level", true),
+        "ductaccessory" | "duct_accessory" | "duct_accessories" => {
+            ("OST_DuctAccessory", "level", true)
+        }
+        "airterminal" | "air_terminal" | "air_terminals" | "duct_terminal" => {
+            ("OST_DuctTerminal", "level", true)
+        }
+        "lighting"
+        | "lighting_fixture"
+        | "lighting_fixtures"
+        | "lightingfixture"
+        | "lightingfixtures" => ("OST_LightingFixtures", "level", true),
+        "mechanical"
+        | "mechanical_equipment"
+        | "mechanicalequipment"
+        | "equipment"
+        | "rack" => ("OST_MechanicalEquipment", "level", true),
+        "electrical" | "electrical_equipment" | "electricalequipment" => {
+            ("OST_ElectricalEquipment", "level", true)
+        }
+        "electrical_fixture"
+        | "electrical_fixtures"
+        | "electricalfixture"
+        | "electricalfixtures"
+        | "outlet"
+        | "switch"
+        | "dataoutlet"
+        | "voiceoutlet"
+        | "patchpanel"
+        | "inspectionbox"
+        | "earthing" => ("OST_ElectricalFixtures", "level", true),
+        "specialty"
+        | "specialty_equipment"
+        | "specialtyequipment"
+        | "speciality"
+        | "speciality_equipment"
+        | "specialityequipment" => ("OST_SpecialityEquipment", "level", true),
+        "planting" => ("OST_Planting", "level", true),
+        "site" => ("OST_Site", "level", true),
+        "entourage" => ("OST_Entourage", "level", true),
+        "parking" => ("OST_Parking", "level", true),
+        "curtain_panel" | "curtain_wall_panel" | "curtainpanel" => {
+            ("OST_CurtainWallPanels", "curtain_panel", true)
+        }
+        "profile" => ("OST_ProfileFamilies", "profile", true),
+        "generic" | "generic_model" | "generic_models" | "genericmodel" => {
+            ("OST_GenericModel", "level", true)
+        }
+        _ => ("OST_GenericModel", "level", false),
+    }
+}
 use bimmux_ir::errors::CliError;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -546,10 +634,16 @@ pub(super) fn emit_family_definition_recursive(
     }
     emitted_keys.insert(def_key.to_string(), fam_name.to_string());
 
-    let bc_cat = fam_val
+    let raw_bc_cat = fam_val
         .get("category")
         .and_then(Value::as_str)
-        .unwrap_or("generic");
+        .map(str::trim)
+        .unwrap_or("");
+    let bc_cat = if raw_bc_cat.is_empty() {
+        "generic"
+    } else {
+        raw_bc_cat
+    };
     if bc_cat.eq_ignore_ascii_case("title_block") || bc_cat.eq_ignore_ascii_case("annotation") {
         return Ok(());
     }
@@ -608,7 +702,24 @@ pub(super) fn emit_family_definition_recursive(
         }
     }
 
-    let (revit_cat, base_hosting) = map_bimcraft_category_to_revit(bc_cat);
+    let (revit_cat, base_hosting, cat_mapped) = map_bimcraft_family_category(bc_cat);
+    if !cat_mapped {
+        diagnostics_out.push(json!({
+            "filter": "bimmux-bimcraft",
+            "level": "warn",
+            "code": "BIMCRAFT_FAMILY_CATEGORY_FALLBACK",
+            "message": format!(
+                "Family '{}' has unmapped BIMCraft category '{}'; falling back to '{}'.",
+                fam_name, bc_cat, revit_cat
+            ),
+            "metrics": {
+                "family": fam_name,
+                "family_key": def_key,
+                "source_category": bc_cat,
+                "fallback_category": revit_cat
+            }
+        }));
+    }
     let is_shared = fam_val.get("shared").and_then(Value::as_bool).unwrap_or(false);
     let work_plane_based = fam_val
         .get("work_plane_based")
@@ -655,7 +766,7 @@ pub(super) fn emit_family_definition_recursive(
             );
             if p_kind == "family_type" {
                 let of_cat = p.get("of").and_then(Value::as_str).unwrap_or("generic");
-                let (ft_revit_cat, _) = map_bimcraft_category_to_revit(of_cat);
+                let (ft_revit_cat, _, _) = map_bimcraft_family_category(of_cat);
                 pd.insert("family_type_category".to_string(), json!(ft_revit_cat));
             }
             if let Some(shared_guid) = p.get("shared").and_then(Value::as_str) {

@@ -132,6 +132,95 @@ namespace Bimmux.RevitDaemon
         }
 
         // ------------------------------------------------------------------
+        // Family Category Validation & Fallback Warnings (ARC-254)
+        // ------------------------------------------------------------------
+
+        private static bool HasCategoryFallbackWarning(BimBuildContext b, string syncKey, string requestedCategory)
+        {
+            if (b?.Warnings == null)
+                return false;
+            foreach (var w in b.Warnings)
+            {
+                if (w == null) continue;
+                if (string.Equals(JsonCodec.GetString(w, "code"), FamilyCategoryHelper.CodeFamilyCategoryNotAssignable, StringComparison.Ordinal) &&
+                    string.Equals(JsonCodec.GetString(w, "sync_key"), syncKey ?? string.Empty, StringComparison.OrdinalIgnoreCase) &&
+                    string.Equals(JsonCodec.GetString(w, "requested_category"), (requestedCategory ?? string.Empty).Trim(), StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static void WarnIfNonAssignableFamilyCategory(
+            BimBuildContext b,
+            string syncKey,
+            string famName,
+            string category,
+            string runtimeError = null)
+        {
+            if (b?.Warnings == null)
+                return;
+            var check = FamilyCategoryHelper.CheckLoadableFamilyCategory(category);
+            if (check.IsAssignable && string.IsNullOrWhiteSpace(runtimeError))
+                return;
+            if (HasCategoryFallbackWarning(b, syncKey, category))
+                return;
+
+            var warning = !check.IsAssignable
+                ? FamilyCategoryHelper.BuildCategoryNotAssignableWarning(syncKey, famName, check, "apply_family_category", runtimeError)
+                : FamilyCategoryHelper.BuildRuntimeCategoryFallbackWarning(syncKey, famName, category, runtimeError, "apply_family_category");
+            b.Warnings.Add(warning);
+        }
+
+        private static void TryAssignLoadableFamilyCategory(
+            BimBuildContext b,
+            Document famDoc,
+            string syncKey,
+            string famName,
+            string category)
+        {
+            var check = FamilyCategoryHelper.CheckLoadableFamilyCategory(category);
+            if (!check.IsAssignable)
+            {
+                WarnIfNonAssignableFamilyCategory(b, syncKey, famName, category);
+                return;
+            }
+
+            if (string.IsNullOrWhiteSpace(category))
+                return;
+
+            if (!Enum.TryParse<BuiltInCategory>(category.Trim(), true, out var bic))
+            {
+                WarnIfNonAssignableFamilyCategory(b, syncKey, famName, category, "unrecognized BuiltInCategory");
+                return;
+            }
+
+            if (bic == BuiltInCategory.OST_GenericModel ||
+                bic == BuiltInCategory.OST_Doors ||
+                bic == BuiltInCategory.OST_Windows)
+            {
+                return;
+            }
+
+            try
+            {
+                var targetCat = famDoc?.Settings?.Categories?.get_Item(bic);
+                if (targetCat == null)
+                {
+                    WarnIfNonAssignableFamilyCategory(b, syncKey, famName, category, "category unavailable in family template");
+                    return;
+                }
+                if (famDoc.OwnerFamily != null && famDoc.OwnerFamily.FamilyCategory?.Id != targetCat.Id)
+                    famDoc.OwnerFamily.FamilyCategory = targetCat;
+            }
+            catch (Exception ex)
+            {
+                WarnIfNonAssignableFamilyCategory(b, syncKey, famName, category, ex.Message);
+            }
+        }
+
+        // ------------------------------------------------------------------
         // Family Options & <Family Type...> Parameters
         // ------------------------------------------------------------------
 
