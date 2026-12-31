@@ -723,6 +723,8 @@ namespace Bimmux.RevitDaemon
                 ? keyRefParam.AsInteger()
                 : (int?)null;
 
+            bool flippedChanged = false;
+            bool regeneratedAfterFlip = false;
             if (wall.Flipped != targetFlipped)
             {
                 if (keyRefParam != null && !keyRefParam.IsReadOnly &&
@@ -734,21 +736,34 @@ namespace Bimmux.RevitDaemon
                 {
                     wall.Flip();
                     b.Doc.Regenerate();
+                    flippedChanged = true;
+                    regeneratedAfterFlip = true;
                 }
                 catch { }
             }
 
+            bool locationLineChanged = false;
             int? targetKeyRef = !string.IsNullOrEmpty(locLineProf) ? MapWallLocationLine(locLineProf) : origKeyRef;
             if (targetKeyRef.HasValue && keyRefParam != null && !keyRefParam.IsReadOnly &&
                 keyRefParam.AsInteger() != targetKeyRef.Value)
             {
-                try { keyRefParam.Set(targetKeyRef.Value); } catch { }
+                try
+                {
+                    keyRefParam.Set(targetKeyRef.Value);
+                    locationLineChanged = true;
+                }
+                catch { }
             }
 
-            b.Doc.Regenerate();
-
-            if (wall.WallType?.Kind == WallKind.Curtain || profilePointsFt == null || profilePointsFt.Count < 2)
+            bool isCurtainWall = wall.WallType?.Kind == WallKind.Curtain;
+            bool hasProfilePoints = profilePointsFt != null && profilePointsFt.Count >= 2;
+            if (!ProfileWallHelper.ShouldRunProfileWallLateralCompensation(
+                    isCurtainWall, hasProfilePoints, flippedChanged, locationLineChanged))
                 return;
+
+            if (ProfileWallHelper.NeedsRegenerateBeforeLateralCompensation(
+                    flippedChanged, locationLineChanged, regeneratedAfterFlip))
+                b.Doc.Regenerate();
 
             var bb = wall.get_BoundingBox(null);
             if (bb == null)
@@ -817,26 +832,18 @@ namespace Bimmux.RevitDaemon
             var specs = WallSweepHelper.ExtractWallSweeps(el, unitToMm);
 
             // Remove previously bimmux-managed sweeps/reveals hosted on this wall for idempotent re-apply.
-            var staleIds = new List<ElementId>();
-            foreach (var ws in new FilteredElementCollector(b.Doc).OfClass(typeof(WallSweep)).Cast<WallSweep>())
+            var staleIds = b.GetManagedWallSweepIds(wall.Id);
+            if (staleIds.Count > 0)
             {
                 try
                 {
-                    var hosts = ws.GetHostIds();
-                    if (hosts == null || !hosts.Contains(wall.Id))
-                        continue;
-                    var comments = ws.get_Parameter(BuiltInParameter.ALL_MODEL_INSTANCE_COMMENTS)?.AsString();
-                    if (!string.IsNullOrEmpty(comments) &&
-                        comments.StartsWith(WallSweepHelper.SweepTagPrefix, StringComparison.Ordinal))
-                    {
-                        staleIds.Add(ws.Id);
-                    }
+                    b.Doc.Delete(staleIds);
+                    b.RemoveManagedWallSweepIds(wall.Id, staleIds);
                 }
-                catch { }
-            }
-            if (staleIds.Count > 0)
-            {
-                try { b.Doc.Delete(staleIds); } catch { }
+                catch
+                {
+                    b.InvalidateManagedWallSweepCache();
+                }
             }
 
             if (specs.Count == 0)
@@ -903,6 +910,7 @@ namespace Bimmux.RevitDaemon
                         var commentParam = created.get_Parameter(BuiltInParameter.ALL_MODEL_INSTANCE_COMMENTS);
                         if (commentParam != null && !commentParam.IsReadOnly)
                             commentParam.Set(spec.SweepTag);
+                        b.RecordManagedWallSweep(wall.Id, created.Id);
                     }
                 }
                 catch (Exception ex)
@@ -1078,12 +1086,7 @@ namespace Bimmux.RevitDaemon
             ElementId matId,
             string syncKey)
         {
-            BuiltInCategory cat = spec.IsReveal ? BuiltInCategory.OST_Reveals : BuiltInCategory.OST_Cornices;
-            var allTypes = new FilteredElementCollector(b.Doc)
-                .OfCategory(cat)
-                .WhereElementIsElementType()
-                .OfType<ElementType>()
-                .ToList();
+            var allTypes = b.GetWallSweepTypes(spec.IsReveal);
 
             if (allTypes.Count == 0)
                 return ElementId.InvalidElementId;
@@ -1100,6 +1103,8 @@ namespace Bimmux.RevitDaemon
                 {
                     targetType = allTypes[0].Duplicate(desiredTypeName);
                     duplicatedNew = targetType != null;
+                    if (duplicatedNew)
+                        allTypes.Add(targetType);
                 }
                 catch (Exception ex)
                 {

@@ -990,5 +990,36 @@ namespace Bimmux.RevitDaemon
             }
             return false;
         }
+
+        /// <summary>
+        /// Decides whether post-flip lateral compensation should run on a profiled wall.
+        /// Skips curtain walls, walls without profile points, and walls whose flip state and
+        /// location line did not change (avoiding unnecessary document regeneration).
+        /// </summary>
+        internal static bool ShouldRunProfileWallLateralCompensation(
+            bool isCurtainWall,
+            bool hasProfilePoints,
+            bool flippedChanged,
+            bool locationLineChanged)
+        {
+            if (isCurtainWall || !hasProfilePoints)
+                return false;
+            return flippedChanged || locationLineChanged;
+        }
+
+        /// <summary>
+        /// Decides whether <c>Document.Regenerate()</c> is needed before reading a profiled wall's
+        /// bounding box for lateral compensation, avoiding a redundant second regenerate right after
+        /// <c>wall.Flip()</c> when <c>WALL_KEY_REF_PARAM</c> did not change.
+        /// </summary>
+        internal static bool NeedsRegenerateBeforeLateralCompensation(
+            bool flippedChanged,
+            bool locationLineChanged,
+            bool alreadyRegeneratedAfterFlip)
+        {
+            if (locationLineChanged)
+                return true;
+            return flippedChanged && !alreadyRegeneratedAfterFlip;
+        }
     }
 }

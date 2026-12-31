@@ -626,7 +626,7 @@ namespace Bimmux.RevitDaemon
     /// Kept separate from <see cref="BimBuilder"/> so pure-managed helpers on <see cref="BimBuilder"/>
     /// can execute in headless unit tests without loading RevitAPI.dll.
     /// </summary>
-    internal sealed class BimBuildContext
+    internal sealed partial class BimBuildContext
     {
         public Document Doc { get; }
         public CoordContext Ctx { get; }
@@ -761,7 +761,7 @@ namespace Bimmux.RevitDaemon
             DropDead(ElementsBySyncKey);
             DropDead(ResolvedFamilySymbols);
             DropDead(MaterialsByName);
-            // Read again on the next use.
+            ForgetExtendedCaches();
             _pipingSystemTypes = null;
             _pipeTypes = null;
             _pipeInsulationTypes = null;

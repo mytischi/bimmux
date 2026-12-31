@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Security.Cryptography;
+using System.Text;
 
 namespace Bimmux.RevitDaemon
 {
@@ -108,6 +110,8 @@ namespace Bimmux.RevitDaemon
     /// </summary>
     internal static class RoofExtrusionHelper
     {
+        internal const string ReferencePlaneNamePrefix = "bimmux_ext_roof_";
+
         internal static bool HasExtrusion(Dictionary<string, object> el)
         {
             return el != null
@@ -392,6 +396,57 @@ namespace Bimmux.RevitDaemon
             double a = normalDot < 0.0 ? -endVal : startVal;
             double b = normalDot < 0.0 ? -startVal : endVal;
             return a <= b ? (a, b) : (b, a);
+        }
+
+        /// <summary>
+        /// Builds a deterministic, Revit-safe <c>ReferencePlane.Name</c> scoped to an extrusion roof
+        /// <paramref name="syncKey"/> so re-applies can clean up stale bimmux-owned reference planes
+        /// without touching user-created planes or colliding across sanitized keys.
+        /// </summary>
+        internal static string BuildReferencePlaneName(string syncKey)
+        {
+            string raw = syncKey ?? string.Empty;
+            var slugBuilder = new StringBuilder(32);
+            bool prevUnderscore = false;
+            for (int i = 0; i < raw.Length && slugBuilder.Length < 32; i++)
+            {
+                char ch = raw[i];
+                bool isAsciiAlphaNum =
+                    (ch >= 'a' && ch <= 'z') ||
+                    (ch >= 'A' && ch <= 'Z') ||
+                    (ch >= '0' && ch <= '9');
+                if (isAsciiAlphaNum || ch == '-')
+                {
+                    slugBuilder.Append(ch);
+                    prevUnderscore = false;
+                }
+                else if (!prevUnderscore && slugBuilder.Length > 0)
+                {
+                    slugBuilder.Append('_');
+                    prevUnderscore = true;
+                }
+            }
+
+            string slug = slugBuilder.ToString().Trim('_');
+            if (string.IsNullOrEmpty(slug))
+                slug = "roof";
+
+            byte[] hashBytes;
+            using (var sha = SHA256.Create())
+            {
+                hashBytes = sha.ComputeHash(Encoding.UTF8.GetBytes(raw));
+            }
+            var hex = new StringBuilder(12);
+            for (int i = 0; i < 6; i++)
+                hex.Append(hashBytes[i].ToString("x2", CultureInfo.InvariantCulture));
+
+            return $"{ReferencePlaneNamePrefix}{slug}_{hex}";
+        }
+
+        internal static bool IsBimmuxRoofReferencePlaneName(string name)
+        {
+            return !string.IsNullOrEmpty(name) &&
+                name.StartsWith(ReferencePlaneNamePrefix, StringComparison.OrdinalIgnoreCase);
         }
     }
 }
